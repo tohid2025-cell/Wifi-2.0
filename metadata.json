@@ -1,0 +1,6 @@
+{
+  "name": "USB Switcher",
+  "description": "Minimal Android USB Host utility to switch a 148F:2878 mass-storage device into 148F:7601 WiFi mode via SCSI/BOT.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

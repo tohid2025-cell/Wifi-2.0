@@ -1,0 +1,73 @@
+package com.example
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.UsbSwitcherScreen
+import com.example.ui.theme.UsbSwitcherTheme
+import com.example.usb.UsbSwitcherViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: UsbSwitcherViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        viewModel.onUsbIntentReceived(intent)
+
+        setContent {
+            UsbSwitcherTheme {
+                val state by viewModel.uiState.collectAsStateWithLifecycle()
+                UsbSwitcherScreen(
+                    state = state,
+                    onRefreshDevices = { viewModel.refreshDevices(silent = false) },
+                    onStartStandardSwitch = viewModel::startStandardSwitch,
+                    onInspectMt7601u = viewModel::inspectMt7601uAndReadRegisters,
+                    onSendCustomMessage = viewModel::sendCustomMessage,
+                    onSendBotReset = viewModel::sendBotReset,
+                    onToggleAlternateComposer = viewModel::toggleAlternateComposer,
+                    onSelectPreset = viewModel::selectPreset,
+                    onUpdateCustomHex = viewModel::updateCustomHexInput,
+                    onUpdateSecondaryHex = viewModel::updateSecondaryHexInput,
+                    onUpdateFirmwareUrl = viewModel::updateFirmwareUrl,
+                    onResetFirmwareUrl = viewModel::resetFirmwareUrlToDefault,
+                    onDownloadFirmware = viewModel::downloadFirmwareFromUrl,
+                    onDeleteCachedFirmware = viewModel::deleteCachedFirmware,
+                    onImportFirmwareFromUri = viewModel::importFirmwareFromUri,
+                    onUpdateFirmwareChunkSize = viewModel::updateFirmwareChunkSize,
+                    onSetUseUsbRequestUrb = viewModel::setUseUsbRequestUrb,
+                    onSetSkipVendorReset = viewModel::setSkipVendorReset,
+                    onUploadFirmware = viewModel::uploadFirmwareToMt7601u,
+                    onTest0x8000Boundary = viewModel::test0x8000BoundaryDiagnostic,
+                    onTestSplitAt0x8000 = viewModel::testSplitAt0x8000,
+                    onCheckFirmwareRunning = viewModel::checkFirmwareRunningStatus,
+                    onReadEepromMac = viewModel::readEepromAndMac,
+                    onRunMcuCommandTest = viewModel::runMcuCommandTest,
+                    onInitMac = viewModel::initMac,
+                    onRunBbpWcidInit = viewModel::runBbpCheckAndWcidInit,
+                    onClearLogs = viewModel::clearLogs,
+                    onBuildEssentialLogs = viewModel::buildEssentialLogs,
+                    onBuildLastLogs = { viewModel.buildPlainTextLogs(lastN = 40) },
+                    onBuildPlainLogs = { viewModel.buildPlainTextLogs() },
+                    onSaveLogsToUri = viewModel::saveLogsToUri,
+                    onOpenUpdateDialog = viewModel::setUpdateDialogVisible,
+                    onCheckUpdatesNow = { viewModel.checkForAppUpdates(manual = true) },
+                    onSetAutoUpdate = viewModel::setAutoUpdateEnabled,
+                    onMarkUpdateDownloadOpened = viewModel::markUpdateDownloadOpened,
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        viewModel.onUsbIntentReceived(intent)
+    }
+}

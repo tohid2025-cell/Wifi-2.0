@@ -1,0 +1,33 @@
+<resources>
+    <string name="app_name">USB Switcher</string>
+    <string name="usb_host_unsupported">This device does not advertise Android USB Host (OTG) support.</string>
+    <string name="action_switch_mode">Switch to WiFi Mode</string>
+    <string name="action_grant_and_switch">Request Permission &amp; Switch</string>
+    <string name="action_inspect_mt7601u">Read MT7601U Endpoints &amp; Registers</string>
+    <string name="action_grant_and_inspect">Grant Permission &amp; Read MT7601U</string>
+    <string name="action_try_different">Try Different Message</string>
+    <string name="action_send_custom">Send Message</string>
+    <string name="action_bot_reset">BOT Reset</string>
+    <string name="action_refresh">Refresh USB devices</string>
+    <string name="action_clear_logs">Clear logs</string>
+    <string name="action_copy_logs">Copy logs</string>
+    <string name="action_copy_key_logs">Copy Key</string>
+    <string name="action_copy_last_logs">Last 40</string>
+    <string name="action_copy_all_logs">All</string>
+    <string name="action_save_logs_file">Save .txt</string>
+    <string name="action_updates">Check app updates</string>
+    <string name="action_download_firmware">Download firmware</string>
+    <string name="action_pick_firmware">Pick file</string>
+    <string name="action_reset_firmware_url">Reset default URL</string>
+    <string name="action_upload_firmware">Upload firmware to MT7601U</string>
+    <string name="action_check_fw_running">Check running</string>
+    <string name="action_test_0x8000_boundary">Test 0x8000 @ 4KB (UNSURE)</string>
+    <string name="action_split_test_0x8000">Split test at 0x8000</string>
+    <string name="toggle_usb_request_urb">UsbRequest URB (UNSURE)</string>
+    <string name="toggle_skip_vendor_reset">Skip vendor_reset (UNSURE)</string>
+    <string name="action_delete_cached_firmware">Delete cached firmware</string>
+    <string name="action_read_eeprom_mac">Read EEPROM / MAC</string>
+    <string name="action_mcu_command_test">MCU command test</string>
+    <string name="action_mac_init">MAC init</string>
+    <string name="action_bbp_wcid_init">BBP check + WCID init</string>
+</resources>
