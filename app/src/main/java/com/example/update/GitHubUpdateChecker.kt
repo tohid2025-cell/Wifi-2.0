@@ -11,7 +11,7 @@ import org.json.JSONObject
 
 object GitHubRepoConfig {
     const val OWNER = "tohid2025-cell"
-    const val REPO = "Wifi-"
+    const val REPO = "Wifi-2.0"
     const val REPO_URL = "https://github.com/$OWNER/$REPO"
     const val RAW_APK_URL = "https://github.com/$OWNER/$REPO/raw/main/apk/USB-Switcher.apk"
     const val RELEASES_URL = "https://github.com/$OWNER/$REPO/releases"

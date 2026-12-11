@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -51,9 +54,49 @@ jobs:
             gradle assembleDebug --no-daemon
           fi
 
+      - name: Prepare named APK files
+        id: prep
+        run: |
+          VERSION=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION=${VERSION:-1.12}
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          mkdir -p apk
+          cp "$APK_SRC" apk/USB-Switcher.apk
+          cp "$APK_SRC" "apk/USB-Switcher-v${VERSION}.apk"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: USB-Switcher-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: |
+            apk/USB-Switcher.apk
+            apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk
           if-no-files-found: error
+
+      - name: Commit apk/USB-Switcher.apk to repository
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f apk/USB-Switcher.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update apk/USB-Switcher.apk v${{ steps.prep.outputs.version }} [skip ci]"
+            git push
+          fi
+
+      - name: Publish GitHub Release with APK
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.prep.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" --clobber
+          else
+            gh release create "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" \
+              --title "USB Switcher $TAG" \
+              --notes "Automated debug APK build for USB Switcher $TAG"
+          fi
