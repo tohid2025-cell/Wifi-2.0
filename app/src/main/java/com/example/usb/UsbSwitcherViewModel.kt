@@ -30,6 +30,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class UsbSwitcherViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -63,8 +65,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     private val logLock = Any()
     private val fullLogs = mutableListOf<LogEntry>()
     private val compactLogProcessor = CompactLogProcessor()
+    private val latestStepSummaries = mutableMapOf<Int, String>()
+    private val stepSummaryTitleRegex = Regex("^=== STEP (\\d+) SUMMARY:")
 
     private var pendingActionAfterPermission: (() -> Unit)? = null
+    @Volatile
+    private var pendingPermissionDeferred: CompletableDeferred<Boolean>? = null
     private var reenumerationTimeoutJob: Job? = null
     @Volatile
     private var step1AwaitingSummary: Boolean = false
@@ -99,7 +105,34 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     val devLabel = device?.let { formatVidPid(it.vendorId, it.productId) } ?: "unknown"
-                    if (granted) {
+                    val deferred = pendingPermissionDeferred
+                    if (deferred != null) {
+                        pendingPermissionDeferred = null
+                        if (granted) {
+                            appendLog(
+                                LogLevel.SUCCESS,
+                                "USB permission GRANTED for $devLabel",
+                                device?.deviceName,
+                            )
+                            refreshDevices(silent = true)
+                            deferred.complete(true)
+                        } else {
+                            appendLog(
+                                LogLevel.ERROR,
+                                "USB permission DENIED for $devLabel",
+                                "User declined the Android USB permission dialog.",
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    phase = SwitchPhase.Failed(
+                                        message = "USB permission denied for $devLabel",
+                                        detail = "Grant USB Host permission when prompted so the app can claim interface 0.",
+                                    ),
+                                )
+                            }
+                            deferred.complete(false)
+                        }
+                    } else if (granted) {
                         appendLog(
                             LogLevel.SUCCESS,
                             "USB permission GRANTED for $devLabel",
@@ -2331,20 +2364,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun executeMt7601uProbe(manager: UsbManager, device: UsbDevice) {
+        viewModelScope.launch {
+            executeMt7601uProbeInternal(manager, device)
+        }
+    }
+
+    private suspend fun executeMt7601uProbeInternal(
+        manager: UsbManager,
+        device: UsbDevice,
+    ): Boolean {
         val summary = device.toSummary(true)
         _uiState.update { it.copy(phase = SwitchPhase.InspectingMt7601u(summary)) }
 
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                var connection: UsbDeviceConnection? = null
-                var claimedInterface: UsbInterface? = null
+        return withContext(Dispatchers.IO) {
+            var connection: UsbDeviceConnection? = null
+            var claimedInterface: UsbInterface? = null
 
-                try {
-                    if (device.interfaceCount == 0) {
-                        failSwitch("148F:7601 reports 0 USB interfaces", null)
-                        appendStepSummary(2, false, "interfaces=0", "ASIC=N/A | MAC_CSR0=N/A", "Aborted", "NO_INTERFACES")
-                        return@withContext
-                    }
+            try {
+                if (device.interfaceCount == 0) {
+                    failSwitch("148F:7601 reports 0 USB interfaces", null)
+                    appendStepSummary(2, false, "interfaces=0", "ASIC=N/A | MAC_CSR0=N/A", "Aborted", "NO_INTERFACES")
+                    return@withContext false
+                }
 
                     val intf0 = device.getInterface(0)
                     val isVendorClass = intf0.interfaceClass == Mt7601uProtocol.VENDOR_INTERFACE_CLASS
@@ -2367,7 +2408,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             detail = "Permission may have been revoked or device disconnected.",
                         )
                         appendStepSummary(2, false, "openDevice() returned null", "ASIC=N/A | MAC_CSR0=N/A", "Aborted", "OPEN_DEVICE_NULL")
-                        return@withContext
+                        return@withContext false
                     }
                     appendLog(LogLevel.INFO, "openDevice() succeeded (fd=${connection.fileDescriptor})")
 
@@ -2378,7 +2419,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             detail = "Could not claim vendor-specific interface 0.",
                         )
                         appendStepSummary(2, false, "claimInterface failed", "ASIC=N/A | MAC_CSR0=N/A", "Aborted", "CLAIM_INTERFACE_FALSE")
-                        return@withContext
+                        return@withContext false
                     }
                     claimedInterface = intf0
                     appendLog(LogLevel.SUCCESS, "claimInterface(interface 0, force=true) -> true")
@@ -2460,6 +2501,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             statusLine4 = "MT7601U ASIC match=${probeResult.isMt7601uAsicMatch}",
                             errorCode = "NONE",
                         )
+                        true
                     } else {
                         val errSummary = listOfNotNull(asicRead.error, macRead.error).joinToString(" | ")
                         _uiState.update {
@@ -2480,6 +2522,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             statusLine4 = "Register read failed",
                             errorCode = errSummary,
                         )
+                        false
                     }
                 } catch (e: Exception) {
                     val errDetail = e.message ?: e::class.java.simpleName
@@ -2488,6 +2531,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         detail = e.stackTraceToString().take(400),
                     )
                     appendStepSummary(2, false, "Step 2 exception", "ASIC=N/A | MAC_CSR0=N/A", "Aborted", errDetail)
+                    false
                 } finally {
                     if (connection != null && claimedInterface != null) {
                         val released = runCatching { connection.releaseInterface(claimedInterface) }.getOrNull()
@@ -2499,7 +2543,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
             }
-        }
     }
 
     private suspend fun readMt7601uRegister(
@@ -2878,7 +2921,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
-                it.title.startsWith("Step 7:") ||
+                it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 7:") ||
                     it.title.startsWith("Step 6:") ||
                     it.title.startsWith("Step 5:") ||
                     it.title.startsWith("Step 4:") ||
@@ -3411,8 +3455,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    private fun recordStepSummaryIfPresent(title: String, detail: String?) {
+        val match = stepSummaryTitleRegex.find(title) ?: return
+        val stepNum = match.groupValues[1].toIntOrNull() ?: return
+        latestStepSummaries[stepNum] = if (detail.isNullOrBlank()) title else "$title\n$detail"
+    }
+
     private fun appendCompactDirect(level: LogLevel, title: String, detail: String? = null) {
         val entry = synchronized(logLock) {
+            recordStepSummaryIfPresent(title, detail)
             LogEntry(
                 id = logIdGen.incrementAndGet(),
                 timestamp = timeFormatter.format(Date()),
@@ -3447,6 +3498,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val flushed = mutableListOf<LogEntry>()
         val ts = timeFormatter.format(Date())
         synchronized(logLock) {
+            recordStepSummaryIfPresent(title, detail)
             compactLogProcessor.flush { cLevel, cTitle, cDetail ->
                 flushed += LogEntry(
                     id = logIdGen.incrementAndGet(),
@@ -3478,6 +3530,984 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
         _uiState.update { current ->
             current.copy(logs = (current.logs + flushed).takeLast(MAX_LOG_ENTRIES))
+        }
+    }
+
+    // ==================== RUN ALL (STEPS 1-7 ORCHESTRATOR) ====================
+
+    fun runAllSteps() {
+        val current = _uiState.value
+        if (current.runAllState.isRunning ||
+            current.isCheckingBbpWcid ||
+            current.isInitializingMac ||
+            current.isTestingMcu ||
+            current.isReadingEeprom ||
+            current.firmwareState.isUploading ||
+            current.firmwareState.isDownloading
+        ) {
+            appendLog(LogLevel.WARN, "Another USB or firmware operation is already running.")
+            return
+        }
+
+        synchronized(logLock) {
+            latestStepSummaries.clear()
+        }
+
+        // Known-good defaults enforced automatically for RUN ALL
+        _uiState.update {
+            it.copy(
+                firmwareState = it.firmwareState.copy(
+                    skipVendorReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET,
+                    chunkPayloadBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
+                    useUsbRequestUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
+                ),
+                runAllState = RunAllState(
+                    isRunning = true,
+                    currentStep = 1,
+                    stepStatuses = List(7) { StepRunStatus.PENDING },
+                ),
+            )
+        }
+
+        appendBothDirect(
+            LogLevel.STEP,
+            "RUN ALL started: Steps 1-7 (skip_vendor_reset=ON, chunk=4096B)",
+            "Auto-handles 148F:2878 -> 148F:7601 re-enumeration and firmware cache/download.",
+        )
+
+        viewModelScope.launch {
+            fun updateStepStatus(step: Int, status: StepRunStatus) {
+                _uiState.update { st ->
+                    val list = st.runAllState.stepStatuses.toMutableList()
+                    list[step - 1] = status
+                    st.copy(
+                        runAllState = st.runAllState.copy(
+                            currentStep = if (status == StepRunStatus.RUNNING) step else st.runAllState.currentStep,
+                            stepStatuses = list,
+                        ),
+                    )
+                }
+            }
+
+            fun markStepPassed(
+                step: Int,
+                macAddress: String? = null,
+                bbpR0Byte: Int? = null,
+                bbpModeUsed: String? = null,
+            ) {
+                _uiState.update { st ->
+                    val list = st.runAllState.stepStatuses.toMutableList()
+                    list[step - 1] = StepRunStatus.PASS
+                    st.copy(
+                        runAllState = st.runAllState.copy(
+                            stepStatuses = list,
+                            macAddress = macAddress ?: st.runAllState.macAddress,
+                            bbpR0Byte = bbpR0Byte ?: st.runAllState.bbpR0Byte,
+                            bbpModeUsed = bbpModeUsed ?: st.runAllState.bbpModeUsed,
+                        ),
+                    )
+                }
+            }
+
+            fun failRunAll(step: Int, stepName: String, fallbackError: String) {
+                val summary5 = synchronized(logLock) { latestStepSummaries[step] }
+                    ?: StepLogFormatter.formatFiveLineStepSummary(
+                        step = step,
+                        passed = false,
+                        keyLine2 = stepName,
+                        keyLine3 = fallbackError,
+                        statusLine4 = "RUN ALL stopped at Step $step",
+                        errorCode = fallbackError,
+                    ).let { (t, d) -> "$t\n$d" }
+
+                _uiState.update { st ->
+                    val list = st.runAllState.stepStatuses.toMutableList()
+                    list[step - 1] = StepRunStatus.FAIL
+                    for (idx in step until 7) {
+                        list[idx] = StepRunStatus.SKIPPED
+                    }
+                    st.copy(
+                        isReadingEeprom = false,
+                        isTestingMcu = false,
+                        isInitializingMac = false,
+                        isCheckingBbpWcid = false,
+                        firmwareState = st.firmwareState.copy(
+                            isDownloading = false,
+                            isUploading = false,
+                        ),
+                        runAllState = st.runAllState.copy(
+                            isRunning = false,
+                            currentStep = step,
+                            stepStatuses = list,
+                            failedStep = step,
+                            failedStepName = stepName,
+                            failedSummary5Lines = summary5,
+                            completed = true,
+                            allPassed = false,
+                        ),
+                    )
+                }
+                appendBothDirect(
+                    LogLevel.ERROR,
+                    "RUN ALL STOPPED at Step $step ($stepName)",
+                    summary5,
+                )
+            }
+
+            val manager = usbManager
+            if (manager == null) {
+                failSwitch("UsbManager unavailable", null)
+                appendStepSummary(1, false, "UsbManager unavailable", "Target=148F:2878", "Aborted", "NO_USB_MANAGER")
+                failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "NO_USB_MANAGER")
+                return@launch
+            }
+
+            // ---------- STEP 1: MODE SWITCH & RE-ENUMERATION ----------
+            updateStepStatus(1, StepRunStatus.RUNNING)
+            step1AwaitingSummary = false
+            reenumerationTimeoutJob?.cancel()
+
+            var wifiDevice = findTargetWifiUsbDevice()
+            if (wifiDevice != null) {
+                appendLog(
+                    LogLevel.SUCCESS,
+                    "Step 1: 148F:7601 already attached (${wifiDevice.deviceName})",
+                    "Skipping SCSI eject and verifying USB permission.",
+                )
+                if (!ensureDevicePermission(manager, wifiDevice, "148F:7601")) {
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = "Device=148F:7601 attached, USB permission denied",
+                        keyLine3 = "path=${wifiDevice.deviceName}",
+                        statusLine4 = "Grant USB Host permission for 148F:7601",
+                        errorCode = "USB_PERMISSION_DENIED",
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "USB_PERMISSION_DENIED")
+                    return@launch
+                }
+                val wifiSummary = wifiDevice.toSummary(true)
+                appendStepSummary(
+                    step = 1,
+                    passed = true,
+                    keyLine2 = "Device=${wifiSummary.vidPidHex()} (already in WiFi mode)",
+                    keyLine3 = "path=${wifiSummary.deviceName}",
+                    statusLine4 = "perm=true | Ready for Step 2",
+                    errorCode = "NONE",
+                )
+                _uiState.update { it.copy(phase = SwitchPhase.SwitchedToWifi(wifiSummary)) }
+                markStepPassed(1)
+            } else {
+                appendLog(LogLevel.STEP, "Step 1: Searching for target device 148F:2878...")
+                val massDev = findTargetMassStorageUsbDevice()
+                if (massDev == null) {
+                    val detail = "Connected USB devices: ${manager.deviceList.size}. Attach 148F:2878 via OTG and retry."
+                    failSwitch("Target device 148F:2878 not found", detail)
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = "Target 148F:2878 not found (${manager.deviceList.size} USB dev)",
+                        keyLine3 = "Mode switch not sent",
+                        statusLine4 = "Action: Attach 148F:2878 via OTG",
+                        errorCode = "DEVICE_NOT_FOUND",
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "DEVICE_NOT_FOUND")
+                    return@launch
+                }
+
+                if (!ensureDevicePermission(manager, massDev, "148F:2878")) {
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = "USB permission denied for 148F:2878",
+                        keyLine3 = "Mode switch not sent",
+                        statusLine4 = "Grant USB Host permission when prompted",
+                        errorCode = "USB_PERMISSION_DENIED",
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "USB_PERMISSION_DENIED")
+                    return@launch
+                }
+
+                val standardCbw = ScsiBotProtocol.buildScsiStartStopCbw(
+                    tag = 0x00000001,
+                    immed = false,
+                    loEj = true,
+                    start = false,
+                )
+                val (switchOk, switchErr) = sendScsiBotSwitchAndCheckCsw(manager, massDev, standardCbw)
+                if (!switchOk) {
+                    failSwitch("Step 1 SCSI mode switch failed", switchErr, expandAlternate = true)
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = "SCSI mode switch failed",
+                        keyLine3 = switchErr,
+                        statusLine4 = "Aborted before re-enumeration",
+                        errorCode = switchErr,
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", switchErr)
+                    return@launch
+                }
+
+                _uiState.update { it.copy(phase = SwitchPhase.AwaitingReenumeration) }
+                appendLog(
+                    LogLevel.STEP,
+                    "Step 1: Waiting up to ${UsbTargetConstants.REENUMERATION_WAIT_MS / 1000}s for 148F:7601 re-enumeration...",
+                )
+                val deadline = System.currentTimeMillis() + UsbTargetConstants.REENUMERATION_WAIT_MS
+                while (System.currentTimeMillis() < deadline) {
+                    wifiDevice = findTargetWifiUsbDevice()
+                    if (wifiDevice != null) break
+                    delay(250L)
+                }
+                refreshDevices(silent = true)
+
+                val foundWifi = wifiDevice
+                if (foundWifi == null) {
+                    val stillMass = findTargetMassStorageUsbDevice() != null
+                    val msg = if (stillMass) {
+                        "148F:2878 did not re-enumerate to 148F:7601 within 12s"
+                    } else {
+                        "Timed out waiting for 148F:7601 attach event (12s)"
+                    }
+                    failSwitch(msg, "Re-enumeration timeout after SCSI eject.", expandAlternate = true)
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = msg,
+                        keyLine3 = "stillMassStorage=$stillMass",
+                        statusLine4 = "Action: Try alternate switch message or Refresh",
+                        errorCode = "REENUM_TIMEOUT_12S",
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "REENUM_TIMEOUT_12S")
+                    return@launch
+                }
+
+                if (!ensureDevicePermission(manager, foundWifi, "148F:7601")) {
+                    appendStepSummary(
+                        step = 1,
+                        passed = false,
+                        keyLine2 = "Device=148F:7601 attached, permission denied",
+                        keyLine3 = "path=${foundWifi.deviceName}",
+                        statusLine4 = "Grant USB Host permission for 148F:7601",
+                        errorCode = "USB_PERMISSION_DENIED_WIFI",
+                    )
+                    failRunAll(1, "Mode Switch (148F:2878 -> 148F:7601)", "USB_PERMISSION_DENIED_WIFI")
+                    return@launch
+                }
+
+                wifiDevice = foundWifi
+                val wifiSummary = foundWifi.toSummary(true)
+                appendStepSummary(
+                    step = 1,
+                    passed = true,
+                    keyLine2 = "Device=${wifiSummary.vidPidHex()} (${wifiSummary.productName ?: "MT7601U"})",
+                    keyLine3 = "CSW=0x00 | re-enumeration OK",
+                    statusLine4 = "path=${wifiSummary.deviceName} | perm=true",
+                    errorCode = "NONE",
+                )
+                _uiState.update { it.copy(phase = SwitchPhase.SwitchedToWifi(wifiSummary)) }
+                markStepPassed(1)
+            }
+
+            // ---------- STEP 2: INSPECT REGISTERS ----------
+            updateStepStatus(2, StepRunStatus.RUNNING)
+            val devStep2 = findTargetWifiUsbDevice() ?: wifiDevice
+            if (devStep2 == null) {
+                failSwitch("MT7601U (148F:7601) detached before Step 2", null)
+                appendStepSummary(2, false, "148F:7601 not found", "ASIC=N/A | MAC_CSR0=N/A", "Action: Re-attach device", "DEVICE_NOT_FOUND")
+                failRunAll(2, "Inspect MT7601U Registers", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep2, "148F:7601")) {
+                appendStepSummary(2, false, "USB permission denied for 148F:7601", "ASIC=N/A | MAC_CSR0=N/A", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(2, "Inspect MT7601U Registers", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            if (!executeMt7601uProbeInternal(manager, devStep2)) {
+                failRunAll(2, "Inspect MT7601U Registers", "Register probe failed")
+                return@launch
+            }
+            markStepPassed(2)
+
+            // ---------- STEP 3: FIRMWARE CACHE/DOWNLOAD + UPLOAD ----------
+            updateStepStatus(3, StepRunStatus.RUNNING)
+            val devStep3 = findTargetWifiUsbDevice()
+            if (devStep3 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 3", null)
+                appendStepSummary(3, false, "Device 148F:7601 not attached", "COM_REG0=N/A | chunks=0", "Action: Re-attach 148F:7601", "DEVICE_NOT_FOUND")
+                failRunAll(3, "Upload Firmware (mt7601u.bin)", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep3, "148F:7601")) {
+                appendStepSummary(3, false, "USB permission denied for 148F:7601", "COM_REG0=N/A", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(3, "Upload Firmware (mt7601u.bin)", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+
+            var cached = _uiState.value.firmwareState.cachedFirmware
+                ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+                    _uiState.update {
+                        it.copy(
+                            firmwareState = it.firmwareState.copy(
+                                cachedFirmware = loaded,
+                                statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                            ),
+                        )
+                    }
+                }
+
+            if (cached == null) {
+                val url = _uiState.value.firmwareState.downloadUrl.trim()
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            isDownloading = true,
+                            statusNote = "Downloading mt7601u.bin...",
+                        ),
+                    )
+                }
+                appendLog(LogLevel.STEP, "Step 3: Firmware not in app storage — auto-downloading mt7601u.bin...", url)
+                val dlResult = Mt7601uFirmwareStorage.downloadFirmware(appContext, url)
+                if (dlResult.isFailure) {
+                    val msg = dlResult.exceptionOrNull()?.message ?: "Download failed"
+                    _uiState.update {
+                        it.copy(
+                            firmwareState = it.firmwareState.copy(
+                                isDownloading = false,
+                                statusNote = "Download failed: $msg",
+                            ),
+                        )
+                    }
+                    failSwitch("Firmware download failed", msg)
+                    appendStepSummary(
+                        step = 3,
+                        passed = false,
+                        keyLine2 = "Auto-download mt7601u.bin failed",
+                        keyLine3 = msg,
+                        statusLine4 = "URL=$url",
+                        errorCode = "FW_DOWNLOAD_FAILED",
+                    )
+                    failRunAll(3, "Upload Firmware (mt7601u.bin)", msg)
+                    return@launch
+                }
+                cached = dlResult.getOrThrow()
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            isDownloading = false,
+                            cachedFirmware = cached,
+                            statusNote = "Saved ${cached.image.totalSize} B to private storage",
+                        ),
+                    )
+                }
+                appendLog(
+                    LogLevel.SUCCESS,
+                    "Downloaded & cached mt7601u.bin (${cached.image.totalSize} bytes)",
+                    formatFirmwareSummary(cached),
+                )
+            } else {
+                appendLog(
+                    LogLevel.INFO,
+                    "Step 3: Reusing cached mt7601u.bin (${cached.image.totalSize} bytes)",
+                    formatFirmwareSummary(cached),
+                )
+            }
+
+            val fwSummaryDev = devStep3.toSummary(true)
+            val fw = cached.image
+            val chunkBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES
+            val skipReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET
+            val useUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB
+
+            _uiState.update {
+                it.copy(
+                    phase = SwitchPhase.UploadingFirmware(fwSummaryDev),
+                    firmwareState = it.firmwareState.copy(
+                        isUploading = true,
+                        firmwareRunning = null,
+                        lastComReg0Value = null,
+                        statusNote = "Uploading firmware to MT7601U...",
+                    ),
+                )
+            }
+
+            val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
+                manager = manager,
+                device = devStep3,
+                fw = fw,
+                chunkPayloadBytes = chunkBytes,
+                skipVendorReset = skipReset,
+                useUsbRequestUrb = useUrb,
+                log = ::appendLog,
+            )
+            when (fwOutcome) {
+                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Completed -> {
+                    val running = fwOutcome.running
+                    val lastReg0 = fwOutcome.comReg0Value
+                    _uiState.update {
+                        it.copy(
+                            firmwareState = it.firmwareState.copy(
+                                isUploading = false,
+                                firmwareRunning = running,
+                                lastComReg0Value = lastReg0,
+                                statusNote = if (running) {
+                                    "Firmware running (COM_REG0=0x00000001)"
+                                } else {
+                                    "COM_REG0=${lastReg0?.let { v -> Mt7601uProtocol.formatU32Hex(v) } ?: "N/A"} (not running)"
+                                },
+                            ),
+                            phase = SwitchPhase.FirmwareLoaded(
+                                device = fwSummaryDev,
+                                running = running,
+                                comReg0Value = lastReg0,
+                            ),
+                        )
+                    }
+                    val reg0Hex = lastReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    appendStepSummary(
+                        step = 3,
+                        passed = running,
+                        keyLine2 = "COM_REG0=$reg0Hex | fw_ver=0x%04X | build=0x%04X".format(fw.fwVer, fw.buildVer),
+                        keyLine3 = "ILM=${fw.ilmBody.size}B + DLM=${fw.dlmBody.size}B + IVB=${fw.ivb.size}B",
+                        statusLine4 = "chunk=${chunkBytes}B skip_reset=$skipReset urb=$useUrb",
+                        errorCode = if (running) "NONE" else "COM_REG0_TIMEOUT ($reg0Hex)",
+                    )
+                    if (!running) {
+                        failSwitch("Firmware did not start (COM_REG0=$reg0Hex)", "Expected MT_MCU_COM_REG0 == 1.")
+                        failRunAll(3, "Upload Firmware (mt7601u.bin)", "COM_REG0_TIMEOUT ($reg0Hex)")
+                        return@launch
+                    }
+                    markStepPassed(3)
+                }
+
+                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
+                    failFirmwareUpload(fwOutcome.message, fwOutcome.detail)
+                    failRunAll(3, "Upload Firmware (mt7601u.bin)", fwOutcome.message)
+                    return@launch
+                }
+            }
+
+            // ---------- STEP 4: READ EEPROM / MAC ----------
+            updateStepStatus(4, StepRunStatus.RUNNING)
+            val devStep4 = findTargetWifiUsbDevice()
+            if (devStep4 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 4", null)
+                appendStepSummary(4, false, "148F:7601 not attached", "MAC=N/A | EEPROM=N/A", "Action: Re-attach device", "DEVICE_NOT_FOUND")
+                failRunAll(4, "Read EEPROM / MAC", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep4, "148F:7601")) {
+                appendStepSummary(4, false, "USB permission denied", "MAC=N/A", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(4, "Read EEPROM / MAC", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            val summary4 = devStep4.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isReadingEeprom = true,
+                    eepromStatusNote = "Reading EEPROM / MAC via eFuse...",
+                    phase = SwitchPhase.ReadingEeprom(summary4),
+                )
+            }
+            appendLog(LogLevel.STEP, "Step 4: Read EEPROM / MAC (following Linux mt7601u init.c / eeprom.c)", null)
+            when (
+                val eepromOutcome = Mt7601uEepromReader.readEepromAndMac(
+                    manager = manager,
+                    device = devStep4,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
+                    val result = eepromOutcome.result
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            mt7601uEepromResult = result,
+                            eepromStatusNote = "MAC=${result.macAddress} · EEPROM=0x%02X · FAE=0x%02X".format(
+                                result.eepromVersion,
+                                result.faeVersion,
+                            ),
+                            phase = SwitchPhase.EepromRead(summary4, result),
+                        )
+                    }
+                    appendStepSummary(
+                        step = 4,
+                        passed = true,
+                        keyLine2 = "MAC=${result.macAddress} | ChipID=0x%04X".format(result.chipId),
+                        keyLine3 = "EEPROM=0x%02X | FAE=0x%02X | eFuseSEL=${result.efuseSelPresent}".format(
+                            result.eepromVersion,
+                            result.faeVersion,
+                        ),
+                        statusLine4 = "Read ${result.rawBytes.size}B (16 blocks x 16B)",
+                        errorCode = "NONE",
+                    )
+                    markStepPassed(4, macAddress = result.macAddress)
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.FirmwareNotRunning -> {
+                    val regHex = eepromOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            eepromStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = eepromOutcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("COM_REG0 != 1", msg)
+                    appendStepSummary(4, false, "COM_REG0=$regHex (!= 1)", "MAC=N/A | EEPROM=N/A", "Action: Run Step 3", "COM_REG0=$regHex")
+                    failRunAll(4, "Read EEPROM / MAC", "COM_REG0=$regHex")
+                    return@launch
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.ChipNotResponding -> {
+                    _uiState.update {
+                        it.copy(isReadingEeprom = false, eepromStatusNote = eepromOutcome.message)
+                    }
+                    failSwitch(
+                        eepromOutcome.message,
+                        "Register ${eepromOutcome.registerName} (0x%04X) returned ${eepromOutcome.returnCode}.".format(eepromOutcome.offset),
+                    )
+                    appendStepSummary(
+                        step = 4,
+                        passed = false,
+                        keyLine2 = "Chip not responding at ${eepromOutcome.registerName} (0x%04X)".format(eepromOutcome.offset),
+                        keyLine3 = "MAC=N/A | EEPROM=N/A",
+                        statusLine4 = "Action: Unplug/replug dongle and retry",
+                        errorCode = "ret=${eepromOutcome.returnCode}",
+                    )
+                    failRunAll(4, "Read EEPROM / MAC", "ret=${eepromOutcome.returnCode}")
+                    return@launch
+                }
+
+                is Mt7601uEepromReader.EepromReadOutcome.Failed -> {
+                    _uiState.update {
+                        it.copy(isReadingEeprom = false, eepromStatusNote = eepromOutcome.message)
+                    }
+                    failSwitch(eepromOutcome.message, eepromOutcome.detail)
+                    appendStepSummary(4, false, "EEPROM read failed", "MAC=N/A", "Aborted", eepromOutcome.message)
+                    failRunAll(4, "Read EEPROM / MAC", eepromOutcome.message)
+                    return@launch
+                }
+            }
+
+            // ---------- STEP 5: MCU COMMAND TEST ----------
+            updateStepStatus(5, StepRunStatus.RUNNING)
+            val devStep5 = findTargetWifiUsbDevice()
+            if (devStep5 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 5", null)
+                appendStepSummary(5, false, "148F:7601 not attached", "CMD=CMD_FUN_SET_OP", "Action: Re-attach device", "DEVICE_NOT_FOUND")
+                failRunAll(5, "MCU Command Test", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep5, "148F:7601")) {
+                appendStepSummary(5, false, "USB permission denied", "CMD=CMD_FUN_SET_OP", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(5, "MCU Command Test", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            val summary5 = devStep5.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isTestingMcu = true,
+                    mcuStatusNote = "Sending CMD_FUN_SET_OP (Q_SELECT=1) on 0x08...",
+                    phase = SwitchPhase.TestingMcu(summary5),
+                )
+            }
+            appendLog(LogLevel.STEP, "Step 5: MCU command test (following Linux mt7601u mcu.c / dma.h)", null)
+            when (
+                val mcuOutcome = Mt7601uMcuTester.runMcuCommandTest(
+                    manager = manager,
+                    device = devStep5,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uMcuTester.McuTestOutcome.Completed -> {
+                    val result = mcuOutcome.result
+                    _uiState.update {
+                        it.copy(
+                            isTestingMcu = false,
+                            mt7601uMcuTestResult = result,
+                            mcuStatusNote = "${result.summaryHeadline} (${result.rxBytesCount}B in ${result.elapsedMs}ms)",
+                            phase = SwitchPhase.McuTested(summary5, result),
+                        )
+                    }
+                    val passed = result.responded
+                    appendStepSummary(
+                        step = 5,
+                        passed = passed,
+                        keyLine2 = "${result.summaryHeadline} | tx_seq=${result.seq} rx_seq=${result.parsedRxSeq ?: "N/A"}",
+                        keyLine3 = "rx=${result.rxBytesCount}B ret=${result.rxReturnCode} time=${result.elapsedMs}ms evt=${result.parsedEvtType ?: "N/A"}",
+                        statusLine4 = "Q_SELECT=1 on EP 0x08 -> EP 0x85",
+                        errorCode = if (passed) "NONE" else "NO_MCU_RESPONSE (ret=${result.rxReturnCode})",
+                    )
+                    if (!passed) {
+                        failSwitch("MCU did not respond on EP 0x85", result.summaryHeadline)
+                        failRunAll(5, "MCU Command Test", "NO_MCU_RESPONSE (ret=${result.rxReturnCode})")
+                        return@launch
+                    }
+                    markStepPassed(5)
+                }
+
+                is Mt7601uMcuTester.McuTestOutcome.FirmwareNotRunning -> {
+                    val regHex = mcuOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                    _uiState.update {
+                        it.copy(
+                            isTestingMcu = false,
+                            mcuStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = mcuOutcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("COM_REG0 != 1", msg)
+                    appendStepSummary(5, false, "COM_REG0=$regHex (!= 1)", "CMD=CMD_FUN_SET_OP", "Action: Run Step 3", "COM_REG0=$regHex")
+                    failRunAll(5, "MCU Command Test", "COM_REG0=$regHex")
+                    return@launch
+                }
+
+                is Mt7601uMcuTester.McuTestOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(isTestingMcu = false, mcuStatusNote = mcuOutcome.message)
+                    }
+                    failSwitch(mcuOutcome.message, "${mcuOutcome.operation}: ${mcuOutcome.detail}")
+                    appendStepSummary(5, false, "Failed at ${mcuOutcome.operation}", "CMD=CMD_FUN_SET_OP", "Aborted", mcuOutcome.detail)
+                    failRunAll(5, "MCU Command Test", mcuOutcome.detail)
+                    return@launch
+                }
+            }
+
+            // ---------- STEP 6: MAC INIT ----------
+            updateStepStatus(6, StepRunStatus.RUNNING)
+            val devStep6 = findTargetWifiUsbDevice()
+            if (devStep6 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 6", null)
+                appendStepSummary(6, false, "148F:7601 not attached", "MAC=N/A", "Action: Re-attach device", "DEVICE_NOT_FOUND")
+                failRunAll(6, "MAC Init", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep6, "148F:7601")) {
+                appendStepSummary(6, false, "USB permission denied", "MAC=N/A", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(6, "MAC Init", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            val summary6 = devStep6.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isInitializingMac = true,
+                    macInitStatusNote = "Programming MAC address, mac_reg table & RX EP 0x84...",
+                    phase = SwitchPhase.InitializingMac(summary6),
+                )
+            }
+            appendLog(LogLevel.STEP, "Step 6: MAC init (following Linux mt7601u init.c / initvals.h / mac.c / dma.c)", null)
+            when (
+                val macOutcome = Mt7601uMacInitializer.initMac(
+                    manager = manager,
+                    device = devStep6,
+                    cachedEeprom = _uiState.value.mt7601uEepromResult,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uMacInitializer.MacInitOutcome.Completed -> {
+                    val result = macOutcome.result
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            mt7601uEepromResult = it.mt7601uEepromResult ?: macOutcome.eepromLoaded,
+                            mt7601uMacInitResult = result,
+                            macInitStatusNote = "${result.summaryHeadline} · ${result.registersWritten} regs · ${result.mismatches.size} diff(s) · EP 0x%02X ready".format(
+                                result.rxEndpointAddress,
+                            ),
+                            phase = SwitchPhase.MacInitialized(summary6, result),
+                        )
+                    }
+                    appendStepSummary(
+                        step = 6,
+                        passed = true,
+                        keyLine2 = "MAC=${result.macAddress} | regs=${result.registersWritten} | diffs=${result.mismatches.size}",
+                        keyLine3 = "EP_RX=0x%02X (${result.rxMaxPacketSize}B, URB=${result.rxUrbSize}B) USB_DMA_CFG=${Mt7601uProtocol.formatU32Hex(result.usbDmaCfgValue)}".format(result.rxEndpointAddress),
+                        statusLine4 = "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlValue)} (RX/TX/RF=OFF)",
+                        errorCode = if (result.mismatches.isEmpty()) "NONE" else "READ_BACK_DIFF(${result.mismatches.size})",
+                    )
+                    markStepPassed(6, macAddress = result.macAddress)
+                }
+
+                is Mt7601uMacInitializer.MacInitOutcome.FirmwareNotRunning -> {
+                    val regHex = macOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            macInitStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = macOutcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("COM_REG0 != 1", msg)
+                    appendStepSummary(6, false, "COM_REG0=$regHex (!= 1)", "MAC=N/A", "Action: Run Step 3", "COM_REG0=$regHex")
+                    failRunAll(6, "MAC Init", "COM_REG0=$regHex")
+                    return@launch
+                }
+
+                is Mt7601uMacInitializer.MacInitOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(isInitializingMac = false, macInitStatusNote = macOutcome.message)
+                    }
+                    failSwitch(macOutcome.message, "${macOutcome.stepOrRegister}: ${macOutcome.detail}")
+                    appendStepSummary(6, false, "Failed at ${macOutcome.stepOrRegister}", "MAC init aborted", "Action: Unplug/replug dongle", macOutcome.detail)
+                    failRunAll(6, "MAC Init", macOutcome.detail)
+                    return@launch
+                }
+            }
+
+            // ---------- STEP 7: BBP CHECK + WCID INIT ----------
+            updateStepStatus(7, StepRunStatus.RUNNING)
+            val devStep7 = findTargetWifiUsbDevice()
+            if (devStep7 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 7", null)
+                appendStepSummary(7, false, "148F:7601 not attached", "BBP R0: not polled", "Action: Re-attach device", "DEVICE_NOT_FOUND")
+                failRunAll(7, "BBP Check + WCID Init", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep7, "148F:7601")) {
+                appendStepSummary(7, false, "USB permission denied", "BBP R0: not polled", "Grant USB Host permission", "USB_PERMISSION_DENIED")
+                failRunAll(7, "BBP Check + WCID Init", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            val summary7 = devStep7.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isCheckingBbpWcid = true,
+                    bbpWcidStatusNote = "Polling BBP R0 & clearing WCID/Key/WCID-attr memory...",
+                    phase = SwitchPhase.CheckingBbpWcid(summary7),
+                )
+            }
+            appendBothDirect(
+                LogLevel.STEP,
+                "Step 7: BBP check + WCID init (auto: serial 0x00030000 -> parallel 0x000B0000 -> reset fallback)",
+                null,
+            )
+            when (
+                val bbpOutcome = Mt7601uBbpWcidInitializer.runBbpCheckAndWcidInit(
+                    manager = manager,
+                    device = devStep7,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.Completed -> {
+                    val result = bbpOutcome.result
+                    _uiState.update { st ->
+                        val list = st.runAllState.stepStatuses.toMutableList()
+                        list[6] = StepRunStatus.PASS
+                        st.copy(
+                            isCheckingBbpWcid = false,
+                            mt7601uBbpWcidResult = result,
+                            bbpWcidStatusNote = "${result.summaryHeadline} · mode=${result.bbpModeUsed} · ${result.totalWordsWritten} words cleared · ${result.mismatches.size} diff(s)",
+                            phase = SwitchPhase.BbpWcidInitialized(summary7, result),
+                            runAllState = st.runAllState.copy(
+                                isRunning = false,
+                                currentStep = null,
+                                stepStatuses = list,
+                                failedStep = null,
+                                failedStepName = null,
+                                failedSummary5Lines = null,
+                                completed = true,
+                                allPassed = true,
+                                bbpR0Byte = result.bbpVersionByte,
+                                bbpModeUsed = result.bbpModeUsed,
+                            ),
+                        )
+                    }
+                    val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
+                    appendBothDirect(
+                        LogLevel.SUCCESS,
+                        "RUN ALL COMPLETE: Steps 1-7 PASS | MAC=$finalMac | BBP R0=0x%02X (%s)".format(
+                            result.bbpVersionByte,
+                            result.bbpModeUsed,
+                        ),
+                        "No RF, RX, TX, or radio enabled.",
+                    )
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FirmwareNotRunning -> {
+                    val regHex = bbpOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            bbpWcidStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = bbpOutcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("COM_REG0 != 1", msg)
+                    failRunAll(7, "BBP Check + WCID Init", "COM_REG0=$regHex")
+                    return@launch
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.BbpNotReady -> {
+                    _uiState.update {
+                        it.copy(isCheckingBbpWcid = false, bbpWcidStatusNote = bbpOutcome.message)
+                    }
+                    failSwitch(
+                        bbpOutcome.message,
+                        "MT_BBP_CSR_CFG (0x101C) R0 remained 0x%02X (%d tries, modes=%s, fallback=%s)".format(
+                            bbpOutcome.lastR0Value,
+                            bbpOutcome.attempts,
+                            bbpOutcome.modesSummary,
+                            if (bbpOutcome.fallbackResetUsed) "used" else "not used",
+                        ),
+                    )
+                    failRunAll(7, "BBP Check + WCID Init", "BBP R0=0x%02X".format(bbpOutcome.lastR0Value))
+                    return@launch
+                }
+
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(isCheckingBbpWcid = false, bbpWcidStatusNote = bbpOutcome.message)
+                    }
+                    failSwitch(bbpOutcome.message, "${bbpOutcome.stepOrRegister}: ${bbpOutcome.detail}")
+                    failRunAll(7, "BBP Check + WCID Init", bbpOutcome.detail)
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureDevicePermission(
+        manager: UsbManager,
+        device: UsbDevice,
+        label: String,
+    ): Boolean {
+        if (manager.hasPermission(device)) return true
+        appendLog(LogLevel.STEP, "Requesting USB Host permission for $label...")
+        val deferred = CompletableDeferred<Boolean>()
+        pendingPermissionDeferred?.cancel()
+        pendingPermissionDeferred = deferred
+        _uiState.update { it.copy(phase = SwitchPhase.RequestingPermission) }
+
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val intent = Intent(ACTION_USB_PERMISSION).apply {
+            setPackage(appContext.packageName)
+        }
+        val pendingIntent = PendingIntent.getBroadcast(appContext, 0, intent, flags)
+        manager.requestPermission(device, pendingIntent)
+
+        val granted = withTimeoutOrNull(60_000L) {
+            deferred.await()
+        } ?: false
+        if (pendingPermissionDeferred === deferred) {
+            pendingPermissionDeferred = null
+        }
+        return granted
+    }
+
+    private suspend fun sendScsiBotSwitchAndCheckCsw(
+        manager: UsbManager,
+        device: UsbDevice,
+        payload: ByteArray,
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        var connection: UsbDeviceConnection? = null
+        var claimedInterface: UsbInterface? = null
+        try {
+            if (device.interfaceCount == 0) {
+                return@withContext false to "Device reports 0 interfaces"
+            }
+            val intf0 = device.getInterface(0)
+            val (epOut, epIn) = resolveEndpoints(intf0)
+            if (epOut == null || epIn == null) {
+                return@withContext false to "Required bulk endpoints missing on interface 0"
+            }
+            connection = manager.openDevice(device)
+                ?: return@withContext false to "openDevice() returned null"
+            if (!connection.claimInterface(intf0, true)) {
+                return@withContext false to "claimInterface(0, force=true) returned false"
+            }
+            claimedInterface = intf0
+
+            val cbwDesc = ScsiBotProtocol.describeCbwIfValid(payload)
+            appendLog(
+                LogLevel.TX,
+                "Step 1 Bulk OUT ep 0x%02X (${payload.size} bytes)".format(epOut.address),
+                buildString {
+                    if (cbwDesc != null) appendLine(cbwDesc)
+                    append(ScsiBotProtocol.formatHex(payload))
+                },
+            )
+
+            val outResult = connection.bulkTransfer(
+                epOut,
+                payload,
+                payload.size,
+                UsbTargetConstants.USB_BULK_TIMEOUT_MS,
+            )
+            if (outResult < 0 || outResult != payload.size) {
+                return@withContext false to "bulkTransfer OUT failed (ret=$outResult, expected=${payload.size})"
+            }
+
+            val rxSize = epIn.maxPacketSize.coerceAtLeast(512)
+            val rxBuffer = ByteArray(rxSize)
+            val inResult = connection.bulkTransfer(
+                epIn,
+                rxBuffer,
+                rxBuffer.size,
+                UsbTargetConstants.USB_BULK_TIMEOUT_MS,
+            )
+            if (inResult < 0) {
+                delay(400L)
+                val detachedNow = findTargetMassStorageUsbDevice() == null || findTargetWifiUsbDevice() != null
+                if (detachedNow) {
+                    appendLog(
+                        LogLevel.INFO,
+                        "148F:2878 disconnected immediately after OUT (ret=$inResult) to re-enumerate",
+                    )
+                    return@withContext true to "DETACHED_AFTER_OUT"
+                }
+                return@withContext false to "bulkTransfer IN (CSW) failed (ret=$inResult)"
+            }
+
+            val rxSlice = rxBuffer.copyOfRange(0, inResult)
+            val csw = ScsiBotProtocol.parseCsw(rxBuffer, inResult)
+            if (csw != null) {
+                appendLog(
+                    if (csw.isSuccess) LogLevel.RX else LogLevel.WARN,
+                    "Step 1 CSW RX ($inResult bytes): ${csw.statusLabel}",
+                    "Sig=0x%08X (%s), Tag=0x%08X, Residue=%d\nRaw: %s".format(
+                        csw.signature,
+                        if (csw.isSignatureValid) "valid USBS" else "INVALID sig!",
+                        csw.tag,
+                        csw.dataResidue,
+                        ScsiBotProtocol.formatHex(rxSlice),
+                    ),
+                )
+                return@withContext if (csw.isSuccess) {
+                    true to "CSW=0x00"
+                } else {
+                    false to "SCSI command rejected: ${csw.statusLabel}"
+                }
+            }
+            false to "Malformed or short CSW ($inResult bytes)"
+        } catch (e: Exception) {
+            false to "USB switch exception: ${e.message ?: e::class.java.simpleName}"
+        } finally {
+            if (connection != null && claimedInterface != null) {
+                runCatching { connection.releaseInterface(claimedInterface) }
+            }
+            runCatching { connection?.close() }
         }
     }
 
@@ -3539,6 +4569,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        pendingPermissionDeferred?.cancel()
+        pendingPermissionDeferred = null
         reenumerationTimeoutJob?.cancel()
         runCatching { appContext.unregisterReceiver(usbReceiver) }
     }

@@ -227,6 +227,28 @@ sealed interface SwitchPhase {
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
+enum class StepRunStatus {
+    PENDING,
+    RUNNING,
+    PASS,
+    FAIL,
+    SKIPPED,
+}
+
+data class RunAllState(
+    val isRunning: Boolean = false,
+    val currentStep: Int? = null,
+    val stepStatuses: List<StepRunStatus> = List(7) { StepRunStatus.PENDING },
+    val failedStep: Int? = null,
+    val failedStepName: String? = null,
+    val failedSummary5Lines: String? = null,
+    val completed: Boolean = false,
+    val allPassed: Boolean = false,
+    val macAddress: String? = null,
+    val bbpR0Byte: Int? = null,
+    val bbpModeUsed: String? = null,
+)
+
 data class UsbSwitcherUiState(
     val isUsbHostSupported: Boolean = true,
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
@@ -245,6 +267,7 @@ data class UsbSwitcherUiState(
     val mt7601uBbpWcidResult: Mt7601uBbpWcidResult? = null,
     val isCheckingBbpWcid: Boolean = false,
     val bbpWcidStatusNote: String? = null,
+    val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
     val phase: SwitchPhase = SwitchPhase.Idle,

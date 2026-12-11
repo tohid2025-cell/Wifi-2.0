@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
@@ -114,7 +115,9 @@ import com.example.usb.LogEntry
 import com.example.usb.LogLevel
 import com.example.usb.Mt7601uProbeResult
 import com.example.usb.Mt7601uProtocol
+import com.example.usb.RunAllState
 import com.example.usb.ScsiBotProtocol
+import com.example.usb.StepRunStatus
 import com.example.usb.SwitchMessagePreset
 import com.example.usb.SwitchPhase
 import com.example.usb.UsbDeviceSummary
@@ -128,6 +131,7 @@ import kotlinx.coroutines.launch
 fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
     onRefreshDevices: () -> Unit,
+    onRunAll: () -> Unit,
     onStartStandardSwitch: () -> Unit,
     onInspectMt7601u: () -> Unit,
     onSendCustomMessage: () -> Unit,
@@ -336,6 +340,7 @@ fun UsbSwitcherScreen(
                     ) {
                         ControlPaneContent(
                             state = state,
+                            onRunAll = onRunAll,
                             onStartStandardSwitch = onStartStandardSwitch,
                             onInspectMt7601u = onInspectMt7601u,
                             onSendCustomMessage = onSendCustomMessage,
@@ -403,6 +408,7 @@ fun UsbSwitcherScreen(
                     ) {
                         ControlPaneContent(
                             state = state,
+                            onRunAll = onRunAll,
                             onStartStandardSwitch = onStartStandardSwitch,
                             onInspectMt7601u = onInspectMt7601u,
                             onSendCustomMessage = onSendCustomMessage,
@@ -461,6 +467,7 @@ fun UsbSwitcherScreen(
 @Composable
 private fun ControlPaneContent(
     state: UsbSwitcherUiState,
+    onRunAll: () -> Unit,
     onStartStandardSwitch: () -> Unit,
     onInspectMt7601u: () -> Unit,
     onSendCustomMessage: () -> Unit,
@@ -487,6 +494,22 @@ private fun ControlPaneContent(
     onRunBbpWcidInit: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
+    val isUsbBusy = state.runAllState.isRunning ||
+        state.phase is SwitchPhase.UploadingFirmware ||
+        state.phase is SwitchPhase.InspectingMt7601u ||
+        state.phase is SwitchPhase.RequestingPermission ||
+        state.phase is SwitchPhase.Switching ||
+        state.phase is SwitchPhase.ReadingEeprom ||
+        state.phase is SwitchPhase.TestingMcu ||
+        state.phase is SwitchPhase.InitializingMac ||
+        state.phase is SwitchPhase.CheckingBbpWcid ||
+        state.isReadingEeprom ||
+        state.isTestingMcu ||
+        state.isInitializingMac ||
+        state.isCheckingBbpWcid ||
+        state.firmwareState.isDownloading ||
+        state.firmwareState.isUploading
+
     if (state.updateState.updateAvailable) {
         UpdateAvailableBanner(
             updateState = state.updateState,
@@ -509,6 +532,12 @@ private fun ControlPaneContent(
         }
     }
 
+    RunAllControlAndSummaryCard(
+        runAllState = state.runAllState,
+        isOtherUsbBusy = !state.runAllState.isRunning && isUsbBusy,
+        onRunAll = onRunAll,
+    )
+
     DeviceStatusCard(state = state)
 
     if (state.phase is SwitchPhase.Failed) {
@@ -522,19 +551,6 @@ private fun ControlPaneContent(
         onToggleAlternateComposer = onToggleAlternateComposer,
         onSendBotReset = onSendBotReset,
     )
-
-    val isUsbBusy = state.phase is SwitchPhase.UploadingFirmware ||
-        state.phase is SwitchPhase.InspectingMt7601u ||
-        state.phase is SwitchPhase.RequestingPermission ||
-        state.phase is SwitchPhase.Switching ||
-        state.phase is SwitchPhase.ReadingEeprom ||
-        state.phase is SwitchPhase.TestingMcu ||
-        state.phase is SwitchPhase.InitializingMac ||
-        state.phase is SwitchPhase.CheckingBbpWcid ||
-        state.isReadingEeprom ||
-        state.isTestingMcu ||
-        state.isInitializingMac ||
-        state.isCheckingBbpWcid
 
     Mt7601uFirmwareCard(
         firmwareState = state.firmwareState,
@@ -648,7 +664,8 @@ private fun UpdateAvailableBanner(
 private fun DeviceStatusCard(state: UsbSwitcherUiState) {
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
-    val isBusy = state.phase is SwitchPhase.Switching ||
+    val isBusy = state.runAllState.isRunning ||
+        state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.AwaitingReenumeration ||
         state.phase is SwitchPhase.InspectingMt7601u ||
@@ -963,7 +980,8 @@ private fun PrimaryActionControls(
     onToggleAlternateComposer: () -> Unit,
     onSendBotReset: () -> Unit,
 ) {
-    val isBusy = state.phase is SwitchPhase.Switching ||
+    val isBusy = state.runAllState.isRunning ||
+        state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.UploadingFirmware ||
@@ -2187,6 +2205,217 @@ private fun LogEntryRow(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RunAllControlAndSummaryCard(
+    runAllState: RunAllState,
+    isOtherUsbBusy: Boolean,
+    onRunAll: () -> Unit,
+) {
+    val borderColor = when {
+        runAllState.allPassed -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.75f)
+        runAllState.failedStep != null -> MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
+        runAllState.isRunning -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("run_all_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Button(
+                onClick = onRunAll,
+                enabled = !runAllState.isRunning && !isOtherUsbBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("run_all_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+            ) {
+                if (runAllState.isRunning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Running Step ${runAllState.currentStep ?: 1}/7...",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_run_all),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+
+            Text(
+                text = "Defaults: Skip vendor_reset ON · FW chunk 4096 B · Auto cache/download · No RF/RX/TX",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (runAllState.isRunning || runAllState.completed) {
+                val stepLabels = listOf(
+                    "1:Switch",
+                    "2:Regs",
+                    "3:FW",
+                    "4:EEPROM",
+                    "5:MCU",
+                    "6:MAC",
+                    "7:BBP/WCID",
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, borderColor.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("run_all_summary_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = when {
+                                    runAllState.allPassed -> "Final Summary: Steps 1–7 PASS"
+                                    runAllState.failedStep != null ->
+                                        "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 7..."
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = when {
+                                    runAllState.allPassed -> MaterialTheme.colorScheme.tertiary
+                                    runAllState.failedStep != null -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.primary
+                                },
+                            )
+                            if (runAllState.allPassed) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "All 7 steps passed",
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            } else if (runAllState.failedStep != null) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = "Step failed",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            runAllState.stepStatuses.forEachIndexed { idx, status ->
+                                val (bg, fg, statusText) = when (status) {
+                                    StepRunStatus.PASS -> Triple(
+                                        MaterialTheme.colorScheme.tertiaryContainer,
+                                        MaterialTheme.colorScheme.onTertiaryContainer,
+                                        "PASS",
+                                    )
+                                    StepRunStatus.FAIL -> Triple(
+                                        MaterialTheme.colorScheme.errorContainer,
+                                        MaterialTheme.colorScheme.onErrorContainer,
+                                        "FAIL",
+                                    )
+                                    StepRunStatus.RUNNING -> Triple(
+                                        MaterialTheme.colorScheme.primaryContainer,
+                                        MaterialTheme.colorScheme.onPrimaryContainer,
+                                        "RUN",
+                                    )
+                                    StepRunStatus.SKIPPED -> Triple(
+                                        MaterialTheme.colorScheme.background,
+                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                        "SKIP",
+                                    )
+                                    StepRunStatus.PENDING -> Triple(
+                                        MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                        "WAIT",
+                                    )
+                                }
+                                EventBadge(
+                                    label = "${stepLabels.getOrElse(idx) { "S${idx + 1}" }} $statusText",
+                                    containerColor = bg,
+                                    contentColor = fg,
+                                )
+                            }
+                        }
+
+                        val macDisplay = runAllState.macAddress ?: "N/A"
+                        val bbpDisplay = runAllState.bbpR0Byte?.let { byteVal ->
+                            "0x%02X (%s)".format(byteVal, runAllState.bbpModeUsed ?: "serial")
+                        } ?: "N/A"
+                        Text(
+                            text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+
+                        if (runAllState.failedStep != null && !runAllState.failedSummary5Lines.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("run_all_failure_summary"),
+                            ) {
+                                Text(
+                                    text = runAllState.failedSummary5Lines,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
