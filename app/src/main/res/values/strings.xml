@@ -30,6 +30,7 @@
     <string name="action_mcu_command_test">MCU command test</string>
     <string name="action_mac_init">MAC init</string>
     <string name="action_bbp_wcid_init">BBP check + WCID init</string>
-    <string name="action_run_all">RUN ALL (Steps 1–7)</string>
+    <string name="action_bbp_init">BBP init</string>
+    <string name="action_run_all">RUN ALL (Steps 1–8)</string>
     <string name="action_import_firmware_file">Import firmware from file</string>
 </resources>

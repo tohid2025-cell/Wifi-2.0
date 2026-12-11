@@ -187,6 +187,24 @@ data class Mt7601uBbpWcidResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uBbpRegMismatch(
+    val index: Int,
+    val bbpReg: Int,
+    val writtenValue: Int,
+    val readBackValue: Int,
+    val sourceGroup: String,
+)
+
+data class Mt7601uBbpInitResult(
+    val bbpVersionByte: Int,
+    val commonCount: Int,
+    val chipCount: Int,
+    val registersWritten: Int,
+    val mismatches: List<Mt7601uBbpRegMismatch>,
+    val macSysCtrlValue: Int,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -224,6 +242,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uBbpWcidResult,
     ) : SwitchPhase
+    data class InitializingBbp(val device: UsbDeviceSummary) : SwitchPhase
+    data class BbpInitialized(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uBbpInitResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -238,7 +261,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(7) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(8) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -247,6 +270,8 @@ data class RunAllState(
     val macAddress: String? = null,
     val bbpR0Byte: Int? = null,
     val bbpModeUsed: String? = null,
+    val bbpRegsWritten: Int? = null,
+    val bbpMismatchesCount: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -267,6 +292,9 @@ data class UsbSwitcherUiState(
     val mt7601uBbpWcidResult: Mt7601uBbpWcidResult? = null,
     val isCheckingBbpWcid: Boolean = false,
     val bbpWcidStatusNote: String? = null,
+    val mt7601uBbpInitResult: Mt7601uBbpInitResult? = null,
+    val isInitializingBbp: Boolean = false,
+    val bbpInitStatusNote: String? = null,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

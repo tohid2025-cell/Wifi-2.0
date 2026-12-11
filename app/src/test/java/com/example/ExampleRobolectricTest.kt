@@ -23,16 +23,16 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `app version is v1_14 and shown in first log line`() {
-    assertEquals("1.14", BuildConfig.VERSION_NAME)
-    assertEquals(15, BuildConfig.VERSION_CODE)
+  fun `app version is v1_15 and shown in first log line`() {
+    assertEquals("1.15", BuildConfig.VERSION_NAME)
+    assertEquals(16, BuildConfig.VERSION_CODE)
     assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
     assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
-    assertTrue("First log entry must exist and include v1.14", firstLog != null && firstLog.title.contains("v1.14"))
+    assertTrue("First log entry must exist and include v1.15", firstLog != null && firstLog.title.contains("v1.15"))
 
     assertEquals(true, viewModel.uiState.value.firmwareState.skipVendorReset)
     assertEquals(4096, viewModel.uiState.value.firmwareState.chunkPayloadBytes)
@@ -45,8 +45,8 @@ class ExampleRobolectricTest {
     val keyLogs = viewModel.buildEssentialLogs()
     val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
     val fullLogs = viewModel.buildFullDetailedTextLogs()
-    assertTrue(keyLogs.contains("v1.14"))
-    assertTrue(lastLogs.contains("v1.14"))
-    assertTrue(fullLogs.contains("v1.14"))
+    assertTrue(keyLogs.contains("v1.15"))
+    assertTrue(lastLogs.contains("v1.15"))
+    assertTrue(fullLogs.contains("v1.15"))
   }
 }

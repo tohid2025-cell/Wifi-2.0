@@ -156,6 +156,7 @@ fun UsbSwitcherScreen(
     onRunMcuCommandTest: () -> Unit,
     onInitMac: () -> Unit,
     onRunBbpWcidInit: () -> Unit,
+    onRunBbpInit: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
@@ -365,6 +366,7 @@ fun UsbSwitcherScreen(
                             onRunMcuCommandTest = onRunMcuCommandTest,
                             onInitMac = onInitMac,
                             onRunBbpWcidInit = onRunBbpWcidInit,
+                            onRunBbpInit = onRunBbpInit,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -433,6 +435,7 @@ fun UsbSwitcherScreen(
                             onRunMcuCommandTest = onRunMcuCommandTest,
                             onInitMac = onInitMac,
                             onRunBbpWcidInit = onRunBbpWcidInit,
+                            onRunBbpInit = onRunBbpInit,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -492,6 +495,7 @@ private fun ControlPaneContent(
     onRunMcuCommandTest: () -> Unit,
     onInitMac: () -> Unit,
     onRunBbpWcidInit: () -> Unit,
+    onRunBbpInit: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -503,10 +507,12 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.TestingMcu ||
         state.phase is SwitchPhase.InitializingMac ||
         state.phase is SwitchPhase.CheckingBbpWcid ||
+        state.phase is SwitchPhase.InitializingBbp ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
         state.isCheckingBbpWcid ||
+        state.isInitializingBbp ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -597,6 +603,12 @@ private fun ControlPaneContent(
         onRunBbpWcidInit = onRunBbpWcidInit,
     )
 
+    Mt7601uBbpInitCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunBbpInit = onRunBbpInit,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -676,7 +688,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
         state.phase is SwitchPhase.InitializingMac ||
-        state.phase is SwitchPhase.CheckingBbpWcid
+        state.phase is SwitchPhase.CheckingBbpWcid ||
+        state.phase is SwitchPhase.InitializingBbp
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -718,6 +731,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.InitializingBbp -> "Initializing BBP (Step 8)..."
+                            state.phase is SwitchPhase.BbpInitialized -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.CheckingBbpWcid -> "Checking BBP R0 & Clearing WCID..."
                             state.phase is SwitchPhase.BbpWcidInitialized -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.InitializingMac -> "Initializing MAC & RX EP 0x84..."
@@ -991,7 +1006,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.ReadingEeprom ||
         state.phase is SwitchPhase.TestingMcu ||
         state.phase is SwitchPhase.InitializingMac ||
-        state.phase is SwitchPhase.CheckingBbpWcid
+        state.phase is SwitchPhase.CheckingBbpWcid ||
+        state.phase is SwitchPhase.InitializingBbp
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
@@ -2354,7 +2370,7 @@ private fun RunAllControlAndSummaryCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/7...",
+                        text = "Running Step ${runAllState.currentStep ?: 1}/8...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2386,6 +2402,7 @@ private fun RunAllControlAndSummaryCard(
                     "5:MCU",
                     "6:MAC",
                     "7:BBP/WCID",
+                    "8:BBP Init",
                 )
 
                 Surface(
@@ -2407,12 +2424,12 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed -> "Final Summary: Steps 1–7 PASS"
+                                    runAllState.allPassed -> "Final Summary: Steps 1–8 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
-                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 7..."
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 8..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when {
@@ -2424,7 +2441,7 @@ private fun RunAllControlAndSummaryCard(
                             if (runAllState.allPassed) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "All 7 steps passed",
+                                    contentDescription = "All 8 steps passed",
                                     tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -2483,8 +2500,12 @@ private fun RunAllControlAndSummaryCard(
                             val bbpDisplay = runAllState.bbpR0Byte?.let { byteVal ->
                                 "0x%02X (%s)".format(byteVal, runAllState.bbpModeUsed ?: "serial")
                             } ?: "N/A"
+                            val bbpInitDisplay = runAllState.bbpRegsWritten?.let { written ->
+                                val diffCount = runAllState.bbpMismatchesCount ?: 0
+                                "   ·   BBP: ${written}w (${diffCount} diff)"
+                            } ?: ""
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),
