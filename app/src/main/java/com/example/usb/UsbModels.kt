@@ -205,6 +205,28 @@ data class Mt7601uBbpInitResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uRfRegMismatch(
+    val index: Int,
+    val bank: Int,
+    val rfReg: Int,
+    val writtenValue: Int,
+    val readBackValue: Int,
+    val sourceGroup: String,
+)
+
+data class Mt7601uRfInitResult(
+    val rfFreqOff: Int,
+    val rfFreqOffFromEeprom: Boolean,
+    val centralCount: Int,
+    val channelCount: Int,
+    val vgaCount: Int,
+    val registersWritten: Int,
+    val mismatches: List<Mt7601uRfRegMismatch>,
+    val bbpVersionByte: Int,
+    val macSysCtrlValue: Int,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -247,6 +269,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uBbpInitResult,
     ) : SwitchPhase
+    data class InitializingRf(val device: UsbDeviceSummary) : SwitchPhase
+    data class RfInitialized(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uRfInitResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -261,7 +288,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(8) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(9) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -272,6 +299,9 @@ data class RunAllState(
     val bbpModeUsed: String? = null,
     val bbpRegsWritten: Int? = null,
     val bbpMismatchesCount: Int? = null,
+    val rfRegsWritten: Int? = null,
+    val rfMismatchesCount: Int? = null,
+    val rfFreqOff: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -295,6 +325,9 @@ data class UsbSwitcherUiState(
     val mt7601uBbpInitResult: Mt7601uBbpInitResult? = null,
     val isInitializingBbp: Boolean = false,
     val bbpInitStatusNote: String? = null,
+    val mt7601uRfInitResult: Mt7601uRfInitResult? = null,
+    val isInitializingRf: Boolean = false,
+    val rfInitStatusNote: String? = null,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

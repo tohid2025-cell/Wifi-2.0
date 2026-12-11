@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                     onInitMac = viewModel::initMac,
                     onRunBbpWcidInit = viewModel::runBbpCheckAndWcidInit,
                     onRunBbpInit = viewModel::runBbpInit,
+                    onRunRfInit = viewModel::runRfInit,
                     onClearLogs = viewModel::clearLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,
                     onBuildLastLogs = { viewModel.buildPlainTextLogs(lastN = 40) },
