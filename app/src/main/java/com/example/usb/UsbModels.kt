@@ -227,6 +227,48 @@ data class Mt7601uRfInitResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uCalEepromParams(
+    val nicConf1: Int,
+    val hasTssi: Boolean,
+    val tssiEnabled: Boolean,
+    val refTemp: Int,
+    val lnaGain: Int,
+    val rssiOffset0: Int,
+    val rssiOffset1: Int,
+    val tssiSlope: Int,
+    val tssiTx0DeltaOffset: Int,
+    val tssiOffset0: Int,
+    val tssiOffset1: Int,
+    val tssiOffset2: Int,
+)
+
+data class Mt7601uCalItemLog(
+    val id: String,
+    val description: String,
+    val status: String,
+    val elapsedMs: Long? = null,
+    val seq: Int? = null,
+)
+
+data class Mt7601uCalResult(
+    val itemsDone: Int,
+    val totalActiveItems: Int,
+    val skippedItems: List<String>,
+    val eepromParams: Mt7601uCalEepromParams,
+    val rawTemp: Int,
+    val currTemp: Int,
+    val dpdTemp: Int,
+    val tssiRes: List<Int>,
+    val tssiInitDb: Int,
+    val tssiInitHvgaDb: Int,
+    val initialTssiOffset: Int,
+    val tempModeLabel: String,
+    val bbpVersionByte: Int,
+    val macSysCtrlValue: Int,
+    val itemLogs: List<Mt7601uCalItemLog>,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -274,6 +316,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uRfInitResult,
     ) : SwitchPhase
+    data class Calibrating(val device: UsbDeviceSummary) : SwitchPhase
+    data class Calibrated(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uCalResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -288,7 +335,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(9) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(10) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -302,6 +349,8 @@ data class RunAllState(
     val rfRegsWritten: Int? = null,
     val rfMismatchesCount: Int? = null,
     val rfFreqOff: Int? = null,
+    val calItemsDone: Int? = null,
+    val calTemp: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -328,6 +377,9 @@ data class UsbSwitcherUiState(
     val mt7601uRfInitResult: Mt7601uRfInitResult? = null,
     val isInitializingRf: Boolean = false,
     val rfInitStatusNote: String? = null,
+    val mt7601uCalResult: Mt7601uCalResult? = null,
+    val isCalibrating: Boolean = false,
+    val calStatusNote: String? = null,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

@@ -191,6 +191,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 bbpInitStatusNote = if (summary.isWifiTarget) null else it.bbpInitStatusNote,
                                 mt7601uRfInitResult = if (summary.isWifiTarget) null else it.mt7601uRfInitResult,
                                 rfInitStatusNote = if (summary.isWifiTarget) null else it.rfInitStatusNote,
+                                mt7601uCalResult = if (summary.isWifiTarget) null else it.mt7601uCalResult,
+                                calStatusNote = if (summary.isWifiTarget) null else it.calStatusNote,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -255,6 +257,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 bbpInitStatusNote = if (isWifiDetached) null else it.bbpInitStatusNote,
                                 mt7601uRfInitResult = if (isWifiDetached) null else it.mt7601uRfInitResult,
                                 rfInitStatusNote = if (isWifiDetached) null else it.rfInitStatusNote,
+                                mt7601uCalResult = if (isWifiDetached) null else it.mt7601uCalResult,
+                                calStatusNote = if (isWifiDetached) null else it.calStatusNote,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -296,7 +300,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -377,7 +381,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.InitializingBbp ||
                         current.phase is SwitchPhase.BbpInitialized ||
                         current.phase is SwitchPhase.InitializingRf ||
-                        current.phase is SwitchPhase.RfInitialized
+                        current.phase is SwitchPhase.RfInitialized ||
+                        current.phase is SwitchPhase.Calibrating ||
+                        current.phase is SwitchPhase.Calibrated
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -388,7 +394,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.MacInitialized ||
                     current.phase is SwitchPhase.BbpWcidInitialized ||
                     current.phase is SwitchPhase.BbpInitialized ||
-                    current.phase is SwitchPhase.RfInitialized -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.RfInitialized ||
+                    current.phase is SwitchPhase.Calibrated -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -402,6 +409,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uBbpWcidResult = if (wifiTarget == null) null else current.mt7601uBbpWcidResult,
                 mt7601uBbpInitResult = if (wifiTarget == null) null else current.mt7601uBbpInitResult,
                 mt7601uRfInitResult = if (wifiTarget == null) null else current.mt7601uRfInitResult,
+                mt7601uCalResult = if (wifiTarget == null) null else current.mt7601uCalResult,
                 phase = updatedPhase,
             )
         }
@@ -1513,6 +1521,133 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     failSwitch(
                         message = outcome.message,
                         detail = "${outcome.stepOrRegister}: ${outcome.detail}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun runCalibration() {
+        val currentState = _uiState.value
+        if (currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 10 blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(calStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            appendStepSummary(
+                step = 10,
+                passed = false,
+                keyLine2 = "ItemsDone=0/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} (e,k skipped) | FailedItem=FW_COM_REG0",
+                keyLine3 = "Firmware not running (COM_REG0 != 1)",
+                statusLine4 = "MAC_SYS_CTRL=N/A | BBP_R0=N/A",
+                errorCode = "COM_REG0_NOT_1",
+            )
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            appendStepSummary(10, false, "ItemsDone=0 | FailedItem=NO_USB_MANAGER", "UsbManager unavailable", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "NO_USB_MANAGER")
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Steps 3-9 before Step 10.",
+            )
+            appendStepSummary(10, false, "ItemsDone=0 | FailedItem=DEVICE_NOT_FOUND", "148F:7601 not connected", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 10...")
+            requestDevicePermission(device) {
+                runCalibration()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isCalibrating = true,
+                calStatusNote = "Running Step 10 calibration (a..n, skipping rxdc_cal e,k)...",
+                phase = SwitchPhase.Calibrating(summary),
+            )
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 10: Calibration (following Linux mt7601u phy.c/mcu.c/init.c; rxdc_cal e,k skipped; MAC_SYS_CTRL stays 0x00000000)",
+            null,
+        )
+
+        val eepromBytes = currentState.mt7601uEepromResult?.rawBytes
+        viewModelScope.launch {
+            when (
+                val outcome = Mt7601uCalibrator.runCalibration(
+                    manager = manager,
+                    device = device,
+                    eepromBytes = eepromBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uCalibrator.CalOutcome.Completed -> {
+                    val result = outcome.result
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            mt7601uCalResult = result,
+                            calStatusNote = "${result.summaryHeadline} · currTemp=${result.currTemp} · BBP_R0=0x%02X".format(
+                                result.bbpVersionByte,
+                            ),
+                            phase = SwitchPhase.Calibrated(summary, result),
+                        )
+                    }
+                }
+
+                is Mt7601uCalibrator.CalOutcome.FirmwareNotRunning -> {
+                    val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            calStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = outcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                }
+
+                is Mt7601uCalibrator.CalOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            calStatusNote = "${outcome.failedItem}: ${outcome.detail}",
+                        )
+                    }
+                    failSwitch(
+                        message = outcome.message,
+                        detail = "${outcome.failedItem}: ${outcome.detail}",
                     )
                 }
             }
@@ -3188,6 +3323,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 10:") ||
                     it.title.startsWith("Step 9:") ||
                     it.title.startsWith("Step 8:") ||
                     it.title.startsWith("Step 7:") ||
@@ -3216,6 +3352,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         return out.joinToString("\n")
+    }
+
+    fun buildCopySummaryLogs(): String {
+        val snapshot = _uiState.value
+        return StepLogFormatter.buildCopySummaryText(
+            logs = snapshot.logs,
+            runAllState = snapshot.runAllState,
+        )
     }
 
     fun saveLogsToUri(uri: Uri, onComplete: (Boolean, String) -> Unit) {
@@ -3801,11 +3945,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    // ==================== RUN ALL (STEPS 1-9 ORCHESTRATOR) ====================
+    // ==================== RUN ALL (STEPS 1-10 ORCHESTRATOR) ====================
 
     fun runAllSteps() {
         val current = _uiState.value
         if (current.runAllState.isRunning ||
+            current.isCalibrating ||
             current.isInitializingRf ||
             current.isInitializingBbp ||
             current.isCheckingBbpWcid ||
@@ -3848,7 +3993,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     runAllState = RunAllState(
                         isRunning = false,
                         currentStep = null,
-                        stepStatuses = List(9) { StepRunStatus.PENDING },
+                        stepStatuses = List(10) { StepRunStatus.PENDING },
                         failedStep = 0,
                         failedStepName = "Firmware not cached",
                         failedSummary5Lines = missingMsg,
@@ -3875,14 +4020,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 runAllState = RunAllState(
                     isRunning = true,
                     currentStep = 1,
-                    stepStatuses = List(9) { StepRunStatus.PENDING },
+                    stepStatuses = List(10) { StepRunStatus.PENDING },
                 ),
             )
         }
 
         appendBothDirect(
             LogLevel.STEP,
-            "RUN ALL started (offline): Steps 1-9 (skip_vendor_reset=ON, chunk=4096B)",
+            "RUN ALL started (offline): Steps 1-10 (skip_vendor_reset=ON, chunk=4096B)",
             "Using cached mt7601u.bin (${preflightCache.image.totalSize} B) | Auto-handles 148F:2878 -> 148F:7601.",
         )
 
@@ -3938,7 +4083,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
                     list[step - 1] = StepRunStatus.FAIL
-                    for (idx in step until 9) {
+                    for (idx in step until 10) {
                         list[idx] = StepRunStatus.SKIPPED
                     }
                     st.copy(
@@ -3948,6 +4093,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isCheckingBbpWcid = false,
                         isInitializingBbp = false,
                         isInitializingRf = false,
+                        isCalibrating = false,
                         firmwareState = st.firmwareState.copy(
                             isDownloading = false,
                             isUploading = false,
@@ -4806,14 +4952,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             ),
                             phase = SwitchPhase.RfInitialized(summary9, result),
                             runAllState = st.runAllState.copy(
-                                isRunning = false,
-                                currentStep = null,
                                 stepStatuses = list,
-                                failedStep = null,
-                                failedStepName = null,
-                                failedSummary5Lines = null,
-                                completed = true,
-                                allPassed = true,
                                 bbpR0Byte = result.bbpVersionByte,
                                 rfRegsWritten = result.registersWritten,
                                 rfMismatchesCount = result.mismatches.size,
@@ -4821,19 +4960,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             ),
                         )
                     }
-                    val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
-                    val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
-                    val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
-                    val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
-                    appendBothDirect(
-                        LogLevel.SUCCESS,
-                        "RUN ALL COMPLETE: Steps 1-9 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${result.registersWritten}w (${result.mismatches.size} diff)".format(
-                            result.bbpVersionByte,
-                        ),
-                        "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlValue)} · B0_R12=0x%02X · No cal/channel/RX/TX/radio enabled.".format(
-                            result.rfFreqOff,
-                        ),
-                    )
                 }
 
                 is Mt7601uRfInitializer.RfInitOutcome.FirmwareNotRunning -> {
@@ -4860,6 +4986,130 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     failSwitch(rfInitOutcome.message, "${rfInitOutcome.stepOrRegister}: ${rfInitOutcome.detail}")
                     failRunAll(9, "RF Init", rfInitOutcome.detail)
+                    return@launch
+                }
+            }
+
+            // ---------- STEP 10: CALIBRATION ----------
+            updateStepStatus(10, StepRunStatus.RUNNING)
+            val devStep10 = findTargetWifiUsbDevice()
+            if (devStep10 == null) {
+                failSwitch("MT7601U (148F:7601) not attached before Step 10", null)
+                appendStepSummary(
+                    step = 10,
+                    passed = false,
+                    keyLine2 = "ItemsDone=0/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} (e,k skipped) | FailedItem=DEVICE_NOT_FOUND",
+                    keyLine3 = "148F:7601 not attached before Step 10",
+                    statusLine4 = "MAC_SYS_CTRL=N/A | BBP_R0=N/A",
+                    errorCode = "DEVICE_NOT_FOUND",
+                )
+                failRunAll(10, "Calibration", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep10, "148F:7601")) {
+                appendStepSummary(
+                    step = 10,
+                    passed = false,
+                    keyLine2 = "ItemsDone=0/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} (e,k skipped) | FailedItem=USB_PERMISSION_DENIED",
+                    keyLine3 = "USB permission denied for 148F:7601",
+                    statusLine4 = "MAC_SYS_CTRL=N/A | BBP_R0=N/A",
+                    errorCode = "USB_PERMISSION_DENIED",
+                )
+                failRunAll(10, "Calibration", "USB_PERMISSION_DENIED")
+                return@launch
+            }
+            val summary10 = devStep10.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isCalibrating = true,
+                    calStatusNote = "Running Step 10 calibration (a..n, skipping rxdc_cal e,k)...",
+                    phase = SwitchPhase.Calibrating(summary10),
+                )
+            }
+            appendBothDirect(
+                LogLevel.STEP,
+                "Step 10: Calibration (following Linux mt7601u phy.c/mcu.c/init.c; rxdc_cal e,k skipped; MAC_SYS_CTRL stays 0x00000000)",
+                null,
+            )
+            val eepromBytesStep10 = _uiState.value.mt7601uEepromResult?.rawBytes
+            when (
+                val calOutcome = Mt7601uCalibrator.runCalibration(
+                    manager = manager,
+                    device = devStep10,
+                    eepromBytes = eepromBytesStep10,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uCalibrator.CalOutcome.Completed -> {
+                    val result = calOutcome.result
+                    _uiState.update { st ->
+                        val list = st.runAllState.stepStatuses.toMutableList()
+                        list[9] = StepRunStatus.PASS
+                        st.copy(
+                            isCalibrating = false,
+                            mt7601uCalResult = result,
+                            calStatusNote = "${result.summaryHeadline} · currTemp=${result.currTemp} · BBP_R0=0x%02X".format(
+                                result.bbpVersionByte,
+                            ),
+                            phase = SwitchPhase.Calibrated(summary10, result),
+                            runAllState = st.runAllState.copy(
+                                isRunning = false,
+                                currentStep = null,
+                                stepStatuses = list,
+                                failedStep = null,
+                                failedStepName = null,
+                                failedSummary5Lines = null,
+                                completed = true,
+                                allPassed = true,
+                                bbpR0Byte = result.bbpVersionByte,
+                                calItemsDone = result.itemsDone,
+                                calTemp = result.currTemp,
+                            ),
+                        )
+                    }
+                    val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
+                    val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
+                    val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
+                    val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
+                    val rfWritten = _uiState.value.runAllState.rfRegsWritten ?: 0
+                    val rfDiff = _uiState.value.runAllState.rfMismatchesCount ?: 0
+                    appendBothDirect(
+                        LogLevel.SUCCESS,
+                        "RUN ALL COMPLETE: Steps 1-10 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=${result.itemsDone}/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS}".format(
+                            result.bbpVersionByte,
+                        ),
+                        "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlValue)} · temp=${result.currTemp} · No channel/radio/RX/TX enabled.",
+                    )
+                }
+
+                is Mt7601uCalibrator.CalOutcome.FirmwareNotRunning -> {
+                    val regHex = calOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            calStatusNote = msg,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = false,
+                                lastComReg0Value = calOutcome.comReg0Value,
+                            ),
+                        )
+                    }
+                    failSwitch("COM_REG0 != 1", msg)
+                    failRunAll(10, "Calibration", "COM_REG0=$regHex")
+                    return@launch
+                }
+
+                is Mt7601uCalibrator.CalOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            calStatusNote = "${calOutcome.failedItem}: ${calOutcome.detail}",
+                        )
+                    }
+                    failSwitch(calOutcome.message, "${calOutcome.failedItem}: ${calOutcome.detail}")
+                    failRunAll(10, "Calibration", "${calOutcome.failedItem}: ${calOutcome.detail}")
                     return@launch
                 }
             }

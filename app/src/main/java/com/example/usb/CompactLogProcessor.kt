@@ -7,6 +7,8 @@ package com.example.usb
  */
 object StepLogFormatter {
 
+    private val STEP_SUMMARY_TITLE_REGEX = Regex("""^=== STEP \d+ SUMMARY:""")
+
     fun formatFiveLineStepSummary(
         step: Int,
         passed: Boolean,
@@ -20,6 +22,103 @@ object StepLogFormatter {
         val detail = listOf(keyLine2, keyLine3, statusLine4, "Error: $errorCode")
             .joinToString("\n")
         return title to detail
+    }
+
+    fun buildCopySummaryText(
+        logs: List<LogEntry>,
+        runAllState: RunAllState,
+        maxLines: Int = 40,
+    ): String {
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
+
+        val runStartIdx = logs.indexOfLast {
+            it.level == LogLevel.STEP && (
+                it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 10:") ||
+                    it.title.startsWith("Step 9:") ||
+                    it.title.startsWith("Step 8:") ||
+                    it.title.startsWith("Step 7:") ||
+                    it.title.startsWith("Step 6:") ||
+                    it.title.startsWith("Step 5:") ||
+                    it.title.startsWith("Step 4:") ||
+                    it.title.startsWith("Step 3: Uploading firmware") ||
+                    it.title.startsWith("Step 3 (DIAGNOSTIC") ||
+                    it.title.startsWith("Step 3 (SPLIT TEST") ||
+                    it.title.startsWith("Step 2.1:") ||
+                    it.title.startsWith("Step 1:")
+                )
+        }.takeIf { it >= 0 } ?: 0
+
+        val currentRunLogs = if (logs.isEmpty()) emptyList() else logs.subList(runStartIdx, logs.size)
+        val outLines = mutableListOf<String>()
+
+        if (runAllState.failedStep != null) {
+            val stepSummary = runAllState.stepStatuses.mapIndexed { idx, status ->
+                val short = when (status) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                "${idx + 1}:$short"
+            }.joinToString(" ")
+            val macStr = runAllState.macAddress ?: "N/A"
+            val r0Str = runAllState.bbpR0Byte?.let { "0x%02X".format(it) } ?: "N/A"
+            outLines += "Final: $stepSummary | MAC=$macStr | BBP R0=$r0Str"
+        }
+
+        val latestSummaryEntry = currentRunLogs.lastOrNull { STEP_SUMMARY_TITLE_REGEX.containsMatchIn(it.title) }
+            ?: logs.lastOrNull { STEP_SUMMARY_TITLE_REGEX.containsMatchIn(it.title) }
+
+        val summaryLines = when {
+            runAllState.failedStep != null && !runAllState.failedSummary5Lines.isNullOrBlank() -> {
+                runAllState.failedSummary5Lines.lineSequence()
+                    .map { it.trimEnd() }
+                    .filter { it.isNotBlank() }
+                    .toList()
+            }
+            latestSummaryEntry != null -> {
+                buildList {
+                    add(latestSummaryEntry.title)
+                    latestSummaryEntry.detail?.lineSequence()
+                        ?.map { it.trimEnd() }
+                        ?.filter { it.isNotBlank() }
+                        ?.forEach { add(it) }
+                }
+            }
+            else -> emptyList()
+        }
+        outLines += summaryLines
+
+        val warnOrErrorEntries = currentRunLogs.filter { entry ->
+            (entry.level == LogLevel.WARN || entry.level == LogLevel.ERROR) &&
+                !STEP_SUMMARY_TITLE_REGEX.containsMatchIn(entry.title) &&
+                !entry.title.startsWith("RUN ALL STOPPED at Step ")
+        }
+
+        var truncatedEntries = 0
+        for (idx in warnOrErrorEntries.indices) {
+            val entry = warnOrErrorEntries[idx]
+            val head = "[${entry.level.name}] ${entry.title}"
+            val firstDetail = entry.detail
+                ?.lineSequence()
+                ?.map { it.trim() }
+                ?.firstOrNull { it.isNotEmpty() }
+            val block = if (firstDetail != null) listOf(head, "  $firstDetail") else listOf(head)
+            val reserveForNotice = if (idx < warnOrErrorEntries.lastIndex) 1 else 0
+            if (outLines.size + block.size + reserveForNotice > maxLines) {
+                truncatedEntries = warnOrErrorEntries.size - idx
+                break
+            }
+            outLines += block
+        }
+
+        if (truncatedEntries > 0 && outLines.size < maxLines) {
+            outLines += "... (+$truncatedEntries more WARN/ERROR item(s))"
+        }
+
+        return outLines.take(maxLines).joinToString("\n")
     }
 }
 

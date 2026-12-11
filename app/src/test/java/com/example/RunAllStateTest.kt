@@ -12,14 +12,14 @@ import org.junit.Test
 class RunAllStateTest {
 
     @Test
-    fun `initial RunAllState has 9 pending steps and known-good firmware defaults`() {
+    fun `initial RunAllState has 10 pending steps and known-good firmware defaults`() {
         val state = UsbSwitcherUiState()
         val runAll = state.runAllState
 
         assertFalse(runAll.isRunning)
         assertNull(runAll.currentStep)
-        assertEquals(9, runAll.stepStatuses.size)
-        assertEquals(List(9) { StepRunStatus.PENDING }, runAll.stepStatuses)
+        assertEquals(10, runAll.stepStatuses.size)
+        assertEquals(List(10) { StepRunStatus.PENDING }, runAll.stepStatuses)
         assertFalse(runAll.completed)
         assertFalse(runAll.allPassed)
         assertNull(runAll.failedStep)
@@ -28,6 +28,8 @@ class RunAllStateTest {
         assertNull(runAll.bbpRegsWritten)
         assertNull(runAll.rfRegsWritten)
         assertNull(runAll.rfFreqOff)
+        assertNull(runAll.calItemsDone)
+        assertNull(runAll.calTemp)
 
         assertEquals(true, FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
         assertEquals(4096, FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
@@ -42,6 +44,7 @@ class RunAllStateTest {
             StepRunStatus.PASS,
             StepRunStatus.PASS,
             StepRunStatus.FAIL,
+            StepRunStatus.SKIPPED,
             StepRunStatus.SKIPPED,
             StepRunStatus.SKIPPED,
             StepRunStatus.SKIPPED,
@@ -64,7 +67,7 @@ class RunAllStateTest {
         assertEquals(StepRunStatus.PASS, state.stepStatuses[1])
         assertEquals(StepRunStatus.FAIL, state.stepStatuses[2])
         assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[3])
-        assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[8])
+        assertEquals(StepRunStatus.SKIPPED, state.stepStatuses[9])
         assertEquals(3, state.failedStep)
     }
 }

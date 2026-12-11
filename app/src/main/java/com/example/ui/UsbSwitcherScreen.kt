@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -158,7 +159,9 @@ fun UsbSwitcherScreen(
     onRunBbpWcidInit: () -> Unit,
     onRunBbpInit: () -> Unit,
     onRunRfInit: () -> Unit,
+    onRunCalibration: () -> Unit,
     onClearLogs: () -> Unit,
+    onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
     onBuildLastLogs: () -> String,
     onBuildPlainLogs: () -> String,
@@ -204,6 +207,17 @@ fun UsbSwitcherScreen(
                     "Copied $label (${"%.1f".format(Locale.US, kb)} KB)",
                 )
             }
+        }
+    }
+
+    val copySummaryWithToast: () -> Unit = {
+        val summaryText = onBuildCopySummaryLogs()
+        if (summaryText.isBlank()) {
+            Toast.makeText(context, "No summary to copy", Toast.LENGTH_SHORT).show()
+        } else {
+            clipboard.setText(AnnotatedString(summaryText))
+            val lineCount = summaryText.lineSequence().count()
+            Toast.makeText(context, "Copied summary ($lineCount lines)", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -369,12 +383,14 @@ fun UsbSwitcherScreen(
                             onRunBbpWcidInit = onRunBbpWcidInit,
                             onRunBbpInit = onRunBbpInit,
                             onRunRfInit = onRunRfInit,
+                            onRunCalibration = onRunCalibration,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
 
                     LiveLogPanel(
                         logs = state.logs,
+                        onCopySummary = copySummaryWithToast,
                         onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
                         onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
                         onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
@@ -439,12 +455,14 @@ fun UsbSwitcherScreen(
                             onRunBbpWcidInit = onRunBbpWcidInit,
                             onRunBbpInit = onRunBbpInit,
                             onRunRfInit = onRunRfInit,
+                            onRunCalibration = onRunCalibration,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
 
                     LiveLogPanel(
                         logs = state.logs,
+                        onCopySummary = copySummaryWithToast,
                         onCopyKeyLogs = { copyToClipboardWithNotice("key summary", onBuildEssentialLogs()) },
                         onCopyLastLogs = { copyToClipboardWithNotice("last 40 logs", onBuildLastLogs()) },
                         onCopyAllLogs = { copyToClipboardWithNotice("all ${state.logs.size} logs", onBuildPlainLogs()) },
@@ -500,6 +518,7 @@ private fun ControlPaneContent(
     onRunBbpWcidInit: () -> Unit,
     onRunBbpInit: () -> Unit,
     onRunRfInit: () -> Unit,
+    onRunCalibration: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -513,12 +532,14 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.CheckingBbpWcid ||
         state.phase is SwitchPhase.InitializingBbp ||
         state.phase is SwitchPhase.InitializingRf ||
+        state.phase is SwitchPhase.Calibrating ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
         state.isCheckingBbpWcid ||
         state.isInitializingBbp ||
         state.isInitializingRf ||
+        state.isCalibrating ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -621,6 +642,12 @@ private fun ControlPaneContent(
         onRunRfInit = onRunRfInit,
     )
 
+    Mt7601uCalCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunCalibration = onRunCalibration,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -702,7 +729,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.InitializingMac ||
         state.phase is SwitchPhase.CheckingBbpWcid ||
         state.phase is SwitchPhase.InitializingBbp ||
-        state.phase is SwitchPhase.InitializingRf
+        state.phase is SwitchPhase.InitializingRf ||
+        state.phase is SwitchPhase.Calibrating
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -744,6 +772,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.Calibrating -> "Calibrating (Step 10)..."
+                            state.phase is SwitchPhase.Calibrated -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.InitializingRf -> "Initializing RF (Step 9)..."
                             state.phase is SwitchPhase.RfInitialized -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.InitializingBbp -> "Initializing BBP (Step 8)..."
@@ -1023,7 +1053,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.InitializingMac ||
         state.phase is SwitchPhase.CheckingBbpWcid ||
         state.phase is SwitchPhase.InitializingBbp ||
-        state.phase is SwitchPhase.InitializingRf
+        state.phase is SwitchPhase.InitializingRf ||
+        state.phase is SwitchPhase.Calibrating
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
@@ -1982,6 +2013,7 @@ private fun GitHubUpdateDialog(
 @Composable
 private fun LiveLogPanel(
     logs: List<LogEntry>,
+    onCopySummary: () -> Unit,
     onCopyKeyLogs: () -> Unit,
     onCopyLastLogs: () -> Unit,
     onCopyAllLogs: () -> Unit,
@@ -2047,6 +2079,27 @@ private fun LiveLogPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Button(
+                    onClick = onCopySummary,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_summary_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_copy_summary),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
                 Button(
                     onClick = onCopyKeyLogs,
                     enabled = logs.isNotEmpty(),
@@ -2386,7 +2439,7 @@ private fun RunAllControlAndSummaryCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/9...",
+                        text = "Running Step ${runAllState.currentStep ?: 1}/10...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2404,7 +2457,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · No cal/RX/TX",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · No channel/radio/RX/TX",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2420,6 +2473,7 @@ private fun RunAllControlAndSummaryCard(
                     "7:BBP/WCID",
                     "8:BBP Init",
                     "9:RF Init",
+                    "10:Cal",
                 )
 
                 Surface(
@@ -2441,12 +2495,12 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed -> "Final Summary: Steps 1–9 PASS"
+                                    runAllState.allPassed -> "Final Summary: Steps 1–10 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
-                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 9..."
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 10..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when {
@@ -2458,7 +2512,7 @@ private fun RunAllControlAndSummaryCard(
                             if (runAllState.allPassed) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "All 9 steps passed",
+                                    contentDescription = "All 10 steps passed",
                                     tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -2525,8 +2579,12 @@ private fun RunAllControlAndSummaryCard(
                                 val diffCount = runAllState.rfMismatchesCount ?: 0
                                 "   ·   RF: ${written}w (${diffCount} diff)"
                             } ?: ""
+                            val calDisplay = runAllState.calItemsDone?.let { done ->
+                                val tempPart = runAllState.calTemp?.let { " t=$it" } ?: ""
+                                "   ·   Cal: $done/${com.example.usb.Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS}$tempPart"
+                            } ?: ""
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),
