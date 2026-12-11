@@ -3549,6 +3549,47 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        val preflightCache = current.firmwareState.cachedFirmware
+            ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            cachedFirmware = loaded,
+                            statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                        ),
+                    )
+                }
+            }
+
+        if (preflightCache == null) {
+            val missingMsg =
+                "Firmware not cached. Disconnect dongle, connect internet, tap Download firmware."
+            appendBothDirect(
+                LogLevel.ERROR,
+                missingMsg,
+                "RUN ALL is offline-only and needs files/firmware/mt7601u.bin cached first.",
+            )
+            failSwitch(
+                message = missingMsg,
+                detail = "Tap Download firmware (online) or Import firmware from file (offline).",
+            )
+            _uiState.update {
+                it.copy(
+                    runAllState = RunAllState(
+                        isRunning = false,
+                        currentStep = null,
+                        stepStatuses = List(7) { StepRunStatus.PENDING },
+                        failedStep = 0,
+                        failedStepName = "Firmware not cached",
+                        failedSummary5Lines = missingMsg,
+                        completed = true,
+                        allPassed = false,
+                    ),
+                )
+            }
+            return
+        }
+
         synchronized(logLock) {
             latestStepSummaries.clear()
         }
@@ -3571,8 +3612,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         appendBothDirect(
             LogLevel.STEP,
-            "RUN ALL started: Steps 1-7 (skip_vendor_reset=ON, chunk=4096B)",
-            "Auto-handles 148F:2878 -> 148F:7601 re-enumeration and firmware cache/download.",
+            "RUN ALL started (offline): Steps 1-7 (skip_vendor_reset=ON, chunk=4096B)",
+            "Using cached mt7601u.bin (${preflightCache.image.totalSize} B) | Auto-handles 148F:2878 -> 148F:7601.",
         )
 
         viewModelScope.launch {
@@ -3845,7 +3886,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 return@launch
             }
 
-            var cached = _uiState.value.firmwareState.cachedFirmware
+            val cached = _uiState.value.firmwareState.cachedFirmware
                 ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
                     _uiState.update {
                         it.copy(
@@ -3858,61 +3899,25 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
 
             if (cached == null) {
-                val url = _uiState.value.firmwareState.downloadUrl.trim()
-                _uiState.update {
-                    it.copy(
-                        firmwareState = it.firmwareState.copy(
-                            isDownloading = true,
-                            statusNote = "Downloading mt7601u.bin...",
-                        ),
-                    )
-                }
-                appendLog(LogLevel.STEP, "Step 3: Firmware not in app storage — auto-downloading mt7601u.bin...", url)
-                val dlResult = Mt7601uFirmwareStorage.downloadFirmware(appContext, url)
-                if (dlResult.isFailure) {
-                    val msg = dlResult.exceptionOrNull()?.message ?: "Download failed"
-                    _uiState.update {
-                        it.copy(
-                            firmwareState = it.firmwareState.copy(
-                                isDownloading = false,
-                                statusNote = "Download failed: $msg",
-                            ),
-                        )
-                    }
-                    failSwitch("Firmware download failed", msg)
-                    appendStepSummary(
-                        step = 3,
-                        passed = false,
-                        keyLine2 = "Auto-download mt7601u.bin failed",
-                        keyLine3 = msg,
-                        statusLine4 = "URL=$url",
-                        errorCode = "FW_DOWNLOAD_FAILED",
-                    )
-                    failRunAll(3, "Upload Firmware (mt7601u.bin)", msg)
-                    return@launch
-                }
-                cached = dlResult.getOrThrow()
-                _uiState.update {
-                    it.copy(
-                        firmwareState = it.firmwareState.copy(
-                            isDownloading = false,
-                            cachedFirmware = cached,
-                            statusNote = "Saved ${cached.image.totalSize} B to private storage",
-                        ),
-                    )
-                }
-                appendLog(
-                    LogLevel.SUCCESS,
-                    "Downloaded & cached mt7601u.bin (${cached.image.totalSize} bytes)",
-                    formatFirmwareSummary(cached),
+                val missingMsg =
+                    "Firmware not cached. Disconnect dongle, connect internet, tap Download firmware."
+                failSwitch(missingMsg, "RUN ALL never uses internet; cache mt7601u.bin first.")
+                appendStepSummary(
+                    step = 3,
+                    passed = false,
+                    keyLine2 = missingMsg,
+                    keyLine3 = "COM_REG0=N/A | chunks=0",
+                    statusLine4 = "Offline cache missing",
+                    errorCode = "FW_NOT_CACHED",
                 )
-            } else {
-                appendLog(
-                    LogLevel.INFO,
-                    "Step 3: Reusing cached mt7601u.bin (${cached.image.totalSize} bytes)",
-                    formatFirmwareSummary(cached),
-                )
+                failRunAll(3, "Upload Firmware (mt7601u.bin)", missingMsg)
+                return@launch
             }
+            appendLog(
+                LogLevel.INFO,
+                "Step 3: Using offline cached mt7601u.bin (${cached.image.totalSize} bytes)",
+                formatFirmwareSummary(cached),
+            )
 
             val fwSummaryDev = devStep3.toSummary(true)
             val fw = cached.image

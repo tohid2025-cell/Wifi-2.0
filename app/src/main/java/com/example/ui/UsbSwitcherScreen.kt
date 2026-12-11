@@ -534,8 +534,11 @@ private fun ControlPaneContent(
 
     RunAllControlAndSummaryCard(
         runAllState = state.runAllState,
+        firmwareState = state.firmwareState,
         isOtherUsbBusy = !state.runAllState.isRunning && isUsbBusy,
         onRunAll = onRunAll,
+        onDownloadFirmware = onDownloadFirmware,
+        onPickFirmwareFile = onPickFirmwareFile,
     )
 
     DeviceStatusCard(state = state)
@@ -2213,9 +2216,13 @@ private fun LogEntryRow(
 @Composable
 private fun RunAllControlAndSummaryCard(
     runAllState: RunAllState,
+    firmwareState: FirmwareUiState,
     isOtherUsbBusy: Boolean,
     onRunAll: () -> Unit,
+    onDownloadFirmware: () -> Unit,
+    onPickFirmwareFile: () -> Unit,
 ) {
+    val cached = firmwareState.cachedFirmware
     val borderColor = when {
         runAllState.allPassed -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.75f)
         runAllState.failedStep != null -> MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
@@ -2235,6 +2242,96 @@ private fun RunAllControlAndSummaryCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (cached != null) {
+                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+                } else {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("firmware_cache_status_banner"),
+            ) {
+                Text(
+                    text = if (cached != null) {
+                        "Firmware cached: YES (size ${cached.image.totalSize} bytes)"
+                    } else {
+                        "Firmware cached: NO"
+                    },
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                    ),
+                    color = if (cached != null) {
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    },
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDownloadFirmware,
+                    enabled = !firmwareState.isDownloading && !firmwareState.isUploading && !runAllState.isRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("top_download_firmware_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    if (firmwareState.isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = stringResource(R.string.action_download_firmware),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onPickFirmwareFile,
+                    enabled = !firmwareState.isDownloading && !firmwareState.isUploading && !runAllState.isRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("top_import_firmware_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_import_firmware_file),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             Button(
                 onClick = onRunAll,
                 enabled = !runAllState.isRunning && !isOtherUsbBusy,
@@ -2275,7 +2372,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Defaults: Skip vendor_reset ON · FW chunk 4096 B · Auto cache/download · No RF/RX/TX",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · No RF/RX/TX",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2311,6 +2408,8 @@ private fun RunAllControlAndSummaryCard(
                             Text(
                                 text = when {
                                     runAllState.allPassed -> "Final Summary: Steps 1–7 PASS"
+                                    runAllState.failedStep == 0 ->
+                                        "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
                                     else -> "Running Step ${runAllState.currentStep ?: 1} of 7..."
@@ -2339,57 +2438,59 @@ private fun RunAllControlAndSummaryCard(
                             }
                         }
 
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            runAllState.stepStatuses.forEachIndexed { idx, status ->
-                                val (bg, fg, statusText) = when (status) {
-                                    StepRunStatus.PASS -> Triple(
-                                        MaterialTheme.colorScheme.tertiaryContainer,
-                                        MaterialTheme.colorScheme.onTertiaryContainer,
-                                        "PASS",
-                                    )
-                                    StepRunStatus.FAIL -> Triple(
-                                        MaterialTheme.colorScheme.errorContainer,
-                                        MaterialTheme.colorScheme.onErrorContainer,
-                                        "FAIL",
-                                    )
-                                    StepRunStatus.RUNNING -> Triple(
-                                        MaterialTheme.colorScheme.primaryContainer,
-                                        MaterialTheme.colorScheme.onPrimaryContainer,
-                                        "RUN",
-                                    )
-                                    StepRunStatus.SKIPPED -> Triple(
-                                        MaterialTheme.colorScheme.background,
-                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                        "SKIP",
-                                    )
-                                    StepRunStatus.PENDING -> Triple(
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
-                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                        "WAIT",
+                        if (runAllState.failedStep != 0) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                runAllState.stepStatuses.forEachIndexed { idx, status ->
+                                    val (bg, fg, statusText) = when (status) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "${stepLabels.getOrElse(idx) { "S${idx + 1}" }} $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
                                     )
                                 }
-                                EventBadge(
-                                    label = "${stepLabels.getOrElse(idx) { "S${idx + 1}" }} $statusText",
-                                    containerColor = bg,
-                                    contentColor = fg,
-                                )
                             }
-                        }
 
-                        val macDisplay = runAllState.macAddress ?: "N/A"
-                        val bbpDisplay = runAllState.bbpR0Byte?.let { byteVal ->
-                            "0x%02X (%s)".format(byteVal, runAllState.bbpModeUsed ?: "serial")
-                        } ?: "N/A"
-                        Text(
-                            text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = JetBrainsMonoFontFamily,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                            val macDisplay = runAllState.macAddress ?: "N/A"
+                            val bbpDisplay = runAllState.bbpR0Byte?.let { byteVal ->
+                                "0x%02X (%s)".format(byteVal, runAllState.bbpModeUsed ?: "serial")
+                            } ?: "N/A"
+                            Text(
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
 
                         if (runAllState.failedStep != null && !runAllState.failedSummary5Lines.isNullOrBlank()) {
                             Surface(
