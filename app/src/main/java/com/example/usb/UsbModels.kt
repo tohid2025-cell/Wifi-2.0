@@ -269,6 +269,28 @@ data class Mt7601uCalResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uRxdcCallDetail(
+    val itemTag: String,
+    val pollsUsed: Int,
+    val converged: Boolean,
+    val finalBbp159: Int?,
+    val macSysCtrlBefore: Int,
+    val macSysCtrlRestored: Int?,
+    val elapsedMs: Long,
+)
+
+data class Mt7601uRxdcCalResult(
+    val callsRan: List<String>,
+    val callE: Mt7601uRxdcCallDetail?,
+    val callK: Mt7601uRxdcCallDetail?,
+    val itemsDone: Int,
+    val totalItems: Int,
+    val currTemp: Int,
+    val bbpVersionByte: Int,
+    val macSysCtrlFinal: Int,
+    val summaryHeadline: String,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -321,6 +343,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uCalResult,
     ) : SwitchPhase
+    data class RunningRxdcCal(val device: UsbDeviceSummary) : SwitchPhase
+    data class RxdcCalibrated(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uRxdcCalResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -335,7 +362,7 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(10) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(11) { StepRunStatus.PENDING },
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -351,6 +378,9 @@ data class RunAllState(
     val rfFreqOff: Int? = null,
     val calItemsDone: Int? = null,
     val calTemp: Int? = null,
+    val rxdcCallsRan: Int? = null,
+    val rxdcPollsE: Int? = null,
+    val rxdcPollsK: Int? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -380,6 +410,10 @@ data class UsbSwitcherUiState(
     val mt7601uCalResult: Mt7601uCalResult? = null,
     val isCalibrating: Boolean = false,
     val calStatusNote: String? = null,
+    val mt7601uRxdcCalResult: Mt7601uRxdcCalResult? = null,
+    val isRunningRxdcCal: Boolean = false,
+    val rxdcCalStatusNote: String? = null,
+    val rxdcCalRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

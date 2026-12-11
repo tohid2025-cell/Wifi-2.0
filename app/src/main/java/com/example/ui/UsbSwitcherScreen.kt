@@ -160,6 +160,7 @@ fun UsbSwitcherScreen(
     onRunBbpInit: () -> Unit,
     onRunRfInit: () -> Unit,
     onRunCalibration: () -> Unit,
+    onRunRxdcCalibration: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -384,6 +385,7 @@ fun UsbSwitcherScreen(
                             onRunBbpInit = onRunBbpInit,
                             onRunRfInit = onRunRfInit,
                             onRunCalibration = onRunCalibration,
+                            onRunRxdcCalibration = onRunRxdcCalibration,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -456,6 +458,7 @@ fun UsbSwitcherScreen(
                             onRunBbpInit = onRunBbpInit,
                             onRunRfInit = onRunRfInit,
                             onRunCalibration = onRunCalibration,
+                            onRunRxdcCalibration = onRunRxdcCalibration,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -519,6 +522,7 @@ private fun ControlPaneContent(
     onRunBbpInit: () -> Unit,
     onRunRfInit: () -> Unit,
     onRunCalibration: () -> Unit,
+    onRunRxdcCalibration: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -533,6 +537,7 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.InitializingBbp ||
         state.phase is SwitchPhase.InitializingRf ||
         state.phase is SwitchPhase.Calibrating ||
+        state.phase is SwitchPhase.RunningRxdcCal ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -540,6 +545,7 @@ private fun ControlPaneContent(
         state.isInitializingBbp ||
         state.isInitializingRf ||
         state.isCalibrating ||
+        state.isRunningRxdcCal ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -648,6 +654,12 @@ private fun ControlPaneContent(
         onRunCalibration = onRunCalibration,
     )
 
+    Mt7601uRxdcCalCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunRxdcCalibration = onRunRxdcCalibration,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -730,7 +742,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.CheckingBbpWcid ||
         state.phase is SwitchPhase.InitializingBbp ||
         state.phase is SwitchPhase.InitializingRf ||
-        state.phase is SwitchPhase.Calibrating
+        state.phase is SwitchPhase.Calibrating ||
+        state.phase is SwitchPhase.RunningRxdcCal
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -772,6 +785,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.RunningRxdcCal -> "Running RXDC Cal (Step 11)..."
+                            state.phase is SwitchPhase.RxdcCalibrated -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.Calibrating -> "Calibrating (Step 10)..."
                             state.phase is SwitchPhase.Calibrated -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.InitializingRf -> "Initializing RF (Step 9)..."
@@ -1054,7 +1069,8 @@ private fun PrimaryActionControls(
         state.phase is SwitchPhase.CheckingBbpWcid ||
         state.phase is SwitchPhase.InitializingBbp ||
         state.phase is SwitchPhase.InitializingRf ||
-        state.phase is SwitchPhase.Calibrating
+        state.phase is SwitchPhase.Calibrating ||
+        state.phase is SwitchPhase.RunningRxdcCal
     val wifiDevice = state.targetWifiDevice
     val massDevice = state.targetMassStorageDevice
 
@@ -2439,7 +2455,7 @@ private fun RunAllControlAndSummaryCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Running Step ${runAllState.currentStep ?: 1}/10...",
+                        text = "Running Step ${runAllState.currentStep ?: 1}/11...",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 } else {
@@ -2457,7 +2473,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · No channel/radio/RX/TX",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · No TX/channel/radio",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2474,6 +2490,7 @@ private fun RunAllControlAndSummaryCard(
                     "8:BBP Init",
                     "9:RF Init",
                     "10:Cal",
+                    "11:RXDC",
                 )
 
                 Surface(
@@ -2495,12 +2512,12 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed -> "Final Summary: Steps 1–10 PASS"
+                                    runAllState.allPassed -> "Final Summary: Steps 1–11 PASS"
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
-                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 10..."
+                                    else -> "Running Step ${runAllState.currentStep ?: 1} of 11..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when {
@@ -2512,7 +2529,7 @@ private fun RunAllControlAndSummaryCard(
                             if (runAllState.allPassed) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "All 10 steps passed",
+                                    contentDescription = "All 11 steps passed",
                                     tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -2583,8 +2600,14 @@ private fun RunAllControlAndSummaryCard(
                                 val tempPart = runAllState.calTemp?.let { " t=$it" } ?: ""
                                 "   ·   Cal: $done/${com.example.usb.Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS}$tempPart"
                             } ?: ""
+                            val rxdcDisplay = runAllState.rxdcCallsRan?.let { calls ->
+                                val pe = runAllState.rxdcPollsE?.let { "e=$it" } ?: ""
+                                val pk = runAllState.rxdcPollsK?.let { "k=$it" } ?: ""
+                                val polls = listOf(pe, pk).filter { it.isNotEmpty() }.joinToString(",")
+                                "   ·   RXDC: $calls/2 ($polls)"
+                            } ?: ""
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),

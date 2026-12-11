@@ -34,6 +34,7 @@ object StepLogFormatter {
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 11:") ||
                     it.title.startsWith("Step 10:") ||
                     it.title.startsWith("Step 9:") ||
                     it.title.startsWith("Step 8:") ||

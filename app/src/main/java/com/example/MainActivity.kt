@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
                     onRunBbpInit = viewModel::runBbpInit,
                     onRunRfInit = viewModel::runRfInit,
                     onRunCalibration = viewModel::runCalibration,
+                    onRunRxdcCalibration = viewModel::runRxdcCalibration,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

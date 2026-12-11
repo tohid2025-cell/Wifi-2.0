@@ -30,6 +30,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -193,6 +194,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 rfInitStatusNote = if (summary.isWifiTarget) null else it.rfInitStatusNote,
                                 mt7601uCalResult = if (summary.isWifiTarget) null else it.mt7601uCalResult,
                                 calStatusNote = if (summary.isWifiTarget) null else it.calStatusNote,
+                                mt7601uRxdcCalResult = if (summary.isWifiTarget) null else it.mt7601uRxdcCalResult,
+                                rxdcCalStatusNote = if (summary.isWifiTarget) null else it.rxdcCalStatusNote,
+                                rxdcCalRestoreFailed = if (summary.isWifiTarget) false else it.rxdcCalRestoreFailed,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -259,6 +263,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 rfInitStatusNote = if (isWifiDetached) null else it.rfInitStatusNote,
                                 mt7601uCalResult = if (isWifiDetached) null else it.mt7601uCalResult,
                                 calStatusNote = if (isWifiDetached) null else it.calStatusNote,
+                                mt7601uRxdcCalResult = if (isWifiDetached) null else it.mt7601uRxdcCalResult,
+                                rxdcCalStatusNote = if (isWifiDetached) null else it.rxdcCalStatusNote,
+                                rxdcCalRestoreFailed = if (isWifiDetached) false else it.rxdcCalRestoreFailed,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -300,7 +307,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -383,7 +390,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.InitializingRf ||
                         current.phase is SwitchPhase.RfInitialized ||
                         current.phase is SwitchPhase.Calibrating ||
-                        current.phase is SwitchPhase.Calibrated
+                        current.phase is SwitchPhase.Calibrated ||
+                        current.phase is SwitchPhase.RunningRxdcCal ||
+                        current.phase is SwitchPhase.RxdcCalibrated
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -395,7 +404,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.BbpWcidInitialized ||
                     current.phase is SwitchPhase.BbpInitialized ||
                     current.phase is SwitchPhase.RfInitialized ||
-                    current.phase is SwitchPhase.Calibrated -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.Calibrated ||
+                    current.phase is SwitchPhase.RxdcCalibrated -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -410,6 +420,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uBbpInitResult = if (wifiTarget == null) null else current.mt7601uBbpInitResult,
                 mt7601uRfInitResult = if (wifiTarget == null) null else current.mt7601uRfInitResult,
                 mt7601uCalResult = if (wifiTarget == null) null else current.mt7601uCalResult,
+                mt7601uRxdcCalResult = if (wifiTarget == null) null else current.mt7601uRxdcCalResult,
+                rxdcCalRestoreFailed = if (wifiTarget == null) false else current.rxdcCalRestoreFailed,
                 phase = updatedPhase,
             )
         }
@@ -1650,6 +1662,163 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         detail = "${outcome.failedItem}: ${outcome.detail}",
                     )
                 }
+            }
+        }
+    }
+
+    fun runRxdcCalibration() {
+        val currentState = _uiState.value
+        if (currentState.isRunningRxdcCal ||
+            currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading ||
+            currentState.runAllState.isRunning
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 11 blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(rxdcCalStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            appendStepSummary(
+                step = 11,
+                passed = false,
+                keyLine2 = "CallsRan=none | Items=0/${Mt7601uRxdcCalibrator.TOTAL_INIT_CAL_ITEMS}",
+                keyLine3 = "Polls(e=N/A/20, k=N/A/20) | Firmware not running",
+                statusLine4 = "MAC_SYS_CTRL=N/A | BBP_R0=N/A",
+                errorCode = "COM_REG0_NOT_1",
+            )
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            appendStepSummary(11, false, "CallsRan=none | Items=0", "UsbManager unavailable", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "NO_USB_MANAGER")
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Steps 3-9 before Step 11.",
+            )
+            appendStepSummary(11, false, "CallsRan=none | Items=0", "148F:7601 not connected", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 11...")
+            requestDevicePermission(device) {
+                runRxdcCalibration()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isRunningRxdcCal = true,
+                rxdcCalRestoreFailed = false,
+                rxdcCalStatusNote = "Running Step 11 rxdc_cal + full Linux init_cal (e,k active)...",
+                phase = SwitchPhase.RunningRxdcCal(summary),
+            )
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 11: RXDC Calibration (Linux mt7601u_rxdc_cal e,k active + full init_cal a..n; ENABLE_RX=0x00000008 only in rxdc_cal)",
+            null,
+        )
+
+        val eepromBytes = currentState.mt7601uEepromResult?.rawBytes
+        viewModelScope.launch {
+            try {
+                when (
+                    val outcome = Mt7601uRxdcCalibrator.runRxdcCalibration(
+                        manager = manager,
+                        device = device,
+                        eepromBytes = eepromBytes,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    rxdcCalRestoreFailed = true,
+                                    rxdcCalStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.Completed -> {
+                        val result = outcome.result
+                        _uiState.update {
+                            it.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalRestoreFailed = false,
+                                mt7601uRxdcCalResult = result,
+                                rxdcCalStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · BBP_R0=0x%02X".format(
+                                    result.bbpVersionByte,
+                                ),
+                                phase = SwitchPhase.RxdcCalibrated(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.FirmwareNotRunning -> {
+                        val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                        _uiState.update {
+                            it.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = outcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                    }
+
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.FailFastError -> {
+                        val critMsg = if (outcome.restoreFailed) {
+                            val macStr = outcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${outcome.detail}"
+                        } else {
+                            "${outcome.failedItem}: ${outcome.detail}"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalRestoreFailed = outcome.restoreFailed,
+                                rxdcCalStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch(
+                            message = if (outcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else outcome.message,
+                            detail = critMsg,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningRxdcCal = false,
+                        rxdcCalStatusNote = "Step 11 cancelled (MAC_SYS_CTRL restored to 0x00000000).",
+                    )
+                }
+                throw ce
             }
         }
     }
@@ -3323,6 +3492,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 11:") ||
                     it.title.startsWith("Step 10:") ||
                     it.title.startsWith("Step 9:") ||
                     it.title.startsWith("Step 8:") ||
@@ -3945,11 +4115,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    // ==================== RUN ALL (STEPS 1-10 ORCHESTRATOR) ====================
+    // ==================== RUN ALL (STEPS 1-11 ORCHESTRATOR) ====================
 
     fun runAllSteps() {
         val current = _uiState.value
         if (current.runAllState.isRunning ||
+            current.isRunningRxdcCal ||
             current.isCalibrating ||
             current.isInitializingRf ||
             current.isInitializingBbp ||
@@ -3993,7 +4164,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     runAllState = RunAllState(
                         isRunning = false,
                         currentStep = null,
-                        stepStatuses = List(10) { StepRunStatus.PENDING },
+                        stepStatuses = List(11) { StepRunStatus.PENDING },
                         failedStep = 0,
                         failedStepName = "Firmware not cached",
                         failedSummary5Lines = missingMsg,
@@ -4017,17 +4188,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     chunkPayloadBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
                     useUsbRequestUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
                 ),
+                rxdcCalRestoreFailed = false,
                 runAllState = RunAllState(
                     isRunning = true,
                     currentStep = 1,
-                    stepStatuses = List(10) { StepRunStatus.PENDING },
+                    stepStatuses = List(11) { StepRunStatus.PENDING },
                 ),
             )
         }
 
         appendBothDirect(
             LogLevel.STEP,
-            "RUN ALL started (offline): Steps 1-10 (skip_vendor_reset=ON, chunk=4096B)",
+            "RUN ALL started (offline): Steps 1-11 (skip_vendor_reset=ON, chunk=4096B)",
             "Using cached mt7601u.bin (${preflightCache.image.totalSize} B) | Auto-handles 148F:2878 -> 148F:7601.",
         )
 
@@ -4083,7 +4255,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 _uiState.update { st ->
                     val list = st.runAllState.stepStatuses.toMutableList()
                     list[step - 1] = StepRunStatus.FAIL
-                    for (idx in step until 10) {
+                    for (idx in step until 11) {
                         list[idx] = StepRunStatus.SKIPPED
                     }
                     st.copy(
@@ -4094,6 +4266,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isInitializingBbp = false,
                         isInitializingRf = false,
                         isCalibrating = false,
+                        isRunningRxdcCal = false,
                         firmwareState = st.firmwareState.copy(
                             isDownloading = false,
                             isUploading = false,
@@ -5054,33 +5227,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             ),
                             phase = SwitchPhase.Calibrated(summary10, result),
                             runAllState = st.runAllState.copy(
-                                isRunning = false,
-                                currentStep = null,
                                 stepStatuses = list,
-                                failedStep = null,
-                                failedStepName = null,
-                                failedSummary5Lines = null,
-                                completed = true,
-                                allPassed = true,
                                 bbpR0Byte = result.bbpVersionByte,
                                 calItemsDone = result.itemsDone,
                                 calTemp = result.currTemp,
                             ),
                         )
                     }
-                    val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
-                    val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
-                    val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
-                    val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
-                    val rfWritten = _uiState.value.runAllState.rfRegsWritten ?: 0
-                    val rfDiff = _uiState.value.runAllState.rfMismatchesCount ?: 0
-                    appendBothDirect(
-                        LogLevel.SUCCESS,
-                        "RUN ALL COMPLETE: Steps 1-10 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=${result.itemsDone}/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS}".format(
-                            result.bbpVersionByte,
-                        ),
-                        "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlValue)} · temp=${result.currTemp} · No channel/radio/RX/TX enabled.",
-                    )
                 }
 
                 is Mt7601uCalibrator.CalOutcome.FirmwareNotRunning -> {
@@ -5112,6 +5265,153 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     failRunAll(10, "Calibration", "${calOutcome.failedItem}: ${calOutcome.detail}")
                     return@launch
                 }
+            }
+
+            // ---------- STEP 11: RXDC CAL ----------
+            updateStepStatus(11, StepRunStatus.RUNNING)
+            val devStep11 = findTargetWifiUsbDevice()
+            if (devStep11 == null) {
+                failSwitch("148F:7601 disconnected before Step 11", null)
+                appendStepSummary(11, false, "CallsRan=none | Items=0", "148F:7601 disconnected", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "DEVICE_NOT_FOUND")
+                failRunAll(11, "RXDC Cal", "DEVICE_NOT_FOUND")
+                return@launch
+            }
+            if (!ensureDevicePermission(manager, devStep11, "148F:7601 (Step 11)")) {
+                failSwitch("USB permission denied for Step 11", null)
+                appendStepSummary(11, false, "CallsRan=none | Items=0", "Permission denied", "MAC_SYS_CTRL=N/A | BBP_R0=N/A", "PERMISSION_DENIED")
+                failRunAll(11, "RXDC Cal", "PERMISSION_DENIED")
+                return@launch
+            }
+            val summary11 = devStep11.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    isRunningRxdcCal = true,
+                    rxdcCalRestoreFailed = false,
+                    rxdcCalStatusNote = "Running Step 11 rxdc_cal + full Linux init_cal (e,k active)...",
+                    phase = SwitchPhase.RunningRxdcCal(summary11),
+                )
+            }
+            appendBothDirect(
+                LogLevel.STEP,
+                "Step 11: RXDC Calibration (Linux mt7601u_rxdc_cal e,k active + full init_cal a..n; ENABLE_RX=0x00000008 only in rxdc_cal)",
+                null,
+            )
+            val eepromBytesStep11 = _uiState.value.mt7601uEepromResult?.rawBytes
+            try {
+                when (
+                    val rxdcOutcome = Mt7601uRxdcCalibrator.runRxdcCalibration(
+                        manager = manager,
+                        device = devStep11,
+                        eepromBytes = eepromBytesStep11,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    rxdcCalRestoreFailed = true,
+                                    rxdcCalStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.Completed -> {
+                        val result = rxdcOutcome.result
+                        _uiState.update { st ->
+                            val list = st.runAllState.stepStatuses.toMutableList()
+                            list[10] = StepRunStatus.PASS
+                            st.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalRestoreFailed = false,
+                                mt7601uRxdcCalResult = result,
+                                rxdcCalStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · BBP_R0=0x%02X".format(
+                                    result.bbpVersionByte,
+                                ),
+                                phase = SwitchPhase.RxdcCalibrated(summary11, result),
+                                runAllState = st.runAllState.copy(
+                                    isRunning = false,
+                                    currentStep = null,
+                                    stepStatuses = list,
+                                    failedStep = null,
+                                    failedStepName = null,
+                                    failedSummary5Lines = null,
+                                    completed = true,
+                                    allPassed = true,
+                                    bbpR0Byte = result.bbpVersionByte,
+                                    rxdcCallsRan = result.callsRan.size,
+                                    rxdcPollsE = result.callE?.pollsUsed,
+                                    rxdcPollsK = result.callK?.pollsUsed,
+                                ),
+                            )
+                        }
+                        val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
+                        val finalMode = _uiState.value.runAllState.bbpModeUsed ?: "serial"
+                        val bbpWritten = _uiState.value.runAllState.bbpRegsWritten ?: 0
+                        val bbpDiff = _uiState.value.runAllState.bbpMismatchesCount ?: 0
+                        val rfWritten = _uiState.value.runAllState.rfRegsWritten ?: 0
+                        val rfDiff = _uiState.value.runAllState.rfMismatchesCount ?: 0
+                        val calDone = _uiState.value.runAllState.calItemsDone ?: Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS
+                        val pollsE = result.callE?.pollsUsed ?: 0
+                        val pollsK = result.callK?.pollsUsed ?: 0
+                        appendBothDirect(
+                            LogLevel.SUCCESS,
+                            "RUN ALL COMPLETE: Steps 1-11 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p".format(
+                                result.bbpVersionByte,
+                            ),
+                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · temp=${result.currTemp} · No channel/radio/TX enabled.",
+                        )
+                    }
+
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.FirmwareNotRunning -> {
+                        val regHex = rxdcOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                        _uiState.update {
+                            it.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = rxdcOutcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("COM_REG0 != 1", msg)
+                        failRunAll(11, "RXDC Cal", "COM_REG0=$regHex")
+                        return@launch
+                    }
+
+                    is Mt7601uRxdcCalibrator.RxdcCalOutcome.FailFastError -> {
+                        val critMsg = if (rxdcOutcome.restoreFailed) {
+                            val macStr = rxdcOutcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${rxdcOutcome.detail}"
+                        } else {
+                            "${rxdcOutcome.failedItem}: ${rxdcOutcome.detail}"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isRunningRxdcCal = false,
+                                rxdcCalRestoreFailed = rxdcOutcome.restoreFailed,
+                                rxdcCalStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch(
+                            message = if (rxdcOutcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else rxdcOutcome.message,
+                            detail = critMsg,
+                        )
+                        failRunAll(11, "RXDC Cal", critMsg)
+                        return@launch
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningRxdcCal = false,
+                        rxdcCalStatusNote = "Step 11 cancelled (MAC_SYS_CTRL restored to 0x00000000).",
+                        runAllState = it.runAllState.copy(isRunning = false),
+                    )
+                }
+                throw ce
             }
         }
     }
