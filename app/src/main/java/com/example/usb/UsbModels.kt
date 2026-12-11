@@ -176,6 +176,7 @@ data class Mt7601uMacInitResult(
 data class Mt7601uBbpWcidResult(
     val bbpVersionByte: Int,
     val bbpPollAttempts: Int,
+    val bbpModeUsed: String = "serial",
     val fallbackResetUsed: Boolean = false,
     val wcidWordsWritten: Int,
     val keyWordsWritten: Int,

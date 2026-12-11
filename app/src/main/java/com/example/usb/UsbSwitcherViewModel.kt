@@ -1145,7 +1145,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 7: BBP check + WCID init (0x101C=0x00030000, BUSY=BIT(17))",
+            "Step 7: BBP check + WCID init (auto: serial 0x00030000 -> parallel 0x000B0000 -> reset fallback)",
             null,
         )
 
@@ -1164,7 +1164,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(
                             isCheckingBbpWcid = false,
                             mt7601uBbpWcidResult = result,
-                            bbpWcidStatusNote = "${result.summaryHeadline} · ${result.totalWordsWritten} words cleared · ${result.mismatches.size} diff(s)",
+                            bbpWcidStatusNote = "${result.summaryHeadline} · mode=${result.bbpModeUsed} · ${result.totalWordsWritten} words cleared · ${result.mismatches.size} diff(s)",
                             phase = SwitchPhase.BbpWcidInitialized(summary, result),
                         )
                     }
@@ -1195,9 +1195,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     failSwitch(
                         message = outcome.message,
-                        detail = "MT_BBP_CSR_CFG (0x101C) R0 remained 0x%02X after %d tries (fallback=%s)".format(
+                        detail = "MT_BBP_CSR_CFG (0x101C) R0 remained 0x%02X (%d tries, modes=%s, fallback=%s)".format(
                             outcome.lastR0Value,
                             outcome.attempts,
+                            outcome.modesSummary,
                             if (outcome.fallbackResetUsed) "used" else "not used",
                         ),
                     )
