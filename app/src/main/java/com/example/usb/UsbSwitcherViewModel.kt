@@ -335,13 +335,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.BbpWcidInitialized
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
-                (current.phase is SwitchPhase.SwitchedToWifi ||
+                current.phase is SwitchPhase.SwitchedToWifi ||
                     current.phase is SwitchPhase.Mt7601uInspected ||
                     current.phase is SwitchPhase.FirmwareLoaded ||
                     current.phase is SwitchPhase.EepromRead ||
                     current.phase is SwitchPhase.McuTested ||
                     current.phase is SwitchPhase.MacInitialized ||
-                    current.phase is SwitchPhase.BbpWcidInitialized) && wifiTarget == null -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.BbpWcidInitialized -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
