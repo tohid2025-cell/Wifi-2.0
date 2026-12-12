@@ -291,6 +291,196 @@ data class Mt7601uRxdcCalResult(
     val summaryHeadline: String,
 )
 
+data class Mt7601uPassiveScanNetwork(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+    val beaconCount: Int = 1,
+) {
+    fun formattedLine(): String =
+        "$ssid | $bssid | ch $channel | $rssiDbm dBm"
+}
+
+data class Mt7601uChannelFrameCount(
+    val channel: Int,
+    val frames: Int,
+    val beacons: Int,
+    val dwellMs: Long,
+)
+
+data class Mt7601uPassiveScanResult(
+    val channelsScanned: List<Int>,
+    val channelStats: List<Mt7601uChannelFrameCount>,
+    val totalFrames: Int,
+    val totalBeacons: Int,
+    val networks: List<Mt7601uPassiveScanNetwork>,
+    val firstFrameHex64: String?,
+    val elapsedMs: Long,
+    val macSysCtrlFinal: Int,
+    val rxFilterValue: Int,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
+data class Mt7601uActiveScanResponder(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+    val responseCount: Int = 1,
+) {
+    fun formattedLine(): String =
+        "$ssid | $bssid | ch $channel | $rssiDbm dBm"
+}
+
+data class Mt7601uActiveScanChannelStat(
+    val channel: Int,
+    val probesSent: Int,
+    val probeResponses: Int,
+    val totalFrames: Int,
+    val dwellMs: Long,
+)
+
+data class Mt7601uActiveScanResult(
+    val channelsScanned: List<Int>,
+    val channelStats: List<Mt7601uActiveScanChannelStat>,
+    val txEndpointAddress: Int,
+    val probesSentTotal: Int,
+    val totalFrames: Int,
+    val totalResponses: Int,
+    val responders: List<Mt7601uActiveScanResponder>,
+    val firstFrameHex64: String?,
+    val elapsedMs: Long,
+    val macSysCtrlFinal: Int,
+    val rxFilterValue: Int,
+    val autoRspCfgSaved: Int?,
+    val bbpVersionByte: Int,
+    val chanPowerApplied: String,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
+data class Mt7601uTxStatEntry(
+    val raw: Int,
+    val pktId: Int,
+    val success: Boolean,
+    val ackReq: Boolean,
+    val wcid: Int,
+    val rate: Int,
+) {
+    fun formattedShort(): String =
+        "id=%d ok=%s ack=%s wcid=%d r=0x%04X".format(pktId, if (success) 1 else 0, if (ackReq) 1 else 0, wcid, rate)
+}
+
+data class Mt7601uSeenAp(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+) {
+    fun formattedQuotedLine(): String =
+        "\"$ssid\" | $bssid | ch $channel | $rssiDbm dBm"
+}
+
+data class Mt7601uOpenAuthAssocResult(
+    val targetSsid: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val apCapInfo: Int?,
+    val authTries: Int,
+    val authStatusCode: Int?,
+    val assocTries: Int,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val unexpectedResponseHex64: String?,
+    val unexpectedResponseLabel: String?,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
+)
+
+data class Mt7601uWpa2HandshakeResult(
+    val targetSsid: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val apCapInfo: Int?,
+    val rsnCheckPassed: Boolean,
+    val rsnSummary: String?,
+    val authTries: Int,
+    val authStatusCode: Int?,
+    val assocTries: Int,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val m1Received: Boolean,
+    val m1Summary: String?,
+    val m2Tries: Int,
+    val m2Sent: Boolean,
+    val m2Acked: Boolean,
+    val m3Received: Boolean,
+    val m3Summary: String?,
+    val m3MicStatus: String, // "OK", "FAIL", or "N/A"
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val unexpectedResponseHex64: String?,
+    val unexpectedResponseLabel: String?,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
+)
+
+data class Mt7601uWpa2CompleteResult(
+    val targetSsid: String,
+    val routerIp: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val authStatusCode: Int?,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val m3MicOk: Boolean,
+    val m4Sent: Boolean,
+    val m4Acked: Boolean,
+    val ptkInstalled: Boolean,
+    val gtkInstalled: Boolean,
+    val gtkKeyId: Int?,
+    val gtkCipherLabel: String?,
+    val groupM1Received: Boolean,
+    val groupM2Sent: Boolean,
+    val arpSentCount: Int,
+    val arpReplied: Boolean,
+    val arpReplyType: String?, // "unicast (pairwise)" or "broadcast (group)" or null
+    val rxFlagLogs: List<String>,
+    val keysWiped: Boolean,
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -348,6 +538,31 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uRxdcCalResult,
     ) : SwitchPhase
+    data class ScanningPassive(val device: UsbDeviceSummary) : SwitchPhase
+    data class PassiveScanCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uPassiveScanResult,
+    ) : SwitchPhase
+    data class ScanningActive(val device: UsbDeviceSummary) : SwitchPhase
+    data class ActiveScanCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uActiveScanResult,
+    ) : SwitchPhase
+    data class RunningOpenAuthAssoc(val device: UsbDeviceSummary) : SwitchPhase
+    data class OpenAuthAssocCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uOpenAuthAssocResult,
+    ) : SwitchPhase
+    data class RunningWpa2Handshake(val device: UsbDeviceSummary) : SwitchPhase
+    data class Wpa2HandshakeCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uWpa2HandshakeResult,
+    ) : SwitchPhase
+    data class RunningWpa2Complete(val device: UsbDeviceSummary) : SwitchPhase
+    data class Wpa2CompleteCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uWpa2CompleteResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -362,7 +577,11 @@ enum class StepRunStatus {
 data class RunAllState(
     val isRunning: Boolean = false,
     val currentStep: Int? = null,
-    val stepStatuses: List<StepRunStatus> = List(11) { StepRunStatus.PENDING },
+    val stepStatuses: List<StepRunStatus> = List(14) { StepRunStatus.PENDING },
+    val step15bStatus: StepRunStatus? = null,
+    val step15bNote: String? = null,
+    val step15cStatus: StepRunStatus? = null,
+    val step15cNote: String? = null,
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -381,6 +600,17 @@ data class RunAllState(
     val rxdcCallsRan: Int? = null,
     val rxdcPollsE: Int? = null,
     val rxdcPollsK: Int? = null,
+    val passiveScanNetworksFound: Int? = null,
+    val passiveScanFramesTotal: Int? = null,
+    val activeScanRespondersFound: Int? = null,
+    val activeScanProbesSent: Int? = null,
+    val activeScanResponsesReceived: Int? = null,
+    val openAuthAssocTargetSummary: String? = null,
+    val openAuthStatusCode: Int? = null,
+    val openAssocStatusCode: Int? = null,
+    val openAssocAid: Int? = null,
+    val wpa2M3MicStatus: String? = null,
+    val wpa2CompleteSummary: String? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -414,6 +644,30 @@ data class UsbSwitcherUiState(
     val isRunningRxdcCal: Boolean = false,
     val rxdcCalStatusNote: String? = null,
     val rxdcCalRestoreFailed: Boolean = false,
+    val mt7601uPassiveScanResult: Mt7601uPassiveScanResult? = null,
+    val isRunningPassiveScan: Boolean = false,
+    val passiveScanStatusNote: String? = null,
+    val passiveScanRestoreFailed: Boolean = false,
+    val mt7601uActiveScanResult: Mt7601uActiveScanResult? = null,
+    val isRunningActiveScan: Boolean = false,
+    val activeScanStatusNote: String? = null,
+    val activeScanRestoreFailed: Boolean = false,
+    val mt7601uOpenAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
+    val isRunningOpenAuthAssoc: Boolean = false,
+    val openAuthAssocTargetSsid: String = Mt7601uMgmtFrames.TARGET_SSID,
+    val openAuthAssocStatusNote: String? = null,
+    val openAuthAssocRestoreFailed: Boolean = false,
+    val wpa2CryptoSelfTestResult: Wpa2CryptoSelfTestResult? = null,
+    val wpa2Passphrase: String = "",
+    val mt7601uWpa2HandshakeResult: Mt7601uWpa2HandshakeResult? = null,
+    val isRunningWpa2Handshake: Boolean = false,
+    val wpa2HandshakeStatusNote: String? = null,
+    val wpa2HandshakeRestoreFailed: Boolean = false,
+    val wpa2RouterIp: String = "192.168.1.1",
+    val mt7601uWpa2CompleteResult: Mt7601uWpa2CompleteResult? = null,
+    val isRunningWpa2Complete: Boolean = false,
+    val wpa2CompleteStatusNote: String? = null,
+    val wpa2CompleteRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

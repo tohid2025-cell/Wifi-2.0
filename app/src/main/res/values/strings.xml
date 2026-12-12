@@ -34,7 +34,16 @@
     <string name="action_rf_init">RF init</string>
     <string name="action_cal_init">Calibration</string>
     <string name="action_rxdc_cal">RXDC Cal (Step 11)</string>
+    <string name="action_passive_scan">Passive Scan (Step 12)</string>
+    <string name="action_active_scan">Active Scan (Step 13)</string>
+    <string name="action_open_auth_assoc">Open Auth + Assoc (Step 14)</string>
+    <string name="action_wpa2_crypto_self_test">Run WPA2 Crypto Self-Test</string>
+    <string name="action_wpa2_handshake">WPA2 Handshake M1–M3 (Step 15b)</string>
+    <string name="action_wpa2_complete">WPA2 Connect + ARP (Step 15c)</string>
+    <string name="label_target_ssid">Target SSID</string>
+    <string name="label_wpa2_passphrase">WPA2 Passphrase</string>
+    <string name="label_router_ip">Router IP (ARP Target)</string>
     <string name="action_copy_summary">Copy Summary</string>
-    <string name="action_run_all">RUN ALL (Steps 1–11)</string>
+    <string name="action_run_all">RUN ALL (Steps 1–14)</string>
     <string name="action_import_firmware_file">Import firmware from file</string>
 </resources>

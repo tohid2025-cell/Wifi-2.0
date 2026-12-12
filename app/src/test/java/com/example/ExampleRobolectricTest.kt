@@ -23,16 +23,16 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `app version is v1_16 and shown in first log line`() {
-    assertEquals("1.16", BuildConfig.VERSION_NAME)
-    assertEquals(17, BuildConfig.VERSION_CODE)
+  fun `app version is v1_25 and shown in first log line`() {
+    assertEquals("1.25", BuildConfig.VERSION_NAME)
+    assertEquals(26, BuildConfig.VERSION_CODE)
     assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
     assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
     val app = ApplicationProvider.getApplicationContext<Application>()
     val viewModel = UsbSwitcherViewModel(app)
     val firstLog = viewModel.uiState.value.logs.firstOrNull()
-    assertTrue("First log entry must exist and include v1.16", firstLog != null && firstLog.title.contains("v1.16"))
+    assertTrue("First log entry must exist and include v1.25", firstLog != null && firstLog.title.contains("v1.25"))
 
     assertEquals(true, viewModel.uiState.value.firmwareState.skipVendorReset)
     assertEquals(4096, viewModel.uiState.value.firmwareState.chunkPayloadBytes)
@@ -42,11 +42,20 @@ class ExampleRobolectricTest {
     assertTrue(viewModel.uiState.value.firmwareState.useUsbRequestUrb)
     assertTrue(viewModel.uiState.value.firmwareState.skipVendorReset)
 
+    val secretPassphrase = "SuperSecretWpa2Password99!"
+    viewModel.updateWpa2Passphrase(secretPassphrase)
+    assertEquals(secretPassphrase, viewModel.uiState.value.wpa2Passphrase)
+
     val keyLogs = viewModel.buildEssentialLogs()
     val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
     val fullLogs = viewModel.buildFullDetailedTextLogs()
-    assertTrue(keyLogs.contains("v1.16"))
-    assertTrue(lastLogs.contains("v1.16"))
-    assertTrue(fullLogs.contains("v1.16"))
+    val summaryLogs = viewModel.buildCopySummaryLogs()
+    assertTrue(keyLogs.contains("v1.25"))
+    assertTrue(lastLogs.contains("v1.25"))
+    assertTrue(fullLogs.contains("v1.25"))
+    assertTrue(!keyLogs.contains(secretPassphrase))
+    assertTrue(!lastLogs.contains(secretPassphrase))
+    assertTrue(!fullLogs.contains(secretPassphrase))
+    assertTrue(!summaryLogs.contains(secretPassphrase))
   }
 }

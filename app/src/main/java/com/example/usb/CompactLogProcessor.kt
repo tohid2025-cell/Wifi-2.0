@@ -7,7 +7,7 @@ package com.example.usb
  */
 object StepLogFormatter {
 
-    private val STEP_SUMMARY_TITLE_REGEX = Regex("""^=== STEP \d+ SUMMARY:""")
+    private val STEP_SUMMARY_TITLE_REGEX = Regex("""^=== STEP \d+[a-z]? SUMMARY:""")
 
     fun formatFiveLineStepSummary(
         step: Int,
@@ -27,13 +27,23 @@ object StepLogFormatter {
     fun buildCopySummaryText(
         logs: List<LogEntry>,
         runAllState: RunAllState,
-        maxLines: Int = 40,
+        maxLines: Int = 80,
+        passiveScanResult: Mt7601uPassiveScanResult? = null,
+        activeScanResult: Mt7601uActiveScanResult? = null,
+        openAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
+        wpa2HandshakeResult: Mt7601uWpa2HandshakeResult? = null,
+        wpa2CompleteResult: Mt7601uWpa2CompleteResult? = null,
     ): String {
         if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 15c:") ||
+                    it.title.startsWith("Step 15b:") ||
+                    it.title.startsWith("Step 14:") ||
+                    it.title.startsWith("Step 13:") ||
+                    it.title.startsWith("Step 12:") ||
                     it.title.startsWith("Step 11:") ||
                     it.title.startsWith("Step 10:") ||
                     it.title.startsWith("Step 9:") ||
@@ -64,9 +74,29 @@ object StepLogFormatter {
                 }
                 "${idx + 1}:$short"
             }.joinToString(" ")
+            val s15bPart = runAllState.step15bStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 15b:$short"
+            }.orEmpty()
+            val s15cPart = runAllState.step15cStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 15c:$short"
+            }.orEmpty()
             val macStr = runAllState.macAddress ?: "N/A"
             val r0Str = runAllState.bbpR0Byte?.let { "0x%02X".format(it) } ?: "N/A"
-            outLines += "Final: $stepSummary | MAC=$macStr | BBP R0=$r0Str"
+            outLines += "Final: $stepSummary$s15bPart$s15cPart | MAC=$macStr | BBP R0=$r0Str"
         }
 
         val latestSummaryEntry = currentRunLogs.lastOrNull { STEP_SUMMARY_TITLE_REGEX.containsMatchIn(it.title) }
@@ -91,6 +121,220 @@ object StepLogFormatter {
             else -> emptyList()
         }
         outLines += summaryLines
+
+        val isStep12Context = passiveScanResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 12 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 12
+            )
+        if (isStep12Context && passiveScanResult != null) {
+            if (passiveScanResult.networks.isNotEmpty()) {
+                if (outLines.size < maxLines) {
+                    val label = if (passiveScanResult.failed) {
+                        "Networks found before failure (${passiveScanResult.networks.size}):"
+                    } else {
+                        "Networks (${passiveScanResult.networks.size}):"
+                    }
+                    outLines += label
+                }
+                for (net in passiveScanResult.networks) {
+                    if (outLines.size >= maxLines) break
+                    outLines += "  ${net.formattedLine()}"
+                }
+            } else if (passiveScanResult.totalFrames > 0 && !passiveScanResult.firstFrameHex64.isNullOrBlank()) {
+                if (outLines.size < maxLines) {
+                    outLines += "Frames=${passiveScanResult.totalFrames}, Beacons=0 | Hex64: ${passiveScanResult.firstFrameHex64}"
+                }
+            }
+        }
+
+        val isStep13Context = activeScanResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 13 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 13
+            )
+        if (isStep13Context && activeScanResult != null) {
+            if (activeScanResult.responders.isNotEmpty()) {
+                if (outLines.size < maxLines) {
+                    val label = if (activeScanResult.failed) {
+                        "Responders found before failure (${activeScanResult.responders.size}):"
+                    } else {
+                        "Responders (${activeScanResult.responders.size}):"
+                    }
+                    outLines += label
+                }
+                for (resp in activeScanResult.responders) {
+                    if (outLines.size >= maxLines) break
+                    outLines += "  ${resp.formattedLine()}"
+                }
+            } else if (activeScanResult.totalFrames > 0 && !activeScanResult.firstFrameHex64.isNullOrBlank()) {
+                if (outLines.size < maxLines) {
+                    outLines += "Probes=${activeScanResult.probesSentTotal}, Frames=${activeScanResult.totalFrames}, ProbeResp=0 | Hex64: ${activeScanResult.firstFrameHex64}"
+                }
+            }
+        }
+
+        val isStep14Context = openAuthAssocResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 14 SUMMARY") == true ||
+                runAllState.allPassed ||
+                runAllState.failedStep == 14
+            )
+        if (isStep14Context && openAuthAssocResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (openAuthAssocResult.apFound) {
+                    "${openAuthAssocResult.targetSsid} | ${openAuthAssocResult.apBssid ?: "N/A"} | ch ${openAuthAssocResult.apChannel ?: "?"} | ${openAuthAssocResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${openAuthAssocResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "AP: $apDesc"
+            }
+            if (!openAuthAssocResult.apFound && outLines.size < maxLines) {
+                if (openAuthAssocResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${openAuthAssocResult.seenAps.size}):"
+                    for (ap in openAuthAssocResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val authStr = openAuthAssocResult.authStatusCode?.toString() ?: "N/A"
+                val assocStr = openAuthAssocResult.assocStatusCode?.toString() ?: "N/A"
+                val aidStr = openAuthAssocResult.assocAid?.toString() ?: "N/A"
+                outLines += "Auth status=$authStr (tries=${openAuthAssocResult.authTries}) | Assoc status=$assocStr AID=$aidStr (tries=${openAuthAssocResult.assocTries}) | Deauth=${openAuthAssocResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (openAuthAssocResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    openAuthAssocResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "TX_STAT: $txStatSummary"
+            }
+            if (!openAuthAssocResult.unexpectedResponseHex64.isNullOrBlank() && outLines.size < maxLines) {
+                val label = openAuthAssocResult.unexpectedResponseLabel ?: "Unexpected response"
+                outLines += "$label Hex64: ${openAuthAssocResult.unexpectedResponseHex64}"
+            }
+        }
+
+        val isStep15bContext = wpa2HandshakeResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 15 SUMMARY") == true ||
+                runAllState.step15bStatus == StepRunStatus.PASS ||
+                runAllState.step15bStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 15
+            )
+        if (isStep15bContext && wpa2HandshakeResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (wpa2HandshakeResult.apFound) {
+                    "${wpa2HandshakeResult.targetSsid} | ${wpa2HandshakeResult.apBssid ?: "N/A"} | ch ${wpa2HandshakeResult.apChannel ?: "?"} | ${wpa2HandshakeResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${wpa2HandshakeResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "WPA2 AP: $apDesc"
+            }
+            if (!wpa2HandshakeResult.apFound && outLines.size < maxLines) {
+                if (wpa2HandshakeResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${wpa2HandshakeResult.seenAps.size}):"
+                    for (ap in wpa2HandshakeResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val rsnStr = wpa2HandshakeResult.rsnSummary ?: if (wpa2HandshakeResult.rsnCheckPassed) "OK" else "FAIL"
+                val authStr = wpa2HandshakeResult.authStatusCode?.toString() ?: "N/A"
+                val assocStr = wpa2HandshakeResult.assocStatusCode?.toString() ?: "N/A"
+                val aidStr = wpa2HandshakeResult.assocAid?.toString() ?: "N/A"
+                outLines += "RSN: $rsnStr | Auth=$authStr (tries=${wpa2HandshakeResult.authTries}) | Assoc=$assocStr AID=$aidStr (tries=${wpa2HandshakeResult.assocTries})"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "EAPOL: M1=${if (wpa2HandshakeResult.m1Received) "yes" else "no"} | M2=${if (wpa2HandshakeResult.m2Sent) "yes" else "no"} (ack=${wpa2HandshakeResult.m2Acked}, tries=${wpa2HandshakeResult.m2Tries}) | M3=${if (wpa2HandshakeResult.m3Received) "yes" else "no"} | M3 MIC ${wpa2HandshakeResult.m3MicStatus}"
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (wpa2HandshakeResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    wpa2HandshakeResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "WPA2 TX_STAT: $txStatSummary"
+            }
+            if (!wpa2HandshakeResult.unexpectedResponseHex64.isNullOrBlank() && outLines.size < maxLines) {
+                val label = wpa2HandshakeResult.unexpectedResponseLabel ?: "Unexpected frame"
+                outLines += "$label Hex64: ${wpa2HandshakeResult.unexpectedResponseHex64}"
+            }
+        } else if (runAllState.step15bStatus == StepRunStatus.SKIPPED && !runAllState.step15bNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step15bNote
+        }
+
+        val isStep15cContext = wpa2CompleteResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 15c SUMMARY") == true ||
+                runAllState.step15cStatus == StepRunStatus.PASS ||
+                runAllState.step15cStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 16
+            )
+        if (isStep15cContext && wpa2CompleteResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (wpa2CompleteResult.apFound) {
+                    "${wpa2CompleteResult.targetSsid} | ${wpa2CompleteResult.apBssid ?: "N/A"} | ch ${wpa2CompleteResult.apChannel ?: "?"} | ${wpa2CompleteResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${wpa2CompleteResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "15c AP: $apDesc"
+            }
+            if (!wpa2CompleteResult.apFound && outLines.size < maxLines) {
+                if (wpa2CompleteResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${wpa2CompleteResult.seenAps.size}):"
+                    for (ap in wpa2CompleteResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val gtkDesc = if (wpa2CompleteResult.gtkInstalled) {
+                    "yes(id=${wpa2CompleteResult.gtkKeyId ?: "?"},${wpa2CompleteResult.gtkCipherLabel ?: "?"})"
+                } else {
+                    "no"
+                }
+                outLines += "15c M4=${if (wpa2CompleteResult.m4Sent) "yes" else "no"}(ack=${wpa2CompleteResult.m4Acked}) | PTK=${if (wpa2CompleteResult.ptkInstalled) "yes" else "no"} | GTK=$gtkDesc | GroupM1=${if (wpa2CompleteResult.groupM1Received) "yes" else "no"}/M2=${if (wpa2CompleteResult.groupM2Sent) "yes" else "no"}"
+            }
+            if (outLines.size < maxLines) {
+                val arpDesc = if (wpa2CompleteResult.arpReplied) {
+                    "YES (${wpa2CompleteResult.arpReplyType ?: "DECRYPT=1"})"
+                } else {
+                    "not proven"
+                }
+                outLines += "15c ARP(${wpa2CompleteResult.routerIp}): sent=${wpa2CompleteResult.arpSentCount}/3 | reply=$arpDesc | KeysWiped=${wpa2CompleteResult.keysWiped} | Deauth=${wpa2CompleteResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                if (wpa2CompleteResult.rxFlagLogs.isEmpty()) {
+                    outLines += "15c RX flags: none"
+                } else {
+                    outLines += "15c RX flags (${wpa2CompleteResult.rxFlagLogs.size}):"
+                    for (rxLine in wpa2CompleteResult.rxFlagLogs) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  $rxLine"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (wpa2CompleteResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    wpa2CompleteResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "15c TX_STAT: $txStatSummary"
+            }
+        } else if (runAllState.step15cStatus == StepRunStatus.SKIPPED && !runAllState.step15cNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step15cNote
+        }
 
         val warnOrErrorEntries = currentRunLogs.filter { entry ->
             (entry.level == LogLevel.WARN || entry.level == LogLevel.ERROR) &&
