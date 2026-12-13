@@ -109,13 +109,31 @@ object Mt7601uWpa2CompleteFrames {
         val flags: RxFrameFlags,
     )
 
+    data class DataFrameDiag(
+        val flags: RxFrameFlags,
+        val isProtected: Boolean,
+        val header24Hex: String,
+    )
+
     data class PostM4RxOutcome(
         val framesInUrb: Int,
         val handledRxFlags: List<RxFrameFlags>,
+        val dataFrameDiags: List<DataFrameDiag>,
         val groupM1: Mt7601uWpa2Frames.ParsedEapolKey?,
         val arpReply: ArpReplyMatch?,
         val mgmtDeauthReason: Int?,
     )
+
+    fun formatHexBytes(bytes: ByteArray, startIndex: Int = 0, endIndex: Int = bytes.size): String {
+        val safeStart = startIndex.coerceIn(0, bytes.size)
+        val safeEnd = endIndex.coerceIn(safeStart, bytes.size)
+        return (safeStart until safeEnd).joinToString(" ") { idx ->
+            "%02X".format(bytes[idx].toInt() and 0xFF)
+        }
+    }
+
+    fun isAllZeroIpv4(bytes: ByteArray): Boolean =
+        bytes.size == 4 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() && bytes[2] == 0.toByte() && bytes[3] == 0.toByte()
 
     fun parseIpv4Address(input: String): ByteArray? {
         val trimmed = input.trim()
@@ -373,20 +391,22 @@ object Mt7601uWpa2CompleteFrames {
         Mt7601uWpa2Frames.verifyEapolM3Mic(kck, eapol)
 
     /**
-     * Builds the 60-byte Protected ARP Probe MPDU (NO 8-byte CCMP IV slot; HW inserts IV/EIV & MIC when WIV=0):
+     * Builds the 60-byte Protected ARP Request MPDU (NO 8-byte CCMP IV slot; HW inserts IV/EIV & MIC when WIV=0):
      *   - 24B 802.11 Data: FC=0x4108 (ToDS=1 | Protected=1), A1=BSSID, A2=chipMac, A3=FF:FF:FF:FF:FF:FF
      *   - 8B LLC/SNAP: AA AA 03 00 00 00 08 06 (ARP)
-     *   - 28B ARP Request (Probe): HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OPER=1,
-     *       SHA=chipMac, SPA=0.0.0.0, THA=00:00:00:00:00:00, TPA=targetRouterIp
+     *   - 28B ARP Request: HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OPER=1,
+     *       SHA=chipMac, SPA=clientIpBytes, THA=00:00:00:00:00:00, TPA=targetRouterIp
      */
     fun buildProtectedArpProbeMpdu(
         apBssid: ByteArray,
         chipMac: ByteArray,
         targetIpBytes: ByteArray,
+        clientIpBytes: ByteArray,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(targetIpBytes.size == 4) { "targetIpBytes must be 4 bytes" }
+        require(clientIpBytes.size == 4) { "clientIpBytes must be 4 bytes" }
 
         val mpdu = ByteArray(24 + LLC_SNAP_ARP.size + ARP_PAYLOAD_LEN)
         writeLe16(mpdu, 0, FC_DATA_TODS_PROTECTED) // 0x4108 -> [0x08, 0x41]
@@ -404,10 +424,10 @@ object Mt7601uWpa2CompleteFrames {
         mpdu[arpOff + 4] = 6
         mpdu[arpOff + 5] = 4
         writeBe16(mpdu, arpOff + 6, ARP_OPER_REQUEST)
-        chipMac.copyInto(mpdu, destinationOffset = arpOff + 8) // SHA
-        // SPA = 0.0.0.0 (bytes arpOff+14..17 stay 0)
+        chipMac.copyInto(mpdu, destinationOffset = arpOff + 8)      // SHA
+        clientIpBytes.copyInto(mpdu, destinationOffset = arpOff + 14) // SPA = unused client IP
         // THA = 00:00:00:00:00:00 (bytes arpOff+18..23 stay 0)
-        targetIpBytes.copyInto(mpdu, destinationOffset = arpOff + 24) // TPA
+        targetIpBytes.copyInto(mpdu, destinationOffset = arpOff + 24) // TPA = router IP
 
         return mpdu
     }
@@ -466,13 +486,14 @@ object Mt7601uWpa2CompleteFrames {
 
         val totalLen = length.coerceIn(0, buffer.size)
         if (totalLen == 0) {
-            return PostM4RxOutcome(0, emptyList(), null, null, null)
+            return PostM4RxOutcome(0, emptyList(), emptyList(), null, null, null)
         }
 
         var offset = 0
         var remaining = totalLen
         var frames = 0
         val handledFlags = mutableListOf<RxFrameFlags>()
+        val dataFrameDiags = mutableListOf<DataFrameDiag>()
         var groupM1: Mt7601uWpa2Frames.ParsedEapolKey? = null
         var arpReply: ArpReplyMatch? = null
         var deauthReason: Int? = null
@@ -532,62 +553,69 @@ object Mt7601uWpa2CompleteFrames {
                         if (bodyLen >= 2 && bodyOffset + 2 <= buffer.size && deauthReason == null) {
                             deauthReason = Mt7601uProtocol.decodeLe16(buffer, bodyOffset)
                         }
-                    } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_DATA &&
-                        isFromApTa &&
-                        (isToUs || isBroadcast) &&
-                        (fSubtype and 0x04) == 0 // ignore Null/QoS-Null frames
-                    ) {
+                    } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_DATA) {
                         val flags = decodeRxFlags(rxinfo, trueLen)
+                        val isProtected = (fc and FC_PROTECTED_BIT) != 0
+                        val hdr24Hex = formatHexBytes(buffer, mpduOffset, mpduOffset + 24)
+                        dataFrameDiags += DataFrameDiag(
+                            flags = flags,
+                            isProtected = isProtected,
+                            header24Hex = hdr24Hex,
+                        )
                         handledFlags += flags
 
-                        val hdrLen = Mt7601uWpa2Frames.computeDataHdrLen(fc, fSubtype)
-                        val padBytes = if (hasL2Pad) 2 else 0
-                        val isProtected = (fc and FC_PROTECTED_BIT) != 0
+                        if (isFromApTa &&
+                            (isToUs || isBroadcast) &&
+                            (fSubtype and 0x04) == 0 // ignore Null/QoS-Null frames for payload parsing
+                        ) {
+                            val hdrLen = Mt7601uWpa2Frames.computeDataHdrLen(fc, fSubtype)
+                            val padBytes = if (hasL2Pad) 2 else 0
 
-                        // When PN_LEN != 0 and Protected=1, hardware left an 8-byte CCMP/TKIP IV header before LLC.
-                        // Check direct payload first, and if PN_LEN != 0, also check +8B offset (never logging PN!).
-                        val baseBodyOffset = mpduOffset + hdrLen + padBytes
-                        val baseBodyLen = trueLen - hdrLen
-                        val ivCandidateShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                            // When PN_LEN != 0 and Protected=1, hardware left an 8-byte CCMP/TKIP IV header before LLC.
+                            // Check direct payload first, and if PN_LEN != 0, also check +8B offset (never logging PN!).
+                            val baseBodyOffset = mpduOffset + hdrLen + padBytes
+                            val baseBodyLen = trueLen - hdrLen
+                            val ivCandidateShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
 
-                        if (wantGroupM1 && isToUs && groupM1 == null && !flags.icvErr && !flags.micErr) {
-                            for (ivShift in ivCandidateShifts) {
-                                val parsed = parseEapolAtOffset(
-                                    buffer = buffer,
-                                    bodyOffset = baseBodyOffset + ivShift,
-                                    bodyLen = baseBodyLen - ivShift,
-                                    mpduAvailRemaining = mpduAvail - (hdrLen + padBytes + ivShift),
-                                )
-                                if (parsed != null) {
-                                    if (isGroupKeyMessage1(parsed)) {
-                                        groupM1 = parsed
-                                        break
-                                    } else {
-                                        parsed.zeroSensitive()
+                            if (wantGroupM1 && isToUs && groupM1 == null && !flags.icvErr && !flags.micErr) {
+                                for (ivShift in ivCandidateShifts) {
+                                    val parsed = parseEapolAtOffset(
+                                        buffer = buffer,
+                                        bodyOffset = baseBodyOffset + ivShift,
+                                        bodyLen = baseBodyLen - ivShift,
+                                        mpduAvailRemaining = mpduAvail - (hdrLen + padBytes + ivShift),
+                                    )
+                                    if (parsed != null) {
+                                        if (isGroupKeyMessage1(parsed)) {
+                                            groupM1 = parsed
+                                            break
+                                        } else {
+                                            parsed.zeroSensitive()
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if (wantArpReply &&
-                            arpReply == null &&
-                            flags.decrypt &&
-                            !flags.icvErr &&
-                            !flags.micErr
-                        ) {
-                            for (ivShift in ivCandidateShifts) {
-                                val matched = parseArpReplyAtOffset(
-                                    buffer = buffer,
-                                    bodyOffset = baseBodyOffset + ivShift,
-                                    bodyLen = baseBodyLen - ivShift,
-                                    mpduAvailRemaining = mpduAvail - (hdrLen + padBytes + ivShift),
-                                    targetIpBytes = targetIpBytes,
-                                    isBroadcast = isBroadcast,
-                                    flags = flags,
-                                )
-                                if (matched != null) {
-                                    arpReply = matched
-                                    break
+                            if (wantArpReply &&
+                                arpReply == null &&
+                                flags.decrypt &&
+                                !flags.icvErr &&
+                                !flags.micErr
+                            ) {
+                                for (ivShift in ivCandidateShifts) {
+                                    val matched = parseArpReplyAtOffset(
+                                        buffer = buffer,
+                                        bodyOffset = baseBodyOffset + ivShift,
+                                        bodyLen = baseBodyLen - ivShift,
+                                        mpduAvailRemaining = mpduAvail - (hdrLen + padBytes + ivShift),
+                                        targetIpBytes = targetIpBytes,
+                                        isBroadcast = isBroadcast,
+                                        flags = flags,
+                                    )
+                                    if (matched != null) {
+                                        arpReply = matched
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -602,6 +630,7 @@ object Mt7601uWpa2CompleteFrames {
         return PostM4RxOutcome(
             framesInUrb = frames,
             handledRxFlags = handledFlags,
+            dataFrameDiags = dataFrameDiags,
             groupM1 = groupM1,
             arpReply = arpReply,
             mgmtDeauthReason = deauthReason,

@@ -2569,6 +2569,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(wpa2RouterIp = ip) }
     }
 
+    fun updateWpa2ClientIp(ip: String) {
+        _uiState.update { it.copy(wpa2ClientIp = ip) }
+    }
+
     fun runWpa2Complete() {
         val currentState = _uiState.value
         val targetSsid = currentState.openAuthAssocTargetSsid
@@ -2576,6 +2580,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val passphrase = currentState.wpa2Passphrase
         val routerIp = currentState.wpa2RouterIp
         val trimmedRouterIp = routerIp.trim()
+        val clientIp = currentState.wpa2ClientIp
+        val trimmedClientIp = clientIp.trim()
         if (currentState.isRunningWpa2Complete ||
             currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
@@ -2610,6 +2616,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        val parsedClientIp = Mt7601uWpa2CompleteFrames.parseIpv4Address(trimmedClientIp)
+        if (parsedClientIp == null || Mt7601uWpa2CompleteFrames.isAllZeroIpv4(parsedClientIp)) {
+            val msg = "Enter a valid non-zero unused client IPv4 address (e.g. 192.168.1.250)."
+            _uiState.update { it.copy(wpa2CompleteStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 15c blocked: invalid client IP \"$trimmedClientIp\"", msg)
+            return
+        }
+
         if (currentState.firmwareState.lastComReg0Value != 1) {
             val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
             appendLog(LogLevel.WARN, "Step 15c blocked: COM_REG0 != 1", msg)
@@ -2618,7 +2632,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             appendBothDirect(
                 LogLevel.ERROR,
                 "=== STEP 15c SUMMARY: FAIL ===",
-                "Target=$trimmedTarget | Router=$trimmedRouterIp\nM4=no | PTK=no | GTK=no | ARP=not proven\nMAC_SYS_CTRL=N/A | Firmware not running\nError: COM_REG0_NOT_1",
+                "Target=$trimmedTarget | ARP=$trimmedClientIp -> $trimmedRouterIp\nM4=no | PTK=no | GTK=no | ARP=not proven\nMAC_SYS_CTRL=N/A | Firmware not running\nError: COM_REG0_NOT_1",
             )
             return
         }
@@ -2651,13 +2665,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.copy(
                 isRunningWpa2Complete = true,
                 wpa2CompleteRestoreFailed = false,
-                wpa2CompleteStatusNote = "Running Step 15c WPA2 Connect + ARP ($trimmedRouterIp) on \"$trimmedTarget\"...",
+                wpa2CompleteStatusNote = "Running Step 15c WPA2 Connect + ARP ($trimmedClientIp -> $trimmedRouterIp) on \"$trimmedTarget\"...",
                 phase = SwitchPhase.RunningWpa2Complete(summary),
             )
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 15c: WPA2 Full Connect + ARP Probe ($trimmedRouterIp) -> \"$trimmedTarget\" (passphrase len=${passphrase.length})",
+            "Step 15c: WPA2 Full Connect + ARP ($trimmedClientIp -> $trimmedRouterIp) -> \"$trimmedTarget\" (passphrase len=${passphrase.length})",
             null,
         )
 
@@ -2672,6 +2686,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         targetSsid = targetSsid,
                         passphrase = passphrase,
                         routerIp = trimmedRouterIp,
+                        clientIp = trimmedClientIp,
                         log = ::appendCompactDirect,
                         fullLog = ::appendFullOnly,
                         onMacRestoreCriticalError = { critMsg ->
@@ -6779,9 +6794,16 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
                             // ---------- STEP 15c: WPA2 FULL CONNECT (M4 + PTK/GTK + ARP PROBE) ----------
                             val routerIp15c = _uiState.value.wpa2RouterIp.trim()
-                            if (Mt7601uWpa2CompleteFrames.parseIpv4Address(routerIp15c) == null) {
-                                val skipMsg15c = "Step 15c skipped: invalid router IP \"$routerIp15c\""
-                                step15cFinalTag = "SKIP (invalid router IP)"
+                            val clientIp15c = _uiState.value.wpa2ClientIp.trim()
+                            val clientIpBytes15c = Mt7601uWpa2CompleteFrames.parseIpv4Address(clientIp15c)
+                            val invalidClientIp15c = clientIpBytes15c == null || Mt7601uWpa2CompleteFrames.isAllZeroIpv4(clientIpBytes15c)
+                            if (Mt7601uWpa2CompleteFrames.parseIpv4Address(routerIp15c) == null || invalidClientIp15c) {
+                                val skipMsg15c = if (invalidClientIp15c) {
+                                    "Step 15c skipped: invalid/zero unused client IP \"$clientIp15c\""
+                                } else {
+                                    "Step 15c skipped: invalid router IP \"$routerIp15c\""
+                                }
+                                step15cFinalTag = if (invalidClientIp15c) "SKIP (invalid client IP)" else "SKIP (invalid router IP)"
                                 _uiState.update { st ->
                                     st.copy(
                                         wpa2CompleteStatusNote = skipMsg15c,
@@ -6819,7 +6841,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                     it.copy(
                                         isRunningWpa2Complete = true,
                                         wpa2CompleteRestoreFailed = false,
-                                        wpa2CompleteStatusNote = "Running Step 15c WPA2 Connect + ARP ($routerIp15c)...",
+                                        wpa2CompleteStatusNote = "Running Step 15c WPA2 Connect + ARP ($clientIp15c -> $routerIp15c)...",
                                         phase = SwitchPhase.RunningWpa2Complete(summary15c),
                                     )
                                 }
@@ -6832,6 +6854,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                         targetSsid = targetSsid15c,
                                         passphrase = wpa2PassphraseNow,
                                         routerIp = routerIp15c,
+                                        clientIp = clientIp15c,
                                         log = ::appendCompactDirect,
                                         fullLog = ::appendFullOnly,
                                         onMacRestoreCriticalError = { critMsg ->
@@ -6847,11 +6870,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 ) {
                                     is Mt7601uWpa2Connector.Wpa2CompleteOutcome.Completed -> {
                                         val res15c = wpa2cOutcome.result
-                                        step15cFinalTag = if (res15c.arpReplied) {
-                                            "M4+Keys+ARP YES (${res15c.arpReplyType ?: "DECRYPT=1"})"
-                                        } else {
-                                            "M4+Keys OK, ARP not proven"
+                                        val cat = res15c.arpOutcomeCategory.ifBlank {
+                                            if (res15c.arpReplied) "decrypted reply OK" else "no RX data frames at all"
                                         }
+                                        step15cFinalTag = "M4+Keys OK | $cat"
                                         _uiState.update { st ->
                                             st.copy(
                                                 isRunningWpa2Complete = false,

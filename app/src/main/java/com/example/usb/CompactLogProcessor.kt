@@ -306,12 +306,24 @@ object StepLogFormatter {
                 outLines += "15c M4=${if (wpa2CompleteResult.m4Sent) "yes" else "no"}(ack=${wpa2CompleteResult.m4Acked}) | PTK=${if (wpa2CompleteResult.ptkInstalled) "yes" else "no"} | GTK=$gtkDesc | GroupM1=${if (wpa2CompleteResult.groupM1Received) "yes" else "no"}/M2=${if (wpa2CompleteResult.groupM2Sent) "yes" else "no"}"
             }
             if (outLines.size < maxLines) {
+                val outcomeCategory = wpa2CompleteResult.arpOutcomeCategory.ifBlank {
+                    if (wpa2CompleteResult.arpReplied) "decrypted reply OK" else "no RX data frames at all"
+                }
+                outLines += "15c Outcome: $outcomeCategory"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "15c KeyReadBack: WCID_ATTR(1)=[${wpa2CompleteResult.wcidAttr1ReadBack ?: "N/A"}] | SKEY_MODE(0)=[${wpa2CompleteResult.skeyModeReadBack ?: "N/A"}]"
+            }
+            if (outLines.size < maxLines) {
                 val arpDesc = if (wpa2CompleteResult.arpReplied) {
                     "YES (${wpa2CompleteResult.arpReplyType ?: "DECRYPT=1"})"
                 } else {
                     "not proven"
                 }
-                outLines += "15c ARP(${wpa2CompleteResult.routerIp}): sent=${wpa2CompleteResult.arpSentCount}/3 | reply=$arpDesc | KeysWiped=${wpa2CompleteResult.keysWiped} | Deauth=${wpa2CompleteResult.deauthSent}"
+                outLines += "15c ARP(${wpa2CompleteResult.clientIp} -> ${wpa2CompleteResult.routerIp}): sent=${wpa2CompleteResult.arpSentCount}/3 | reply=$arpDesc | totalRx=${wpa2CompleteResult.arpPhaseTotalRxFrames} data=${wpa2CompleteResult.arpPhaseDataFrames} prot=${wpa2CompleteResult.arpPhaseProtectedDataFrames} | KeysWiped=${wpa2CompleteResult.keysWiped} | Deauth=${wpa2CompleteResult.deauthSent}"
+            }
+            if (!wpa2CompleteResult.firstArpTxDump.isNullOrBlank() && outLines.size < maxLines) {
+                outLines += "15c TX#1: ${wpa2CompleteResult.firstArpTxDump}"
             }
             if (outLines.size < maxLines) {
                 if (wpa2CompleteResult.rxFlagLogs.isEmpty()) {
@@ -322,6 +334,13 @@ object StepLogFormatter {
                         if (outLines.size >= maxLines) break
                         outLines += "  $rxLine"
                     }
+                }
+            }
+            if (wpa2CompleteResult.arpDataHeaderHexList.isNotEmpty() && outLines.size < maxLines) {
+                outLines += "15c RX Data HDR24 (${wpa2CompleteResult.arpDataHeaderHexList.size}):"
+                for (hdrLine in wpa2CompleteResult.arpDataHeaderHexList) {
+                    if (outLines.size >= maxLines) break
+                    outLines += "  $hdrLine"
                 }
             }
             if (outLines.size < maxLines) {

@@ -1,11 +1,18 @@
 package com.example
 
+import com.example.usb.LogEntry
+import com.example.usb.LogLevel
+import com.example.usb.Mt7601uActiveScanner
 import com.example.usb.Mt7601uPassiveScanner
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.Mt7601uWpa2CompleteFrames
+import com.example.usb.Mt7601uWpa2CompleteResult
 import com.example.usb.Mt7601uWpa2Connector
 import com.example.usb.Mt7601uWpa2Crypto
 import com.example.usb.Mt7601uWpa2Frames
+import com.example.usb.RunAllState
+import com.example.usb.StepLogFormatter
+import com.example.usb.StepRunStatus
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.crypto.Cipher
@@ -208,31 +215,44 @@ class Mt7601uWpa2CompleteFramesTest {
     }
 
     @Test
-    fun `buildProtectedArpProbeMpdu has 60B no-IV layout and WIV=0 in TXWI`() {
+    fun `buildProtectedArpProbeMpdu has 60B no-IV layout with non-zero SPA and WIV=0 in TXINFO`() {
         val apBssid = hex("704F57556E88")
         val chipMac = hex("000C43760101")
         val routerIp = Mt7601uWpa2CompleteFrames.parseIpv4Address("192.168.1.1")!!
+        val clientIp = Mt7601uWpa2CompleteFrames.parseIpv4Address("192.168.1.250")!!
 
-        val mpdu = Mt7601uWpa2CompleteFrames.buildProtectedArpProbeMpdu(apBssid, chipMac, routerIp)
+        assertFalse(Mt7601uWpa2CompleteFrames.isAllZeroIpv4(clientIp))
+        assertTrue(Mt7601uWpa2CompleteFrames.isAllZeroIpv4(byteArrayOf(0, 0, 0, 0)))
+
+        val mpdu = Mt7601uWpa2CompleteFrames.buildProtectedArpProbeMpdu(
+            apBssid = apBssid,
+            chipMac = chipMac,
+            targetIpBytes = routerIp,
+            clientIpBytes = clientIp,
+        )
         // Q1 decision: 24B 802.11 Data (no 8B IV) + 8B LLC/SNAP + 28B ARP = 60B
         assertEquals(60, mpdu.size)
         assertEquals(0x4108, Mt7601uProtocol.decodeLe16(mpdu, 0))
         assertArrayEquals(hex("0806"), mpdu.copyOfRange(30, 32))
         // OPER = 1 (request)
         assertArrayEquals(hex("0001"), mpdu.copyOfRange(38, 40))
-        // SPA = 0.0.0.0
-        assertArrayEquals(hex("00000000"), mpdu.copyOfRange(46, 50))
-        // TPA = 192.168.1.1
+        // SPA = 192.168.1.250 (unused client IP)
+        assertArrayEquals(clientIp, mpdu.copyOfRange(46, 50))
+        // TPA = 192.168.1.1 (router IP)
         assertArrayEquals(routerIp, mpdu.copyOfRange(56, 60))
 
         val usbPkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(mpdu, wcid = 1, pktId = 12)
-        val txwiFlags = usbPkt[Mt7601uPassiveScanner.MT_DMA_HDR_LEN].toInt() and 0xFF
-        // WIV = bit 4 of flags must be 0 so HW inserts IV/EIV + MIC
-        assertEquals(0, txwiFlags and 0x10)
+        val txInfo = Mt7601uProtocol.decodeLe32(usbPkt, 0)
+        // WIV bit lives in TXINFO (bit 24) and must be 0 so HW inserts IV/EIV + MIC
+        assertEquals(0, txInfo and Mt7601uActiveScanner.MT_TXD_PKT_INFO_WIV)
+        // TXINFO (4B) + TXWI (20B) + 802.11 header (24B) are cleanly extractable
+        assertEquals(4, Mt7601uWpa2CompleteFrames.formatHexBytes(usbPkt, 0, 4).split(" ").size)
+        assertEquals(20, Mt7601uWpa2CompleteFrames.formatHexBytes(usbPkt, 4, 24).split(" ").size)
+        assertEquals(24, Mt7601uWpa2CompleteFrames.formatHexBytes(usbPkt, 24, 48).split(" ").size)
     }
 
     @Test
-    fun `parsePostM4RxBuffer accepts unicast and broadcast DECRYPT=1 ARP replies and rejects DECRYPT=0 or error`() {
+    fun `parsePostM4RxBuffer accepts unicast and broadcast DECRYPT=1 ARP replies and records all Data frame diagnostics`() {
         val apBssid = hex("704F57556E88")
         val chipMac = hex("000C43760101")
         val routerIp = Mt7601uWpa2CompleteFrames.parseIpv4Address("192.168.1.1")!!
@@ -258,8 +278,9 @@ class Mt7601uWpa2CompleteFramesTest {
         }
 
         // 1) Unicast ARP reply with DECRYPT=1, PN_LEN=0
+        val unicastMpdu = buildArpReplyMpdu(chipMac, extraIvBytes = 0)
         val unicastUrb = wrapRxPacketUrb(
-            mpdu = buildArpReplyMpdu(chipMac, extraIvBytes = 0),
+            mpdu = unicastMpdu,
             rxinfo = Mt7601uWpa2CompleteFrames.MT_RXINFO_DECRYPT,
         )
         val outUnicast = Mt7601uWpa2CompleteFrames.parsePostM4RxBuffer(
@@ -274,6 +295,9 @@ class Mt7601uWpa2CompleteFramesTest {
         assertNotNull(outUnicast.arpReply)
         assertFalse(outUnicast.arpReply!!.isBroadcast)
         assertEquals("RX len=60 DECRYPT=1 ICVERR=0 MICERR=0 PN_LEN=0", outUnicast.handledRxFlags[0].formatLogLine())
+        assertEquals(1, outUnicast.dataFrameDiags.size)
+        assertTrue(outUnicast.dataFrameDiags[0].isProtected)
+        assertEquals(Mt7601uWpa2CompleteFrames.formatHexBytes(unicastMpdu, 0, 24), outUnicast.dataFrameDiags[0].header24Hex)
 
         // 2) Broadcast ARP reply with DECRYPT=1, PN_LEN=4 (8B IV remains in payload)
         val broadcastMac = hex("FFFFFFFFFFFF")
@@ -295,8 +319,31 @@ class Mt7601uWpa2CompleteFramesTest {
         assertNotNull(outBcast.arpReply)
         assertTrue(outBcast.arpReply!!.isBroadcast)
         assertEquals("RX len=68 DECRYPT=1 ICVERR=0 MICERR=0 PN_LEN=4", outBcast.handledRxFlags[0].formatLogLine())
+        assertEquals(1, outBcast.dataFrameDiags.size)
 
-        // 3) Rejects when DECRYPT=0 or MICERR=1 while still recording flags
+        // 3) Protected Data frame from non-AP TA / QoS-Null with DECRYPT=0 still appears in dataFrameDiags
+        val otherDataMpdu = ByteArray(26)
+        otherDataMpdu[0] = 0xC8.toByte() // QoS Null Data
+        otherDataMpdu[1] = 0x42 // Protected=1, FromDS=1
+        hex("010203040506").copyInto(otherDataMpdu, destinationOffset = 4)
+        hex("111213141516").copyInto(otherDataMpdu, destinationOffset = 10)
+        val otherUrb = wrapRxPacketUrb(mpdu = otherDataMpdu, rxinfo = 0)
+        val outOther = Mt7601uWpa2CompleteFrames.parsePostM4RxBuffer(
+            buffer = otherUrb,
+            length = otherUrb.size,
+            chipMac = chipMac,
+            apBssid = apBssid,
+            targetIpBytes = routerIp,
+            wantGroupM1 = false,
+            wantArpReply = true,
+        )
+        assertNull(outOther.arpReply)
+        assertEquals(1, outOther.dataFrameDiags.size)
+        assertTrue(outOther.dataFrameDiags[0].isProtected)
+        assertFalse(outOther.dataFrameDiags[0].flags.decrypt)
+        assertEquals(Mt7601uWpa2CompleteFrames.formatHexBytes(otherDataMpdu, 0, 24), outOther.dataFrameDiags[0].header24Hex)
+
+        // 4) Rejects when MICERR=1 while still recording flags
         val errUrb = wrapRxPacketUrb(
             mpdu = buildArpReplyMpdu(chipMac, extraIvBytes = 0),
             rxinfo = Mt7601uWpa2CompleteFrames.MT_RXINFO_DECRYPT or Mt7601uWpa2CompleteFrames.MT_RXINFO_MICERR,
@@ -316,7 +363,7 @@ class Mt7601uWpa2CompleteFramesTest {
     }
 
     @Test
-    fun `hardware WCID and SKEY register offsets match Linux mt7601u regs_h`() {
+    fun `hardware WCID and SKEY register offsets and cipher mode decoders match Linux mt7601u regs_h`() {
         assertEquals(0x8020, Mt7601uWpa2Connector.wcidKeyAddr(Mt7601uWpa2Connector.STA_WCID))
         assertEquals(0xA008, Mt7601uWpa2Connector.wcidIvAddr(Mt7601uWpa2Connector.STA_WCID))
         assertEquals(0xA804, Mt7601uWpa2Connector.wcidAttrAddr(Mt7601uWpa2Connector.STA_WCID))
@@ -329,5 +376,90 @@ class Mt7601uWpa2CompleteFramesTest {
         assertEquals(0xAC20, Mt7601uWpa2Connector.skeyAddr(0, 1))
         assertEquals(0xAC40, Mt7601uWpa2Connector.skeyAddr(0, 2))
         assertEquals(0xB000, Mt7601uWpa2Connector.skeyModeAddr(0))
+
+        // Pairwise=1 | AES_CCMP(4) << 1 => 0x09
+        val (cipherCcmp, pwCcmp) = Mt7601uWpa2Connector.decodeWcidAttrCipher(0x09)
+        assertEquals(Mt7601uWpa2Connector.MT_CIPHER_AES_CCMP, cipherCcmp)
+        assertEquals("AES_CCMP", Mt7601uWpa2Connector.cipherModeName(cipherCcmp))
+        assertTrue(pwCcmp)
+
+        // Shared key mode for vif 0, keyIdx 1 = CCMP(4) -> 0x0040; keyIdx 2 = TKIP(3) -> 0x0300
+        val skeyMode = (4 shl 4) or (3 shl 8)
+        assertEquals(4, Mt7601uWpa2Connector.decodeSkeyModeCipher(skeyMode, vifIdx = 0, keyIdx = 1))
+        assertEquals(3, Mt7601uWpa2Connector.decodeSkeyModeCipher(skeyMode, vifIdx = 0, keyIdx = 2))
+        assertEquals("TKIP", Mt7601uWpa2Connector.cipherModeName(3))
+    }
+
+    @Test
+    fun `buildCopySummaryText includes v1_27 Step 15c diagnostics`() {
+        val result = Mt7601uWpa2CompleteResult(
+            targetSsid = "Tawhid",
+            routerIp = "192.168.1.1",
+            clientIp = "192.168.1.250",
+            apFound = true,
+            apBssid = "70:4F:57:55:6E:88",
+            apChannel = 6,
+            apRssiDbm = -52,
+            authStatusCode = 0,
+            assocStatusCode = 0,
+            assocAid = 2,
+            m4Sent = true,
+            m4Acked = true,
+            m3MicOk = true,
+            ptkInstalled = true,
+            gtkInstalled = true,
+            gtkKeyId = 1,
+            gtkCipherLabel = "CCMP",
+            wcidAttr1ReadBack = "cipher=AES_CCMP(4), pairwise=1",
+            skeyModeReadBack = "keyId=1, cipher=AES_CCMP(4)",
+            groupM1Received = false,
+            groupM2Sent = false,
+            arpSentCount = 3,
+            arpReplied = false,
+            arpReplyType = null,
+            arpOutcomeCategory = "protected frames received but not decrypted",
+            firstArpTxDump = "TXINFO(4B)=AA BB CC DD | TXWI(20B)=00 11 | HDR(24B)=08 41",
+            arpPhaseTotalRxFrames = 7,
+            arpPhaseDataFrames = 1,
+            arpPhaseProtectedDataFrames = 1,
+            arpDataHeaderHexList = listOf("Data#1: 08 42 2C 00 00 0C 43 76 01 01"),
+            rxFlagLogs = listOf("RX len=68 DECRYPT=0 ICVERR=0 MICERR=0 PN_LEN=0 prot=1"),
+            keysWiped = true,
+            deauthSent = true,
+            txStatEntries = emptyList(),
+            macSysCtrlFinal = 0,
+            elapsedMs = 4500L,
+            bbpVersionByte = 0x76,
+            summaryHeadline = "STEP 15c DIAG: protected frames received but not decrypted",
+        )
+        val logs = listOf(
+            LogEntry(
+                id = 1L,
+                timestamp = "12:00:00.000",
+                level = LogLevel.STEP,
+                title = "Step 15c: WPA2 Full Connect + ARP (192.168.1.250 -> 192.168.1.1)",
+                detail = null,
+            ),
+            LogEntry(
+                id = 2L,
+                timestamp = "12:00:04.500",
+                level = LogLevel.WARN,
+                title = "=== STEP 15c SUMMARY: PASS ===",
+                detail = "Target=Tawhid\nOutcome: protected frames received but not decrypted",
+            ),
+        )
+
+        val summary = StepLogFormatter.buildCopySummaryText(
+            logs = logs,
+            runAllState = RunAllState(step15cStatus = StepRunStatus.PASS),
+            wpa2CompleteResult = result,
+        )
+
+        assertTrue(summary.contains("15c Outcome: protected frames received but not decrypted"))
+        assertTrue(summary.contains("15c KeyReadBack: WCID_ATTR(1)=[cipher=AES_CCMP(4), pairwise=1] | SKEY_MODE(0)=[keyId=1, cipher=AES_CCMP(4)]"))
+        assertTrue(summary.contains("15c ARP(192.168.1.250 -> 192.168.1.1): sent=3/3 | reply=not proven | totalRx=7 data=1 prot=1"))
+        assertTrue(summary.contains("15c TX#1: TXINFO(4B)=AA BB CC DD"))
+        assertTrue(summary.contains("15c RX Data HDR24 (1):"))
+        assertTrue(summary.contains("Data#1: 08 42 2C 00 00 0C 43 76 01 01"))
     }
 }

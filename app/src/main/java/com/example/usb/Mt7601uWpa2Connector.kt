@@ -62,6 +62,30 @@ object Mt7601uWpa2Connector {
     fun skeyAddr(vifIdx: Int, keyIdx: Int): Int = MT_SKEY_BASE_0 + (4 * vifIdx + keyIdx) * 32
     fun skeyModeAddr(vifIdx: Int): Int = MT_SKEY_MODE_BASE_0 + ((vifIdx / 2) shl 2)
 
+    fun cipherModeName(cipher: Int): String = when (cipher) {
+        0 -> "NONE"
+        1 -> "WEP40"
+        2 -> "WEP104"
+        3 -> "TKIP"
+        4 -> "AES_CCMP"
+        5 -> "CKIP40"
+        6 -> "CKIP104"
+        7 -> "CKIP128"
+        8 -> "WAPI"
+        else -> "UNKNOWN"
+    }
+
+    fun decodeWcidAttrCipher(attr: Int): Pair<Int, Boolean> {
+        val cipher = ((attr ushr 1) and 0x07) or (((attr ushr 10) and 0x01) shl 3)
+        val pairwise = (attr and MT_WCID_ATTR_PAIRWISE) != 0
+        return cipher to pairwise
+    }
+
+    fun decodeSkeyModeCipher(skeyModeVal: Int, vifIdx: Int, keyIdx: Int): Int {
+        val shift = 4 * ((keyIdx and 0x03) + 4 * (vifIdx and 0x01))
+        return (skeyModeVal ushr shift) and 0x0F
+    }
+
     val SCAN_CHANNELS = listOf(1, 6, 11)
     const val DISCOVERY_DWELL_MS = 280L
     const val AUTH_WAIT_MS = 380L
@@ -71,7 +95,7 @@ object Mt7601uWpa2Connector {
     const val M3_WAIT_MAX_MS = 2000L
     const val M4_ACK_WAIT_MS = 250L
     const val GROUP_M1_WAIT_MS = 250L
-    const val ARP_REPLY_WAIT_MS = 450L
+    const val ARP_REPLY_WAIT_MS = 1000L
     const val EP84_READ_TIMEOUT_MS = 45
     const val TX_BULK_TIMEOUT_MS = 500
     const val MAX_AUTH_TRIES = 3
@@ -79,7 +103,7 @@ object Mt7601uWpa2Connector {
     const val MAX_M2_TRIES = 3
     const val MAX_M4_TRIES = 2
     const val MAX_ARP_TRIES = 3
-    const val MAX_STEP15C_BUDGET_MS = 12_000L
+    const val MAX_STEP15C_BUDGET_MS = 15_000L
     const val MAX_STORED_RX_FLAG_LOGS = 40
 
     const val REPLUG_AND_RELOAD_MESSAGE =
@@ -122,12 +146,14 @@ object Mt7601uWpa2Connector {
         targetSsid: String = Mt7601uMgmtFrames.TARGET_SSID,
         passphrase: String,
         routerIp: String,
+        clientIp: String,
         log: (LogLevel, String, String?) -> Unit,
         fullLog: (LogLevel, String, String?) -> Unit = log,
         onMacRestoreCriticalError: ((String) -> Unit)? = null,
     ): Wpa2CompleteOutcome = withContext(Dispatchers.IO) {
         val trimmedTargetSsid = targetSsid.trim()
         val trimmedRouterIp = routerIp.trim()
+        val trimmedClientIp = clientIp.trim()
         val tStartNs = System.nanoTime()
         val deadlineMs = System.currentTimeMillis() + MAX_STEP15C_BUDGET_MS
 
@@ -176,11 +202,18 @@ object Mt7601uWpa2Connector {
         var installedGtkKeyId: Int? = null
         val installedGtkKeyIds = linkedSetOf<Int>()
         var gtkCipherLabel: String? = null
+        var wcidAttr1ReadBack: String? = null
+        var skeyModeReadBack: String? = null
         var groupM1Received = false
         var groupM2Sent = false
         var arpSentCount = 0
         var arpReplied = false
         var arpReplyType: String? = null
+        var firstArpTxDump: String? = null
+        var arpPhaseTotalRxFrames = 0
+        var arpPhaseDataFrames = 0
+        var arpPhaseProtectedDataFrames = 0
+        val arpDataHeaderHexList = mutableListOf<String>()
         val rxFlagLogs = mutableListOf<String>()
         var keysWiped = false
         var deauthSent = false
@@ -223,10 +256,18 @@ object Mt7601uWpa2Connector {
             }
         }
 
+        fun resolveArpOutcomeCategory(): String = when {
+            arpReplied -> "decrypted reply OK"
+            arpPhaseDataFrames == 0 -> "no RX data frames at all"
+            arpPhaseProtectedDataFrames > 0 -> "protected frames received but not decrypted"
+            else -> "unprotected RX data frames only (no decrypted reply)"
+        }
+
         fun buildResult(headline: String, failed: Boolean, failureReason: String?): Mt7601uWpa2CompleteResult {
             return Mt7601uWpa2CompleteResult(
                 targetSsid = trimmedTargetSsid,
                 routerIp = trimmedRouterIp,
+                clientIp = trimmedClientIp,
                 apFound = foundAp != null,
                 apBssid = foundAp?.bssidString,
                 apChannel = foundAp?.channel,
@@ -241,11 +282,19 @@ object Mt7601uWpa2Connector {
                 gtkInstalled = gtkInstalled,
                 gtkKeyId = installedGtkKeyId,
                 gtkCipherLabel = gtkCipherLabel,
+                wcidAttr1ReadBack = wcidAttr1ReadBack,
+                skeyModeReadBack = skeyModeReadBack,
                 groupM1Received = groupM1Received,
                 groupM2Sent = groupM2Sent,
                 arpSentCount = arpSentCount,
                 arpReplied = arpReplied,
                 arpReplyType = arpReplyType,
+                arpOutcomeCategory = resolveArpOutcomeCategory(),
+                firstArpTxDump = firstArpTxDump,
+                arpPhaseTotalRxFrames = arpPhaseTotalRxFrames,
+                arpPhaseDataFrames = arpPhaseDataFrames,
+                arpPhaseProtectedDataFrames = arpPhaseProtectedDataFrames,
+                arpDataHeaderHexList = arpDataHeaderHexList.toList(),
                 rxFlagLogs = rxFlagLogs.toList(),
                 keysWiped = keysWiped,
                 deauthSent = deauthSent,
@@ -265,13 +314,14 @@ object Mt7601uWpa2Connector {
                 ?: "\"$trimmedTargetSsid\": NOT FOUND"
             val m4Str = "M4=${if (m4Sent) "yes" else "no"}(ack=$m4Acked)"
             val keyStr = "PTK=${if (ptkInstalled) "yes" else "no"} GTK=${if (gtkInstalled) "yes" else "no"}(id=${installedGtkKeyId ?: "?"})"
-            val arpStr = if (arpReplied) "ARP=yes (${arpReplyType ?: "ok"}, sent=$arpSentCount)" else "ARP=not proven (sent=$arpSentCount)"
+            val arpOutcome = resolveArpOutcomeCategory()
+            val arpStr = "Outcome=$arpOutcome | sent=$arpSentCount | rx=$arpPhaseTotalRxFrames,data=$arpPhaseDataFrames,prot=$arpPhaseProtectedDataFrames"
             val macHex = if (macSysCtrlFinal == -1) "N/A" else Mt7601uProtocol.formatU32Hex(macSysCtrlFinal)
             val (sTitle, sDetail) = StepLogFormatter.formatFiveLineStepSummary(
                 step = 16, // internal log marker; Copy Summary handles Step 15c explicitly
                 passed = passed,
                 keyLine2 = "AP=$apStr | $m4Str | $keyStr",
-                keyLine3 = "$arpStr | Router=$trimmedRouterIp | KeysWiped=$keysWiped",
+                keyLine3 = "$arpStr | SPA=$trimmedClientIp -> TPA=$trimmedRouterIp | KeysWiped=$keysWiped",
                 statusLine4 = "MAC_SYS_CTRL=$macHex | Deauth=$deauthSent | RxHandled=${rxFlagLogs.size} | Elapsed=${elapsedMs()}ms",
                 errorCode = errorCode,
             )
@@ -303,6 +353,17 @@ object Mt7601uWpa2Connector {
                     stage = "ROUTER_IP",
                     detail = err,
                     partialResult = buildResult("Step 15c FAIL (INVALID_ROUTER_IP)", true, err),
+                )
+            }
+
+            val clientIpBytes = Mt7601uWpa2CompleteFrames.parseIpv4Address(trimmedClientIp)
+            if (clientIpBytes == null || Mt7601uWpa2CompleteFrames.isAllZeroIpv4(clientIpBytes)) {
+                val err = "Invalid or 0.0.0.0 unused client IPv4 address: \"$trimmedClientIp\""
+                emitStep15cSummary(false, "INVALID_CLIENT_IP")
+                return@withContext Wpa2CompleteOutcome.FailFastError(
+                    stage = "CLIENT_IP",
+                    detail = err,
+                    partialResult = buildResult("Step 15c FAIL (INVALID_CLIENT_IP)", true, err),
                 )
             }
 
@@ -352,8 +413,8 @@ object Mt7601uWpa2Connector {
 
             emitBoth(
                 LogLevel.STEP,
-                "Step 15c.1: WPA2 Full Connect (M4 + PTK/GTK + ARP Probe $trimmedRouterIp) -> \"$trimmedTargetSsid\"",
-                "WIV=0 (HW inserts CCMP IV+MIC) | Max $MAX_ARP_TRIES ARP probes (SPA=0.0.0.0) | No keys/PN logged",
+                "Step 15c.1: WPA2 Full Connect (M4 + PTK/GTK + ARP $trimmedClientIp -> $trimmedRouterIp) -> \"$trimmedTargetSsid\"",
+                "WIV=0 (HW inserts CCMP IV+MIC) | Max $MAX_ARP_TRIES ARP requests (SPA=$trimmedClientIp, 1000ms wait) | No keys/PN logged",
             )
 
             connection = manager.openDevice(device)
@@ -997,6 +1058,21 @@ object Mt7601uWpa2Connector {
                     null,
                 )
 
+                // Read back MT_WCID_ATTR(1) and MT_SKEY_MODE(0) (cipher mode only, never keys or IV/PN)
+                val wcidAttrReadVal = readRegisterWithRaw(stepConn, "MT_WCID_ATTR(1) (read-back)", wcidAttrAddr(STA_WCID), fullLog).first
+                val (attrCipher, attrPw) = decodeWcidAttrCipher(wcidAttrReadVal)
+                wcidAttr1ReadBack = "cipher=${cipherModeName(attrCipher)}($attrCipher), pairwise=${if (attrPw) 1 else 0}"
+
+                val skeyModeReadVal = readRegisterWithRaw(stepConn, "MT_SKEY_MODE(0) (read-back)", skeyModeAddr(VIF_IDX_0), fullLog).first
+                val skeyCipher = decodeSkeyModeCipher(skeyModeReadVal, VIF_IDX_0, gtkFromM3.keyId)
+                skeyModeReadBack = "keyId=${gtkFromM3.keyId}, cipher=${cipherModeName(skeyCipher)}($skeyCipher)"
+
+                emitBoth(
+                    LogLevel.INFO,
+                    "Step 15c.8b read-back: MT_WCID_ATTR(1)=[$wcidAttr1ReadBack] | MT_SKEY_MODE(0)=[$skeyModeReadBack]",
+                    null,
+                )
+
                 // ---------- PHASE J: SHORT WAIT FOR OPTIONAL GROUP M1 -> M2 ----------
                 currentStage = "group_m1_optional"
                 val groupWaitEnd = minOf(System.currentTimeMillis() + GROUP_M1_WAIT_MS, deadlineMs)
@@ -1034,6 +1110,9 @@ object Mt7601uWpa2Connector {
                                     rotatedGtk = newGtk
                                     installedGtkKeyId = newKeyId
                                     gtkCipherLabel = newCipherLabel
+                                    val updSkeyMode = readRegisterWithRaw(stepConn, "MT_SKEY_MODE(0) (post-gm1)", skeyModeAddr(VIF_IDX_0), fullLog).first
+                                    val updCipher = decodeSkeyModeCipher(updSkeyMode, VIF_IDX_0, newKeyId)
+                                    skeyModeReadBack = "keyId=$newKeyId, cipher=${cipherModeName(updCipher)}($updCipher)"
                                 },
                                 emitBoth = emitBoth,
                                 fullLog = fullLog,
@@ -1047,12 +1126,13 @@ object Mt7601uWpa2Connector {
                     }
                 }
 
-                // ---------- PHASE K: PROTECTED ARP PROBE VERIFICATION (MAX 3 REQUESTS) ----------
+                // ---------- PHASE K: PROTECTED ARP VERIFICATION (MAX 3 REQUESTS, 1000ms WAIT EACH) ----------
                 currentStage = "arp_verify"
                 val arpMpdu = Mt7601uWpa2CompleteFrames.buildProtectedArpProbeMpdu(
                     apBssid = targetAp.bssidBytes,
                     chipMac = txPowerCfg.chipMac,
                     targetIpBytes = targetIpBytes,
+                    clientIpBytes = clientIpBytes,
                 )
 
                 for (attempt in 1..MAX_ARP_TRIES) {
@@ -1071,9 +1151,20 @@ object Mt7601uWpa2Connector {
                     arpSentCount = attempt
                     emitBoth(
                         LogLevel.TX,
-                        "Step 15c.9: ARP Probe #$attempt/$MAX_ARP_TRIES sent (60B Protected MPDU, WIV=0, SPA=0.0.0.0 -> TPA=$trimmedRouterIp, pktId=$pktId)",
+                        "Step 15c.9: ARP #$attempt/$MAX_ARP_TRIES sent (60B Protected MPDU, WIV=0, SPA=$trimmedClientIp -> TPA=$trimmedRouterIp, pktId=$pktId)",
                         null,
                     )
+                    if (attempt == 1) {
+                        val txInfoHex = Mt7601uWpa2CompleteFrames.formatHexBytes(arpPkt, 0, 4)
+                        val txWiHex = Mt7601uWpa2CompleteFrames.formatHexBytes(arpPkt, 4, 24)
+                        val hdr80211Hex = Mt7601uWpa2CompleteFrames.formatHexBytes(arpPkt, 24, 48)
+                        firstArpTxDump = "TXINFO(4B)=$txInfoHex | TXWI(20B)=$txWiHex | HDR(24B)=$hdr80211Hex"
+                        emitBoth(
+                            LogLevel.TX,
+                            "Step 15c.9 TX#1 dump: TXINFO=$txInfoHex",
+                            "TXWI(20B)=$txWiHex\n802.11_HDR(24B)=$hdr80211Hex",
+                        )
+                    }
 
                     val arpWaitEnd = minOf(System.currentTimeMillis() + ARP_REPLY_WAIT_MS, deadlineMs)
                     while (System.currentTimeMillis() < arpWaitEnd && !arpReplied) {
@@ -1090,7 +1181,23 @@ object Mt7601uWpa2Connector {
                                 wantGroupM1 = !groupM1Received,
                                 wantArpReply = true,
                             )
-                            recordRxFlags(rxOutcome.handledRxFlags)
+                            arpPhaseTotalRxFrames += rxOutcome.framesInUrb
+                            for (diag in rxOutcome.dataFrameDiags) {
+                                arpPhaseDataFrames++
+                                if (diag.isProtected) arpPhaseProtectedDataFrames++
+                                val flagLine = "${diag.flags.formatLogLine()} prot=${if (diag.isProtected) 1 else 0}"
+                                emitBoth(
+                                    LogLevel.RX,
+                                    "Step 15c.9 Data#$arpPhaseDataFrames: $flagLine",
+                                    "HDR24=${diag.header24Hex}",
+                                )
+                                if (rxFlagLogs.size < MAX_STORED_RX_FLAG_LOGS) {
+                                    rxFlagLogs += flagLine
+                                }
+                                if (arpDataHeaderHexList.size < MAX_STORED_RX_FLAG_LOGS) {
+                                    arpDataHeaderHexList += "Data#$arpPhaseDataFrames: ${diag.header24Hex}"
+                                }
+                            }
                             if (rxOutcome.mgmtDeauthReason != null) {
                                 rxOutcome.groupM1?.zeroSensitive()
                                 throw Step15cFailFastException("DEAUTH_DURING_ARP", "AP sent Deauth/Disassoc reason=${rxOutcome.mgmtDeauthReason}", "DEAUTH_${rxOutcome.mgmtDeauthReason}")
@@ -1111,6 +1218,9 @@ object Mt7601uWpa2Connector {
                                         rotatedGtk = newGtk
                                         installedGtkKeyId = newKeyId
                                         gtkCipherLabel = newCipherLabel
+                                        val updSkeyMode = readRegisterWithRaw(stepConn, "MT_SKEY_MODE(0) (post-gm1)", skeyModeAddr(VIF_IDX_0), fullLog).first
+                                        val updCipher = decodeSkeyModeCipher(updSkeyMode, VIF_IDX_0, newKeyId)
+                                        skeyModeReadBack = "keyId=$newKeyId, cipher=${cipherModeName(updCipher)}($updCipher)"
                                     },
                                     emitBoth = emitBoth,
                                     fullLog = fullLog,
@@ -1141,13 +1251,12 @@ object Mt7601uWpa2Connector {
                     if (arpReplied) break
                 }
 
-                if (!arpReplied) {
-                    emitBoth(
-                        LogLevel.WARN,
-                        "Step 15c.9: ARP not proven after $arpSentCount/$MAX_ARP_TRIES probes (no DECRYPT=1 reply from $trimmedRouterIp)",
-                        null,
-                    )
-                }
+                val arpOutcome = resolveArpOutcomeCategory()
+                emitBoth(
+                    if (arpReplied) LogLevel.SUCCESS else LogLevel.WARN,
+                    "Step 15c.9 Outcome: $arpOutcome (totalRx=$arpPhaseTotalRxFrames, data=$arpPhaseDataFrames, protected=$arpPhaseProtectedDataFrames, sent=$arpSentCount/$MAX_ARP_TRIES)",
+                    null,
+                )
 
                 // ---------- PHASE L: BEST-EFFORT DEAUTH ----------
                 currentStage = "deauth_cleanup"
@@ -1342,7 +1451,7 @@ object Mt7601uWpa2Connector {
             }
 
             val ap = foundAp!!
-            val arpTag = if (arpReplied) "ARP proven (${arpReplyType ?: "ok"})" else "ARP not proven (0/$arpSentCount)"
+            val arpTag = resolveArpOutcomeCategory()
             val headline = "M4+Keys OK ($arpTag): ${ap.ssid} (${ap.bssidString} ch${ap.channel}) (${elapsedMs()}ms)"
             emitStep15cSummary(true, "NONE")
             Wpa2CompleteOutcome.Completed(buildResult(headline, false, null))

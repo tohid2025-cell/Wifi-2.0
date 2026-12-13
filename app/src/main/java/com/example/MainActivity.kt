@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
                     onUpdateWpa2Passphrase = viewModel::updateWpa2Passphrase,
                     onRunWpa2Complete = viewModel::runWpa2Complete,
                     onUpdateWpa2RouterIp = viewModel::updateWpa2RouterIp,
+                    onUpdateWpa2ClientIp = viewModel::updateWpa2ClientIp,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

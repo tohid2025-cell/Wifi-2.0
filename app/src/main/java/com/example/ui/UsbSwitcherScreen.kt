@@ -170,6 +170,7 @@ fun UsbSwitcherScreen(
     onUpdateWpa2Passphrase: (String) -> Unit,
     onRunWpa2Complete: () -> Unit,
     onUpdateWpa2RouterIp: (String) -> Unit,
+    onUpdateWpa2ClientIp: (String) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -404,6 +405,7 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
                             onRunWpa2Complete = onRunWpa2Complete,
                             onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -486,6 +488,7 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
                             onRunWpa2Complete = onRunWpa2Complete,
                             onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+                            onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -559,6 +562,7 @@ private fun ControlPaneContent(
     onUpdateWpa2Passphrase: (String) -> Unit,
     onRunWpa2Complete: () -> Unit,
     onUpdateWpa2RouterIp: (String) -> Unit,
+    onUpdateWpa2ClientIp: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -745,6 +749,7 @@ private fun ControlPaneContent(
         onUpdateTargetSsid = onUpdateTargetSsid,
         onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
         onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
+        onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
     )
 
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {

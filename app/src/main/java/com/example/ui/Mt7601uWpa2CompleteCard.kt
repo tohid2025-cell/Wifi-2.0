@@ -48,6 +48,7 @@ fun Mt7601uWpa2CompleteCard(
     onUpdateTargetSsid: (String) -> Unit,
     onUpdateWpa2Passphrase: (String) -> Unit,
     onUpdateWpa2RouterIp: (String) -> Unit,
+    onUpdateWpa2ClientIp: (String) -> Unit,
 ) {
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val result = state.mt7601uWpa2CompleteResult
@@ -114,7 +115,7 @@ fun Mt7601uWpa2CompleteCard(
             }
 
             Text(
-                text = "Full 4-way M1-M4 (M4 unencrypted + ACK) -> install PTK (WCID 1) & GTK (WCID 126 + SKEY) -> Protected ARP probes (SPA 0.0.0.0 -> Router IP, WIV=0, max 3) -> verify DECRYPT=1 reply -> wipe keys & restore (chip stays powered).",
+                text = "Full 4-way M1-M4 (M4 unencrypted + ACK) -> install PTK (WCID 1) & GTK (WCID 126 + SKEY) + read back cipher mode -> ARP requests (SPA = unused client IP -> TPA = Router IP, WIV=0, max 3, 1000ms wait) -> log TX#1 & RX data diagnostics -> wipe keys & restore (chip stays powered).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -172,9 +173,31 @@ fun Mt7601uWpa2CompleteCard(
                     .testTag("wpa2_router_ip_input"),
             )
 
+            OutlinedTextField(
+                value = state.wpa2ClientIp,
+                onValueChange = onUpdateWpa2ClientIp,
+                enabled = !isBusy,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    autoCorrectEnabled = false,
+                ),
+                label = { Text(stringResource(R.string.label_client_ip)) },
+                placeholder = { Text("Unused IP on AP subnet, e.g. 192.168.1.250") },
+                textStyle = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wpa2_client_ip_input"),
+            )
+
             Button(
                 onClick = onRunWpa2Complete,
-                enabled = !isBusy && state.wpa2Passphrase.isNotEmpty() && state.wpa2RouterIp.isNotBlank(),
+                enabled = !isBusy &&
+                    state.wpa2Passphrase.isNotEmpty() &&
+                    state.wpa2RouterIp.isNotBlank() &&
+                    state.wpa2ClientIp.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .minimumInteractiveComponentSize()
@@ -325,18 +348,50 @@ fun Mt7601uWpa2CompleteCard(
                             "not proven (sent=${result.arpSentCount}/3)"
                         }
 
+                        val outcomeCategory = result.arpOutcomeCategory.ifBlank {
+                            if (result.arpReplied) "decrypted reply OK" else "no RX data frames at all"
+                        }
+                        val wcidAttrLine = result.wcidAttr1ReadBack ?: "N/A"
+                        val skeyModeLine = result.skeyModeReadBack ?: "N/A"
+
                         Text(
                             text = "$apLine\n" +
                                 "Auth=$authStr · Assoc=$assocStr AID=$aidStr · M3 MIC=${if (result.m3MicOk) "OK" else "FAIL/N/A"}\n" +
                                 "M4=${if (result.m4Sent) "yes" else "no"} (ack=${result.m4Acked}) · PTK=${if (result.ptkInstalled) "yes" else "no"} · GTK=$gtkInfo\n" +
+                                "Key read-back: WCID_ATTR(1)=[$wcidAttrLine] · SKEY_MODE(0)=[$skeyModeLine]\n" +
                                 "Group M1=${if (result.groupM1Received) "yes" else "no"} · Group M2=${if (result.groupM2Sent) "yes" else "no"}\n" +
-                                "ARP(${result.routerIp}): $arpInfo\n" +
+                                "ARP(${result.clientIp} -> ${result.routerIp}): $arpInfo\n" +
+                                "Outcome: $outcomeCategory\n" +
+                                "RX phase: total=${result.arpPhaseTotalRxFrames}, data=${result.arpPhaseDataFrames}, protected=${result.arpPhaseProtectedDataFrames}\n" +
                                 "KeysWiped=${result.keysWiped} · Deauth=${result.deauthSent} · MAC_SYS_CTRL=$macStr · ${result.elapsedMs}ms",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily,
                             ),
                             color = MaterialTheme.colorScheme.onSurface,
                         )
+
+                        if (!result.firstArpTxDump.isNullOrBlank()) {
+                            Text(
+                                text = "TX#1: ${result.firstArpTxDump}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("wpa2_complete_tx1_dump"),
+                            )
+                        }
+
+                        if (result.arpDataHeaderHexList.isNotEmpty()) {
+                            Text(
+                                text = "RX Data HDR24 (${result.arpDataHeaderHexList.size}):\n" +
+                                    result.arpDataHeaderHexList.joinToString("\n") { "  $it" },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("wpa2_complete_rx_data_hdrs"),
+                            )
+                        }
 
                         if (!result.apFound) {
                             val seenText = if (result.seenAps.isEmpty()) {

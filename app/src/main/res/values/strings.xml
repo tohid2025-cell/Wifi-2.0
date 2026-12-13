@@ -43,6 +43,7 @@
     <string name="label_target_ssid">Target SSID</string>
     <string name="label_wpa2_passphrase">WPA2 Passphrase</string>
     <string name="label_router_ip">Router IP (ARP Target)</string>
+    <string name="label_client_ip">Unused Client IP (ARP SPA)</string>
     <string name="action_copy_summary">Copy Summary</string>
     <string name="action_run_all">RUN ALL (Steps 1–14)</string>
     <string name="action_import_firmware_file">Import firmware from file</string>
