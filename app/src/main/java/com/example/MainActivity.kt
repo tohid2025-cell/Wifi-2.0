@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
                     onUpdateWpa2RouterIp = viewModel::updateWpa2RouterIp,
                     onUpdateWpa2ClientIp = viewModel::updateWpa2ClientIp,
                     onRunDhcpDiscover = viewModel::runDhcpDiscover,
+                    onRunDhcpPing = viewModel::runDhcpPing,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,
                     onBuildEssentialLogs = viewModel::buildEssentialLogs,

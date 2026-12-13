@@ -172,6 +172,7 @@ fun UsbSwitcherScreen(
     onUpdateWpa2RouterIp: (String) -> Unit,
     onUpdateWpa2ClientIp: (String) -> Unit,
     onRunDhcpDiscover: () -> Unit,
+    onRunDhcpPing: () -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -408,6 +409,7 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
                             onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onRunDhcpDiscover = onRunDhcpDiscover,
+                            onRunDhcpPing = onRunDhcpPing,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -492,6 +494,7 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2RouterIp = onUpdateWpa2RouterIp,
                             onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onRunDhcpDiscover = onRunDhcpDiscover,
+                            onRunDhcpPing = onRunDhcpPing,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -567,6 +570,7 @@ private fun ControlPaneContent(
     onUpdateWpa2RouterIp: (String) -> Unit,
     onUpdateWpa2ClientIp: (String) -> Unit,
     onRunDhcpDiscover: () -> Unit,
+    onRunDhcpPing: () -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
     val isUsbBusy = state.runAllState.isRunning ||
@@ -588,6 +592,7 @@ private fun ControlPaneContent(
         state.phase is SwitchPhase.RunningWpa2Handshake ||
         state.phase is SwitchPhase.RunningWpa2Complete ||
         state.phase is SwitchPhase.RunningDhcpDiscover ||
+        state.phase is SwitchPhase.RunningDhcpPing ||
         state.isReadingEeprom ||
         state.isTestingMcu ||
         state.isInitializingMac ||
@@ -602,6 +607,7 @@ private fun ControlPaneContent(
         state.isRunningWpa2Handshake ||
         state.isRunningWpa2Complete ||
         state.isRunningDhcpDiscover ||
+        state.isRunningDhcpPing ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
@@ -766,6 +772,14 @@ private fun ControlPaneContent(
         onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
     )
 
+    Mt7601uDhcpPingCard(
+        state = state,
+        isBusy = isUsbBusy || state.firmwareState.isUploading,
+        onRunDhcpPing = onRunDhcpPing,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -855,7 +869,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.RunningOpenAuthAssoc ||
         state.phase is SwitchPhase.RunningWpa2Handshake ||
         state.phase is SwitchPhase.RunningWpa2Complete ||
-        state.phase is SwitchPhase.RunningDhcpDiscover
+        state.phase is SwitchPhase.RunningDhcpDiscover ||
+        state.phase is SwitchPhase.RunningDhcpPing
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -897,6 +912,8 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.phase is SwitchPhase.RunningDhcpPing -> "Running DHCP Lease + Ping (Step 16b+16c)..."
+                            state.phase is SwitchPhase.DhcpPingCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningDhcpDiscover -> "Running DHCP Discover / Offer (Step 16a)..."
                             state.phase is SwitchPhase.DhcpDiscoverCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningOpenAuthAssoc -> "Open Auth + Assoc with \"Tawhid\" (Step 14)..."
@@ -2579,6 +2596,7 @@ private fun RunAllControlAndSummaryCard(
                         15 -> "15b"
                         16 -> "15c"
                         17 -> "16a"
+                        18 -> "16b+16c"
                         else -> "${runAllState.currentStep ?: 1}/14"
                     }
                     Text(
@@ -2600,7 +2618,7 @@ private fun RunAllControlAndSummaryCard(
             }
 
             Text(
-                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc, Steps 15b/15c/16a WPA2 + ARP + DHCP Discover (if passphrase entered)",
+                text = "Offline RUN ALL · Skip vendor_reset ON · FW chunk 4096 B · Step 12 RX-only, Step 13 active probe (1/ch), Step 14 Open Auth+Assoc, Steps 15b/15c/16a/16b+16c WPA2 + ARP + DHCP + Ping (if passphrase entered)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2642,22 +2660,16 @@ private fun RunAllControlAndSummaryCard(
                         ) {
                             Text(
                                 text = when {
-                                    runAllState.allPassed &&
-                                        runAllState.step15bStatus == StepRunStatus.PASS &&
-                                        runAllState.step15cStatus == StepRunStatus.PASS &&
-                                        runAllState.step16aStatus == StepRunStatus.PASS ->
-                                        "Final Summary: Steps 1–14 + 15b + 15c + 16a PASS"
-                                    runAllState.allPassed &&
-                                        runAllState.step15bStatus == StepRunStatus.PASS &&
-                                        runAllState.step16aStatus == StepRunStatus.PASS ->
-                                        "Final Summary: Steps 1–14 + 15b + 16a PASS"
-                                    runAllState.allPassed &&
-                                        runAllState.step15bStatus == StepRunStatus.PASS &&
-                                        runAllState.step15cStatus == StepRunStatus.PASS ->
-                                        "Final Summary: Steps 1–14 + 15b + 15c PASS"
-                                    runAllState.allPassed && runAllState.step15bStatus == StepRunStatus.PASS ->
-                                        "Final Summary: Steps 1–14 + 15b PASS"
-                                    runAllState.allPassed -> "Final Summary: Steps 1–14 PASS"
+                                    runAllState.allPassed -> {
+                                        val extra = buildList {
+                                            if (runAllState.step15bStatus == StepRunStatus.PASS) add("15b")
+                                            if (runAllState.step15cStatus == StepRunStatus.PASS) add("15c")
+                                            if (runAllState.step16aStatus == StepRunStatus.PASS) add("16a")
+                                            if (runAllState.step16bcStatus == StepRunStatus.PASS) add("16b+16c")
+                                        }
+                                        val suffix = if (extra.isEmpty()) "" else " + ${extra.joinToString(" + ")}"
+                                        "Final Summary: Steps 1–14$suffix PASS"
+                                    }
                                     runAllState.failedStep == 0 ->
                                         "Stopped: ${runAllState.failedStepName ?: "Firmware not cached"}"
                                     runAllState.failedStep == 15 ->
@@ -2666,11 +2678,14 @@ private fun RunAllControlAndSummaryCard(
                                         "Stopped at Step 15c: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.failedStep == 17 ->
                                         "Stopped at Step 16a: ${runAllState.failedStepName ?: "FAIL"}"
+                                    runAllState.failedStep == 18 ->
+                                        "Stopped at Step 16b+16c: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.failedStep != null ->
                                         "Stopped at Step ${runAllState.failedStep}: ${runAllState.failedStepName ?: "FAIL"}"
                                     runAllState.currentStep == 15 -> "Running Step 15b (WPA2)..."
                                     runAllState.currentStep == 16 -> "Running Step 15c (WPA2 + ARP)..."
                                     runAllState.currentStep == 17 -> "Running Step 16a (DHCP)..."
+                                    runAllState.currentStep == 18 -> "Running Step 16b+16c (DHCP Lease + Ping)..."
                                     else -> "Running Step ${runAllState.currentStep ?: 1} of 14..."
                                 },
                                 style = MaterialTheme.typography.titleSmall,
@@ -2838,6 +2853,40 @@ private fun RunAllControlAndSummaryCard(
                                         contentColor = fg,
                                     )
                                 }
+                                runAllState.step16bcStatus?.let { s16bc ->
+                                    val (bg, fg, statusText) = when (s16bc) {
+                                        StepRunStatus.PASS -> Triple(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                            "PASS",
+                                        )
+                                        StepRunStatus.FAIL -> Triple(
+                                            MaterialTheme.colorScheme.errorContainer,
+                                            MaterialTheme.colorScheme.onErrorContainer,
+                                            "FAIL",
+                                        )
+                                        StepRunStatus.RUNNING -> Triple(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                            "RUN",
+                                        )
+                                        StepRunStatus.SKIPPED -> Triple(
+                                            MaterialTheme.colorScheme.background,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "SKIP",
+                                        )
+                                        StepRunStatus.PENDING -> Triple(
+                                            MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                            "WAIT",
+                                        )
+                                    }
+                                    EventBadge(
+                                        label = "16b+16c:Ping $statusText",
+                                        containerColor = bg,
+                                        contentColor = fg,
+                                    )
+                                }
                             }
 
                             val macDisplay = runAllState.macAddress ?: "N/A"
@@ -2897,8 +2946,15 @@ private fun RunAllControlAndSummaryCard(
                             } else {
                                 ""
                             }
+                            val dhcpPingDisplay = runAllState.dhcpPingSummary?.let { s ->
+                                "   ·   Step 16b+16c: $s"
+                            } ?: if (runAllState.step16bcStatus == StepRunStatus.SKIPPED) {
+                                "   ·   Step 16b+16c: SKIP"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay$wpa2Display$wpa2CompleteDisplay$dhcpDisplay",
+                                text = "MAC: $macDisplay   ·   BBP R0: $bbpDisplay$bbpInitDisplay$rfInitDisplay$calDisplay$rxdcDisplay$scanDisplay$activeDisplay$authAssocDisplay$wpa2Display$wpa2CompleteDisplay$dhcpDisplay$dhcpPingDisplay",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFontFamily,
                                 ),
