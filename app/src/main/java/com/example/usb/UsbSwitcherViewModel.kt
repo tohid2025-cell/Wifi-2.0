@@ -76,11 +76,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var step1AwaitingSummary: Boolean = false
 
+    private val initialRememberPassphrase = PassphraseKeystore.isRememberEnabled(appContext)
+    private val initialDecryptedPassphrase = if (initialRememberPassphrase) {
+        PassphraseKeystore.loadDecrypted(appContext).orEmpty()
+    } else {
+        ""
+    }
+    private val initialHasSavedPassphrase = PassphraseKeystore.hasSavedPassphrase(appContext)
+
     private val _uiState = MutableStateFlow(
         UsbSwitcherUiState(
             isUsbHostSupported = appContext.packageManager.hasSystemFeature(
                 PackageManager.FEATURE_USB_HOST,
             ),
+            wpa2Passphrase = initialDecryptedPassphrase,
+            savePassphraseEncrypted = initialRememberPassphrase,
+            hasSavedEncryptedPassphrase = initialHasSavedPassphrase,
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
             firmwareState = FirmwareUiState(
@@ -266,6 +277,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                         val isWifiDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
                             device.productId == UsbTargetConstants.TARGET_WIFI_PID
+                        if (isWifiDetached && Mt7601uSessionController.isActive()) {
+                            Mt7601uSessionController.requestDisconnect(
+                                context = appContext,
+                                reason = "USB Detached",
+                                detached = true,
+                            )
+                        }
                         _uiState.update {
                             it.copy(
                                 lastDetachedVidPid = vidPid,
@@ -308,6 +326,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uDhcpPingResult = if (isWifiDetached) null else it.mt7601uDhcpPingResult,
                                 dhcpPingStatusNote = if (isWifiDetached) null else it.dhcpPingStatusNote,
                                 dhcpPingRestoreFailed = if (isWifiDetached) false else it.dhcpPingRestoreFailed,
+                                sessionRestoreFailed = if (isWifiDetached) false else it.sessionRestoreFailed,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -363,6 +382,55 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         if (_uiState.value.updateState.autoCheckEnabled) {
             checkForAppUpdates(manual = false)
+        }
+
+        viewModelScope.launch {
+            Mt7601uSessionController.snapshot.collect { snap ->
+                _uiState.update { current ->
+                    val wifiDev = current.targetWifiDevice
+                    val nextPhase = when (snap.state) {
+                        SessionConnectionState.CONNECTING,
+                        SessionConnectionState.RECONNECTING ->
+                            if (wifiDev != null) SwitchPhase.SessionConnecting(wifiDev) else current.phase
+                        SessionConnectionState.CONNECTED ->
+                            if (wifiDev != null) {
+                                SwitchPhase.SessionConnected(
+                                    device = wifiDev,
+                                    leasedIp = snap.leasedIp,
+                                    txRateMbps = snap.currentTxRateMbps ?: 54,
+                                )
+                            } else {
+                                current.phase
+                            }
+                        SessionConnectionState.DISCONNECTING -> current.phase
+                        SessionConnectionState.IDLE -> current.phase
+                    }
+                    current.copy(
+                        sessionSnapshot = snap,
+                        sessionStatusNote = if (snap.state != SessionConnectionState.IDLE) {
+                            snap.statusText
+                        } else {
+                            current.sessionStatusNote
+                        },
+                        phase = nextPhase,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            Mt7601uSessionController.lastResult.collect { res ->
+                if (res != null) {
+                    _uiState.update { current ->
+                        current.copy(
+                            mt7601uSessionResult = res,
+                            sessionRestoreFailed = !res.macSysCtrlVerifiedZero,
+                            sessionStatusNote = "${res.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(res.macSysCtrlFinal)} · ${res.elapsedMs / 1000L}s",
+                            phase = SwitchPhase.SessionCompleted(current.targetWifiDevice, res),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -448,7 +516,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.RunningDhcpDiscover ||
                         current.phase is SwitchPhase.DhcpDiscoverCompleted ||
                         current.phase is SwitchPhase.RunningDhcpPing ||
-                        current.phase is SwitchPhase.DhcpPingCompleted
+                        current.phase is SwitchPhase.DhcpPingCompleted ||
+                        current.phase is SwitchPhase.SessionConnecting ||
+                        current.phase is SwitchPhase.SessionConnected ||
+                        current.phase is SwitchPhase.SessionCompleted
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -468,7 +539,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.Wpa2HandshakeCompleted ||
                     current.phase is SwitchPhase.Wpa2CompleteCompleted ||
                     current.phase is SwitchPhase.DhcpDiscoverCompleted ||
-                    current.phase is SwitchPhase.DhcpPingCompleted -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.DhcpPingCompleted ||
+                    current.phase is SwitchPhase.SessionConnecting ||
+                    current.phase is SwitchPhase.SessionConnected -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -738,6 +811,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun startFirmwareAction(runMode: FirmwareRunMode) {
+        if (_uiState.value.sessionSnapshot.state != SessionConnectionState.IDLE) {
+            appendLog(LogLevel.WARN, "Disconnect Step 17a persistent session before running Step 3.")
+            return
+        }
         val cached = _uiState.value.firmwareState.cachedFirmware
         if (cached == null) {
             failSwitch(
@@ -837,7 +914,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun readEepromAndMac() {
         val currentState = _uiState.value
-        if (currentState.isReadingEeprom || currentState.firmwareState.isUploading) return
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading
+        ) return
 
         val manager = usbManager
         if (manager == null) {
@@ -987,7 +1067,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runMcuCommandTest() {
         val currentState = _uiState.value
-        if (currentState.isTestingMcu || currentState.isReadingEeprom || currentState.firmwareState.isUploading) return
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading
+        ) return
 
         val manager = usbManager
         if (manager == null) {
@@ -1112,7 +1196,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun initMac() {
         val currentState = _uiState.value
-        if (currentState.isInitializingMac ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isInitializingMac ||
             currentState.isTestingMcu ||
             currentState.isReadingEeprom ||
             currentState.firmwareState.isUploading
@@ -1244,7 +1329,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runBbpCheckAndWcidInit() {
         val currentState = _uiState.value
-        if (currentState.isCheckingBbpWcid ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isCheckingBbpWcid ||
             currentState.isInitializingMac ||
             currentState.isTestingMcu ||
             currentState.isReadingEeprom ||
@@ -1375,7 +1461,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runBbpInit() {
         val currentState = _uiState.value
-        if (currentState.isInitializingRf ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isInitializingRf ||
             currentState.isInitializingBbp ||
             currentState.isCheckingBbpWcid ||
             currentState.isInitializingMac ||
@@ -1499,7 +1586,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runRfInit() {
         val currentState = _uiState.value
-        if (currentState.isInitializingRf ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isInitializingRf ||
             currentState.isInitializingBbp ||
             currentState.isCheckingBbpWcid ||
             currentState.isInitializingMac ||
@@ -1625,7 +1713,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runCalibration() {
         val currentState = _uiState.value
-        if (currentState.isCalibrating ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isCalibrating ||
             currentState.isInitializingRf ||
             currentState.isInitializingBbp ||
             currentState.isCheckingBbpWcid ||
@@ -1752,7 +1841,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runRxdcCalibration() {
         val currentState = _uiState.value
-        if (currentState.isRunningOpenAuthAssoc ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
@@ -1912,7 +2002,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runPassiveScan() {
         val currentState = _uiState.value
-        if (currentState.isRunningOpenAuthAssoc ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
@@ -2071,7 +2162,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runActiveScan() {
         val currentState = _uiState.value
-        if (currentState.isRunningOpenAuthAssoc ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
             currentState.isRunningRxdcCal ||
@@ -2236,7 +2328,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val currentState = _uiState.value
         val targetSsid = currentState.openAuthAssocTargetSsid
         val trimmedTarget = targetSsid.trim()
-        if (currentState.isRunningWpa2Handshake ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
@@ -2413,8 +2506,38 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun updateWpa2Passphrase(passphrase: String) {
-        // Memory-only: NEVER log passphrase or its contents
-        _uiState.update { it.copy(wpa2Passphrase = passphrase) }
+        // Memory or AES-GCM AndroidKeyStore only: NEVER log passphrase or its contents
+        val savedNow = if (_uiState.value.savePassphraseEncrypted) {
+            PassphraseKeystore.saveEncrypted(appContext, passphrase)
+            PassphraseKeystore.hasSavedPassphrase(appContext)
+        } else {
+            _uiState.value.hasSavedEncryptedPassphrase
+        }
+        _uiState.update {
+            it.copy(
+                wpa2Passphrase = passphrase,
+                hasSavedEncryptedPassphrase = savedNow,
+            )
+        }
+    }
+
+    fun setSavePassphraseEncrypted(enabled: Boolean) {
+        PassphraseKeystore.setRememberEnabled(appContext, enabled)
+        val hasSaved = if (enabled) {
+            val currentPass = _uiState.value.wpa2Passphrase
+            if (currentPass.isNotEmpty()) {
+                PassphraseKeystore.saveEncrypted(appContext, currentPass)
+            }
+            PassphraseKeystore.hasSavedPassphrase(appContext)
+        } else {
+            false
+        }
+        _uiState.update {
+            it.copy(
+                savePassphraseEncrypted = enabled,
+                hasSavedEncryptedPassphrase = hasSaved,
+            )
+        }
     }
 
     fun runWpa2Handshake() {
@@ -2422,7 +2545,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val targetSsid = currentState.openAuthAssocTargetSsid
         val trimmedTarget = targetSsid.trim()
         val passphrase = currentState.wpa2Passphrase
-        if (currentState.isRunningWpa2Handshake ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
             currentState.isRunningPassiveScan ||
@@ -2606,7 +2730,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val trimmedRouterIp = routerIp.trim()
         val clientIp = currentState.wpa2ClientIp
         val trimmedClientIp = clientIp.trim()
-        if (currentState.isRunningDhcpDiscover ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningDhcpDiscover ||
             currentState.isRunningWpa2Complete ||
             currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
@@ -2792,7 +2917,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val targetSsid = currentState.openAuthAssocTargetSsid
         val trimmedTarget = targetSsid.trim()
         val passphrase = currentState.wpa2Passphrase
-        if (currentState.isRunningDhcpDiscover ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningDhcpDiscover ||
             currentState.isRunningWpa2Complete ||
             currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
@@ -2961,7 +3087,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val targetSsid = currentState.openAuthAssocTargetSsid
         val trimmedTarget = targetSsid.trim()
         val passphrase = currentState.wpa2Passphrase
-        if (currentState.isRunningDhcpPing ||
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            currentState.isRunningDhcpPing ||
             currentState.isRunningDhcpDiscover ||
             currentState.isRunningWpa2Complete ||
             currentState.isRunningWpa2Handshake ||
@@ -3124,6 +3251,150 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 throw ce
             }
         }
+    }
+
+    // ==================== STEP 17a: PERSISTENT SESSION (FOREGROUND SERVICE) ====================
+
+    fun connectSession() {
+        val currentState = _uiState.value
+        val targetSsid = currentState.openAuthAssocTargetSsid
+        val trimmedTarget = targetSsid.trim()
+        val passphrase = currentState.wpa2Passphrase
+
+        if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            Mt7601uSessionController.isActive() ||
+            currentState.isRunningDhcpPing ||
+            currentState.isRunningDhcpDiscover ||
+            currentState.isRunningWpa2Complete ||
+            currentState.isRunningWpa2Handshake ||
+            currentState.isRunningOpenAuthAssoc ||
+            currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
+            currentState.isRunningRxdcCal ||
+            currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading ||
+            currentState.runAllState.isRunning
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation or session is already active.")
+            return
+        }
+
+        if (trimmedTarget.isEmpty()) {
+            val msg = "Enter target SSID first."
+            _uiState.update { it.copy(sessionStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 17a blocked: SSID empty", msg)
+            return
+        }
+
+        if (passphrase.length !in 8..63) {
+            val msg = "Enter an 8..63 character WPA2 passphrase."
+            _uiState.update { it.copy(sessionStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 17a blocked: passphrase length invalid", msg)
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 17a blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(sessionStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Step 3 before Connect.",
+            )
+            return
+        }
+
+        if (currentState.savePassphraseEncrypted) {
+            PassphraseKeystore.saveEncrypted(appContext, passphrase)
+        }
+
+        viewModelScope.launch {
+            val granted = ensureDevicePermission(manager, device, "148F:7601 (Step 17a)")
+            if (!granted) {
+                _uiState.update {
+                    it.copy(sessionStatusNote = "USB permission required to start persistent session.")
+                }
+                return@launch
+            }
+
+            if (Mt7601uSessionController.isActive()) {
+                appendLog(LogLevel.WARN, "Step 17a session already active.")
+                return@launch
+            }
+
+            val summary = device.toSummary(true)
+            _uiState.update {
+                it.copy(
+                    sessionRestoreFailed = false,
+                    hasSavedEncryptedPassphrase = PassphraseKeystore.hasSavedPassphrase(appContext),
+                    sessionStatusNote = "Starting Step 17a persistent session for \"$trimmedTarget\"...",
+                    phase = SwitchPhase.SessionConnecting(summary),
+                )
+            }
+            appendBothDirect(
+                LogLevel.STEP,
+                "Step 17a: Persistent Session Connect -> \"$trimmedTarget\" (OFDM 6..54 Mbps, passphrase len=${passphrase.length})",
+                null,
+            )
+
+            Mt7601uSessionController.startSession(
+                context = appContext,
+                config = Mt7601uSessionController.PendingLaunchConfig(
+                    device = device,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    targetSsid = targetSsid,
+                    passphraseChars = passphrase.toCharArray(),
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                    onMacRestoreCriticalError = { critMsg ->
+                        _uiState.update { st ->
+                            st.copy(
+                                sessionRestoreFailed = true,
+                                sessionStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                    },
+                ),
+            )
+        }
+    }
+
+    fun disconnectSession() {
+        val currentState = _uiState.value
+        if (currentState.sessionSnapshot.state == SessionConnectionState.IDLE &&
+            !Mt7601uSessionController.isActive()
+        ) {
+            return
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 17a: Disconnect requested by user",
+            null,
+        )
+        Mt7601uSessionController.requestDisconnect(
+            context = appContext,
+            reason = "User Disconnect",
+            detached = false,
+        )
     }
 
     private fun executeFirmwareUpload(
@@ -4200,6 +4471,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     // ==================== STEP 2: MT7601U (148F:7601) INSPECTION & REGISTER READ ====================
 
     fun inspectMt7601uAndReadRegisters() {
+        if (_uiState.value.sessionSnapshot.state != SessionConnectionState.IDLE) {
+            appendLog(LogLevel.WARN, "Disconnect Step 17a persistent session before Step 2.")
+            return
+        }
         val manager = usbManager
         if (manager == null) {
             failSwitch("UsbManager unavailable", null)
@@ -4839,6 +5114,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             wpa2CompleteResult = snapshot.mt7601uWpa2CompleteResult,
             dhcpResult = snapshot.mt7601uDhcpResult,
             dhcpPingResult = snapshot.mt7601uDhcpPingResult,
+            sessionResult = snapshot.mt7601uSessionResult,
         )
     }
 
@@ -5354,6 +5630,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             "15c" -> 16
             "16a" -> 17
             "16b+16c" -> 18
+            "17a" -> 19
             else -> rawStep.toIntOrNull() ?: return
         }
         latestStepSummaries[stepNum] = if (detail.isNullOrBlank()) title else "$title\n$detail"
@@ -5435,7 +5712,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun runAllSteps() {
         val current = _uiState.value
-        if (current.runAllState.isRunning ||
+        if (current.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            current.runAllState.isRunning ||
             current.isRunningDhcpPing ||
             current.isRunningDhcpDiscover ||
             current.isRunningWpa2Complete ||

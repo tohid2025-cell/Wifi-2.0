@@ -601,6 +601,86 @@ data class Mt7601uDhcpPingResult(
     val seenAps: List<Mt7601uSeenAp> = emptyList(),
 )
 
+enum class SessionConnectionState {
+    IDLE,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING,
+    DISCONNECTING,
+}
+
+data class Mt7601uSessionSnapshot(
+    val state: SessionConnectionState = SessionConnectionState.IDLE,
+    val statusText: String = "Idle",
+    val ssid: String? = null,
+    val apBssid: String? = null,
+    val channel: Int? = null,
+    val leasedIp: String? = null,
+    val routerIp: String? = null,
+    val dnsServers: String? = null,
+    val currentTxRateMbps: Int? = null,
+    val uptimeSec: Long = 0L,
+    val keepalivesSent: Int = 0,
+    val groupRekeysHandled: Int = 0,
+    val groupFramesDecryptedOk: Int = 0,
+    val dhcpRenewalsCompleted: Int = 0,
+    val arpRepliesSent: Int = 0,
+    val rxDropCount: Int = 0,
+    val rxErrorCount: Int = 0,
+    val reconnectCount: Int = 0,
+    val linkStayedUp60s: Boolean = false,
+    val macSysCtrlVerifiedZero: Boolean? = null,
+    val restoreFailed: Boolean = false,
+)
+
+data class Mt7601uSessionResult(
+    val targetSsid: String,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val leasedIp: String?,
+    val subnetMask: String?,
+    val routerIp: String?,
+    val routerMac: String?,
+    val dnsServers: String?,
+    val leaseTimeSec: Long?,
+    val t1Sec: Long?,
+    val linkStayedUp60s: Boolean,
+    val uptimeSec: Long,
+    val currentTxRateMbps: Int,
+    val txRateSummary: String,
+    val routerPingSent: Int,
+    val routerPingReplies: Int,
+    val routerPingRttsMs: List<Double>,
+    val publicPingSent: Int,
+    val publicPingReplies: Int,
+    val publicPingRttsMs: List<Double>,
+    val publicPingNote: String?,
+    val dnsServerUsed: String?,
+    val dnsQueryDomain: String,
+    val dnsQueryResult: String,
+    val keepalivesSent: Int,
+    val groupRekeysHandled: Int,
+    val groupFramesDecryptedOk: Int,
+    val dhcpRenewalsCompleted: Int,
+    val arpRepliesSent: Int,
+    val reconnectCount: Int,
+    val rxTotalFrames: Int,
+    val rxDropCount: Int,
+    val rxErrorCount: Int,
+    val rxErrorDetails: String,
+    val dhcpReleaseSent: Boolean,
+    val keysWiped: Boolean,
+    val deauthSent: Boolean,
+    val macSysCtrlFinal: Int,
+    val macSysCtrlVerifiedZero: Boolean,
+    val disconnectedReason: String,
+    val elapsedMs: Long,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -692,6 +772,16 @@ sealed interface SwitchPhase {
     data class DhcpPingCompleted(
         val device: UsbDeviceSummary,
         val result: Mt7601uDhcpPingResult,
+    ) : SwitchPhase
+    data class SessionConnecting(val device: UsbDeviceSummary) : SwitchPhase
+    data class SessionConnected(
+        val device: UsbDeviceSummary,
+        val leasedIp: String?,
+        val txRateMbps: Int,
+    ) : SwitchPhase
+    data class SessionCompleted(
+        val device: UsbDeviceSummary?,
+        val result: Mt7601uSessionResult,
     ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
@@ -813,6 +903,12 @@ data class UsbSwitcherUiState(
     val isRunningDhcpPing: Boolean = false,
     val dhcpPingStatusNote: String? = null,
     val dhcpPingRestoreFailed: Boolean = false,
+    val sessionSnapshot: Mt7601uSessionSnapshot = Mt7601uSessionSnapshot(),
+    val mt7601uSessionResult: Mt7601uSessionResult? = null,
+    val sessionStatusNote: String? = null,
+    val sessionRestoreFailed: Boolean = false,
+    val savePassphraseEncrypted: Boolean = false,
+    val hasSavedEncryptedPassphrase: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,

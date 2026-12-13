@@ -35,12 +35,14 @@ object StepLogFormatter {
         wpa2CompleteResult: Mt7601uWpa2CompleteResult? = null,
         dhcpResult: Mt7601uDhcpResult? = null,
         dhcpPingResult: Mt7601uDhcpPingResult? = null,
+        sessionResult: Mt7601uSessionResult? = null,
     ): String {
-        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 17a:") ||
                     it.title.startsWith("Step 16b+16c:") ||
                     it.title.startsWith("Step 16a:") ||
                     it.title.startsWith("Step 15c:") ||
@@ -520,6 +522,57 @@ object StepLogFormatter {
             }
         } else if (runAllState.step16bcStatus == StepRunStatus.SKIPPED && !runAllState.step16bcNote.isNullOrBlank() && outLines.size < maxLines) {
             outLines += runAllState.step16bcNote
+        }
+
+        val isStep17aContext = sessionResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 17a SUMMARY") == true ||
+                currentRunLogs.any { it.title.startsWith("Step 17a:") } ||
+                latestSummaryEntry == null
+            )
+        if (isStep17aContext && sessionResult != null) {
+            val macCtrlHex = "0x%08X".format(sessionResult.macSysCtrlFinal)
+            val routerRttStr = if (sessionResult.routerPingRttsMs.isEmpty()) {
+                "none"
+            } else {
+                val minMs = sessionResult.routerPingRttsMs.minOrNull() ?: 0.0
+                val avgMs = sessionResult.routerPingRttsMs.average()
+                val maxMs = sessionResult.routerPingRttsMs.maxOrNull() ?: 0.0
+                "min/avg/max=${"%.1f".format(java.util.Locale.US, minMs)}/${"%.1f".format(java.util.Locale.US, avgMs)}/${"%.1f".format(java.util.Locale.US, maxMs)}ms"
+            }
+            val publicRttStr = if (sessionResult.publicPingRttsMs.isEmpty()) {
+                sessionResult.publicPingNote ?: "no reply"
+            } else {
+                val minMs = sessionResult.publicPingRttsMs.minOrNull() ?: 0.0
+                val avgMs = sessionResult.publicPingRttsMs.average()
+                val maxMs = sessionResult.publicPingRttsMs.maxOrNull() ?: 0.0
+                "min/avg/max=${"%.1f".format(java.util.Locale.US, minMs)}/${"%.1f".format(java.util.Locale.US, avgMs)}/${"%.1f".format(java.util.Locale.US, maxMs)}ms"
+            }
+            val routerLossPct = if (sessionResult.routerPingSent > 0) {
+                ((sessionResult.routerPingSent - sessionResult.routerPingReplies) * 100) / sessionResult.routerPingSent
+            } else {
+                100
+            }
+            val publicLossPct = if (sessionResult.publicPingSent > 0) {
+                ((sessionResult.publicPingSent - sessionResult.publicPingReplies) * 100) / sessionResult.publicPingSent
+            } else {
+                100
+            }
+            val reportLines = listOf(
+                "17a AP: ${sessionResult.targetSsid} | BSSID=${sessionResult.apBssid ?: "N/A"} | ch=${sessionResult.apChannel ?: "?"} | IP=${sessionResult.leasedIp ?: "N/A"} | Router=${sessionResult.routerIp ?: "N/A"} (${sessionResult.routerMac ?: "N/A"})",
+                "17a Link 60s stayed up: ${if (sessionResult.linkStayedUp60s) "yes" else "no"} (${sessionResult.uptimeSec}s uptime, total=${sessionResult.elapsedMs / 1000L}s, reconnects=${sessionResult.reconnectCount}, reason=${sessionResult.disconnectedReason})",
+                "17a TX rate: final=${sessionResult.currentTxRateMbps} Mbps | ${sessionResult.txRateSummary}",
+                "17a 1000B Router Ping: ${sessionResult.routerPingReplies}/${sessionResult.routerPingSent} (loss=$routerLossPct%, $routerRttStr)",
+                "17a 1000B 8.8.8.8 Ping: ${sessionResult.publicPingReplies}/${sessionResult.publicPingSent} (loss=$publicLossPct%, $publicRttStr)",
+                "17a UDP DNS (${sessionResult.dnsQueryDomain} -> ${sessionResult.dnsServerUsed ?: "none"}): ${sessionResult.dnsQueryResult}",
+                "17a Keepalives sent: ${sessionResult.keepalivesSent} | ARP replies sent: ${sessionResult.arpRepliesSent} | DHCP renewals: ${sessionResult.dhcpRenewalsCompleted}",
+                "17a Group-key rekeys handled: ${sessionResult.groupRekeysHandled} | Group-key frames DECRYPT=1 OK: ${sessionResult.groupFramesDecryptedOk}",
+                "17a RX stats: total=${sessionResult.rxTotalFrames}, drops=${sessionResult.rxDropCount}, errors=${sessionResult.rxErrorCount} (${sessionResult.rxErrorDetails})",
+                "17a Disconnect cleanup: Release=${sessionResult.dhcpReleaseSent} | KeysWiped=${sessionResult.keysWiped} | Deauth=${sessionResult.deauthSent} | MAC_SYS_CTRL=$macCtrlHex verifiedZero=${sessionResult.macSysCtrlVerifiedZero}",
+            )
+            for (line in reportLines) {
+                if (outLines.size >= maxLines) break
+                outLines += line
+            }
         }
 
         val warnOrErrorEntries = currentRunLogs.filter { entry ->

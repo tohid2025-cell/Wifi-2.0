@@ -118,6 +118,7 @@ import com.example.usb.Mt7601uProbeResult
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.RunAllState
 import com.example.usb.ScsiBotProtocol
+import com.example.usb.SessionConnectionState
 import com.example.usb.StepRunStatus
 import com.example.usb.SwitchMessagePreset
 import com.example.usb.SwitchPhase
@@ -173,6 +174,9 @@ fun UsbSwitcherScreen(
     onUpdateWpa2ClientIp: (String) -> Unit,
     onRunDhcpDiscover: () -> Unit,
     onRunDhcpPing: () -> Unit,
+    onConnectSession: () -> Unit,
+    onDisconnectSession: () -> Unit,
+    onSetSavePassphraseEncrypted: (Boolean) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -410,6 +414,9 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onRunDhcpDiscover = onRunDhcpDiscover,
                             onRunDhcpPing = onRunDhcpPing,
+                            onConnectSession = onConnectSession,
+                            onDisconnectSession = onDisconnectSession,
+                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -495,6 +502,9 @@ fun UsbSwitcherScreen(
                             onUpdateWpa2ClientIp = onUpdateWpa2ClientIp,
                             onRunDhcpDiscover = onRunDhcpDiscover,
                             onRunDhcpPing = onRunDhcpPing,
+                            onConnectSession = onConnectSession,
+                            onDisconnectSession = onDisconnectSession,
+                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -571,9 +581,12 @@ private fun ControlPaneContent(
     onUpdateWpa2ClientIp: (String) -> Unit,
     onRunDhcpDiscover: () -> Unit,
     onRunDhcpPing: () -> Unit,
+    onConnectSession: () -> Unit,
+    onDisconnectSession: () -> Unit,
+    onSetSavePassphraseEncrypted: (Boolean) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
-    val isUsbBusy = state.runAllState.isRunning ||
+    val isOtherUsbBusy = state.runAllState.isRunning ||
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.RequestingPermission ||
@@ -610,6 +623,11 @@ private fun ControlPaneContent(
         state.isRunningDhcpPing ||
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
+
+    val isUsbBusy = isOtherUsbBusy ||
+        state.sessionSnapshot.state != SessionConnectionState.IDLE ||
+        state.phase is SwitchPhase.SessionConnecting ||
+        state.phase is SwitchPhase.SessionConnected
 
     if (state.updateState.updateAvailable) {
         UpdateAvailableBanner(
@@ -780,6 +798,16 @@ private fun ControlPaneContent(
         onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
     )
 
+    Mt7601uSessionCard(
+        state = state,
+        isOtherUsbBusy = isOtherUsbBusy,
+        onConnectSession = onConnectSession,
+        onDisconnectSession = onDisconnectSession,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+        onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -870,7 +898,11 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.RunningWpa2Handshake ||
         state.phase is SwitchPhase.RunningWpa2Complete ||
         state.phase is SwitchPhase.RunningDhcpDiscover ||
-        state.phase is SwitchPhase.RunningDhcpPing
+        state.phase is SwitchPhase.RunningDhcpPing ||
+        state.phase is SwitchPhase.SessionConnecting ||
+        state.sessionSnapshot.state == SessionConnectionState.CONNECTING ||
+        state.sessionSnapshot.state == SessionConnectionState.RECONNECTING ||
+        state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -912,6 +944,14 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING ->
+                                "Disconnecting Step 17a Session..."
+                            state.sessionSnapshot.state == SessionConnectionState.CONNECTED ->
+                                "Session Connected (${state.sessionSnapshot.leasedIp ?: "DHCP"}, ${state.sessionSnapshot.currentTxRateMbps ?: 54} Mbps)"
+                            state.sessionSnapshot.state == SessionConnectionState.CONNECTING ||
+                                state.sessionSnapshot.state == SessionConnectionState.RECONNECTING ->
+                                "Connecting Step 17a Session..."
+                            state.phase is SwitchPhase.SessionCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningDhcpPing -> "Running DHCP Lease + Ping (Step 16b+16c)..."
                             state.phase is SwitchPhase.DhcpPingCompleted -> state.phase.result.summaryHeadline
                             state.phase is SwitchPhase.RunningDhcpDiscover -> "Running DHCP Discover / Offer (Step 16a)..."
