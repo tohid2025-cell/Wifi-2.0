@@ -212,6 +212,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uWpa2CompleteResult = if (summary.isWifiTarget) null else it.mt7601uWpa2CompleteResult,
                                 wpa2CompleteStatusNote = if (summary.isWifiTarget) null else it.wpa2CompleteStatusNote,
                                 wpa2CompleteRestoreFailed = if (summary.isWifiTarget) false else it.wpa2CompleteRestoreFailed,
+                                mt7601uDhcpResult = if (summary.isWifiTarget) null else it.mt7601uDhcpResult,
+                                dhcpStatusNote = if (summary.isWifiTarget) null else it.dhcpStatusNote,
+                                dhcpRestoreFailed = if (summary.isWifiTarget) false else it.dhcpRestoreFailed,
                                 firmwareState = if (summary.isWifiTarget) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -296,6 +299,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 mt7601uWpa2CompleteResult = if (isWifiDetached) null else it.mt7601uWpa2CompleteResult,
                                 wpa2CompleteStatusNote = if (isWifiDetached) null else it.wpa2CompleteStatusNote,
                                 wpa2CompleteRestoreFailed = if (isWifiDetached) false else it.wpa2CompleteRestoreFailed,
+                                mt7601uDhcpResult = if (isWifiDetached) null else it.mt7601uDhcpResult,
+                                dhcpStatusNote = if (isWifiDetached) null else it.dhcpStatusNote,
+                                dhcpRestoreFailed = if (isWifiDetached) false else it.dhcpRestoreFailed,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -432,7 +438,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.RunningWpa2Handshake ||
                         current.phase is SwitchPhase.Wpa2HandshakeCompleted ||
                         current.phase is SwitchPhase.RunningWpa2Complete ||
-                        current.phase is SwitchPhase.Wpa2CompleteCompleted
+                        current.phase is SwitchPhase.Wpa2CompleteCompleted ||
+                        current.phase is SwitchPhase.RunningDhcpDiscover ||
+                        current.phase is SwitchPhase.DhcpDiscoverCompleted
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -450,7 +458,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     current.phase is SwitchPhase.ActiveScanCompleted ||
                     current.phase is SwitchPhase.OpenAuthAssocCompleted ||
                     current.phase is SwitchPhase.Wpa2HandshakeCompleted ||
-                    current.phase is SwitchPhase.Wpa2CompleteCompleted -> SwitchPhase.Idle
+                    current.phase is SwitchPhase.Wpa2CompleteCompleted ||
+                    current.phase is SwitchPhase.DhcpDiscoverCompleted -> SwitchPhase.Idle
                 else -> current.phase
             }
             current.copy(
@@ -482,6 +491,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 mt7601uWpa2CompleteResult = if (wifiTarget == null) null else current.mt7601uWpa2CompleteResult,
                 wpa2CompleteStatusNote = if (wifiTarget == null) null else current.wpa2CompleteStatusNote,
                 wpa2CompleteRestoreFailed = if (wifiTarget == null) false else current.wpa2CompleteRestoreFailed,
+                mt7601uDhcpResult = if (wifiTarget == null) null else current.mt7601uDhcpResult,
+                dhcpStatusNote = if (wifiTarget == null) null else current.dhcpStatusNote,
+                dhcpRestoreFailed = if (wifiTarget == null) false else current.dhcpRestoreFailed,
                 phase = updatedPhase,
             )
         }
@@ -2582,7 +2594,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val trimmedRouterIp = routerIp.trim()
         val clientIp = currentState.wpa2ClientIp
         val trimmedClientIp = clientIp.trim()
-        if (currentState.isRunningWpa2Complete ||
+        if (currentState.isRunningDhcpDiscover ||
+            currentState.isRunningWpa2Complete ||
             currentState.isRunningWpa2Handshake ||
             currentState.isRunningOpenAuthAssoc ||
             currentState.isRunningActiveScan ||
@@ -2755,6 +2768,175 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     it.copy(
                         isRunningWpa2Complete = false,
                         wpa2CompleteStatusNote = "Step 15c cancelled (MAC_SYS_CTRL restored to 0x00000000).",
+                    )
+                }
+                throw ce
+            }
+        }
+    }
+
+    fun runDhcpDiscover() {
+        val currentState = _uiState.value
+        val targetSsid = currentState.openAuthAssocTargetSsid
+        val trimmedTarget = targetSsid.trim()
+        val passphrase = currentState.wpa2Passphrase
+        if (currentState.isRunningDhcpDiscover ||
+            currentState.isRunningWpa2Complete ||
+            currentState.isRunningWpa2Handshake ||
+            currentState.isRunningOpenAuthAssoc ||
+            currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan ||
+            currentState.isRunningRxdcCal ||
+            currentState.isCalibrating ||
+            currentState.isInitializingRf ||
+            currentState.isInitializingBbp ||
+            currentState.isCheckingBbpWcid ||
+            currentState.isInitializingMac ||
+            currentState.isTestingMcu ||
+            currentState.isReadingEeprom ||
+            currentState.firmwareState.isUploading ||
+            currentState.runAllState.isRunning
+        ) {
+            appendLog(LogLevel.WARN, "Another USB operation is already running.")
+            return
+        }
+
+        if (passphrase.isEmpty()) {
+            val msg = "Enter WPA2 passphrase first (held in memory only)."
+            _uiState.update { it.copy(dhcpStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 16a blocked: passphrase empty", msg)
+            return
+        }
+
+        if (currentState.firmwareState.lastComReg0Value != 1) {
+            val msg = "Firmware is not running (COM_REG0 != 1). Please run Step 3 (Upload firmware) first."
+            appendLog(LogLevel.WARN, "Step 16a blocked: COM_REG0 != 1", msg)
+            _uiState.update { it.copy(dhcpStatusNote = msg) }
+            failSwitch("Run Step 3 first", msg)
+            appendBothDirect(
+                LogLevel.ERROR,
+                "=== STEP 16a SUMMARY: FAIL ===",
+                "AP=\"$trimmedTarget\" | M4=no | Outcome=no Offer\nDiscoverSent=0/${Mt7601uDhcpClient.MAX_DISCOVER_TRIES} | KeysWiped=false\nRX total=0 data=0 prot=0 DECRYPT=0 ICVERR=0 MICERR=0 | MAC_SYS_CTRL=N/A | Firmware not running\nError: COM_REG0_NOT_1",
+            )
+            return
+        }
+
+        val manager = usbManager
+        if (manager == null) {
+            failSwitch("UsbManager unavailable", null)
+            return
+        }
+
+        val device = findTargetWifiUsbDevice()
+        if (device == null) {
+            failSwitch(
+                "148F:7601 not connected",
+                "Plug in or switch the dongle first, then run Steps 3-11 before Step 16a.",
+            )
+            return
+        }
+
+        if (!manager.hasPermission(device)) {
+            appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 16a...")
+            requestDevicePermission(device) {
+                runDhcpDiscover()
+            }
+            return
+        }
+
+        val summary = device.toSummary(true)
+        _uiState.update {
+            it.copy(
+                isRunningDhcpDiscover = true,
+                dhcpRestoreFailed = false,
+                dhcpStatusNote = "Running Step 16a DHCP Discover / Offer on \"$trimmedTarget\"...",
+                phase = SwitchPhase.RunningDhcpDiscover(summary),
+            )
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 16a: DHCP DISCOVER / OFFER only (no REQUEST) -> \"$trimmedTarget\" (passphrase len=${passphrase.length})",
+            null,
+        )
+
+        val eepromBytes = currentState.mt7601uEepromResult?.rawBytes
+        viewModelScope.launch {
+            try {
+                when (
+                    val outcome = Mt7601uDhcpClient.runDhcpDiscover(
+                        manager = manager,
+                        device = device,
+                        eepromBytes = eepromBytes,
+                        targetSsid = targetSsid,
+                        passphrase = passphrase,
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    dhcpRestoreFailed = true,
+                                    dhcpStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    )
+                ) {
+                    is Mt7601uDhcpClient.DhcpDiscoverOutcome.Completed -> {
+                        val result = outcome.result
+                        _uiState.update {
+                            it.copy(
+                                isRunningDhcpDiscover = false,
+                                dhcpRestoreFailed = false,
+                                mt7601uDhcpResult = result,
+                                dhcpStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
+                                phase = SwitchPhase.DhcpDiscoverCompleted(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uDhcpClient.DhcpDiscoverOutcome.FirmwareNotRunning -> {
+                        val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                        _uiState.update {
+                            it.copy(
+                                isRunningDhcpDiscover = false,
+                                dhcpStatusNote = msg,
+                                firmwareState = it.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = outcome.comReg0Value,
+                                ),
+                            )
+                        }
+                        failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                    }
+
+                    is Mt7601uDhcpClient.DhcpDiscoverOutcome.FailFastError -> {
+                        val critMsg = if (outcome.restoreFailed) {
+                            val macStr = outcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                            "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${outcome.detail}"
+                        } else {
+                            "${outcome.stage}: ${outcome.detail}"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isRunningDhcpDiscover = false,
+                                dhcpRestoreFailed = outcome.restoreFailed,
+                                mt7601uDhcpResult = outcome.partialResult ?: it.mt7601uDhcpResult,
+                                dhcpStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch(
+                            message = if (outcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else outcome.message,
+                            detail = critMsg,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningDhcpDiscover = false,
+                        dhcpStatusNote = "Step 16a cancelled (MAC_SYS_CTRL restored to 0x00000000).",
                     )
                 }
                 throw ce
@@ -4473,6 +4655,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             openAuthAssocResult = snapshot.mt7601uOpenAuthAssocResult,
             wpa2HandshakeResult = snapshot.mt7601uWpa2HandshakeResult,
             wpa2CompleteResult = snapshot.mt7601uWpa2CompleteResult,
+            dhcpResult = snapshot.mt7601uDhcpResult,
         )
     }
 
@@ -4984,7 +5167,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     private fun recordStepSummaryIfPresent(title: String, detail: String?) {
         val match = stepSummaryTitleRegex.find(title) ?: return
         val rawStep = match.groupValues[1]
-        val stepNum = if (rawStep == "15c") 16 else rawStep.toIntOrNull() ?: return
+        val stepNum = when (rawStep) {
+            "15c" -> 16
+            "16a" -> 17
+            else -> rawStep.toIntOrNull() ?: return
+        }
         latestStepSummaries[stepNum] = if (detail.isNullOrBlank()) title else "$title\n$detail"
     }
 
@@ -5065,6 +5252,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     fun runAllSteps() {
         val current = _uiState.value
         if (current.runAllState.isRunning ||
+            current.isRunningDhcpDiscover ||
+            current.isRunningWpa2Complete ||
+            current.isRunningWpa2Handshake ||
             current.isRunningOpenAuthAssoc ||
             current.isRunningActiveScan ||
             current.isRunningPassiveScan ||
@@ -5142,12 +5332,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 openAuthAssocRestoreFailed = false,
                 wpa2HandshakeRestoreFailed = false,
                 wpa2CompleteRestoreFailed = false,
+                dhcpRestoreFailed = false,
                 runAllState = RunAllState(
                     isRunning = true,
                     currentStep = 1,
                     stepStatuses = List(14) { StepRunStatus.PENDING },
                     step15bStatus = if (_uiState.value.wpa2Passphrase.isNotEmpty()) StepRunStatus.PENDING else null,
                     step15cStatus = if (_uiState.value.wpa2Passphrase.isNotEmpty()) StepRunStatus.PENDING else null,
+                    step16aStatus = if (_uiState.value.wpa2Passphrase.isNotEmpty()) StepRunStatus.PENDING else null,
                 ),
             )
         }
@@ -5167,12 +5359,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     val updated15b = if (step == 15) status else st.runAllState.step15bStatus
                     val updated15c = if (step == 16) status else st.runAllState.step15cStatus
+                    val updated16a = if (step == 17) status else st.runAllState.step16aStatus
                     st.copy(
                         runAllState = st.runAllState.copy(
                             currentStep = if (status == StepRunStatus.RUNNING) step else st.runAllState.currentStep,
                             stepStatuses = list,
                             step15bStatus = updated15b,
                             step15cStatus = updated15c,
+                            step16aStatus = updated16a,
                         ),
                     )
                 }
@@ -5193,11 +5387,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     val updated15b = if (step == 15) StepRunStatus.PASS else st.runAllState.step15bStatus
                     val updated15c = if (step == 16) StepRunStatus.PASS else st.runAllState.step15cStatus
+                    val updated16a = if (step == 17) StepRunStatus.PASS else st.runAllState.step16aStatus
                     st.copy(
                         runAllState = st.runAllState.copy(
                             stepStatuses = list,
                             step15bStatus = updated15b,
                             step15cStatus = updated15c,
+                            step16aStatus = updated16a,
                             macAddress = macAddress ?: st.runAllState.macAddress,
                             bbpR0Byte = bbpR0Byte ?: st.runAllState.bbpR0Byte,
                             bbpModeUsed = bbpModeUsed ?: st.runAllState.bbpModeUsed,
@@ -5234,7 +5430,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     val updated15c = when {
                         step == 16 -> StepRunStatus.FAIL
-                        st.runAllState.step15cStatus != null -> StepRunStatus.SKIPPED
+                        step < 16 && st.runAllState.step15cStatus != null -> StepRunStatus.SKIPPED
+                        else -> st.runAllState.step15cStatus
+                    }
+                    val updated16a = when {
+                        step == 17 -> StepRunStatus.FAIL
+                        st.runAllState.step16aStatus != null -> StepRunStatus.SKIPPED
                         else -> null
                     }
                     st.copy(
@@ -5251,6 +5452,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isRunningOpenAuthAssoc = false,
                         isRunningWpa2Handshake = false,
                         isRunningWpa2Complete = false,
+                        isRunningDhcpDiscover = false,
                         firmwareState = st.firmwareState.copy(
                             isDownloading = false,
                             isUploading = false,
@@ -5261,6 +5463,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             stepStatuses = list,
                             step15bStatus = updated15b,
                             step15cStatus = updated15c,
+                            step16aStatus = updated16a,
                             failedStep = step,
                             failedStepName = stepName,
                             failedSummary5Lines = summary5,
@@ -6656,16 +6859,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             )
                         }
 
-                        // ---------- STEP 15b & 15c: WPA2 HANDSHAKE + ARP (ONLY IF PASSPHRASE ENTERED) ----------
+                        // ---------- STEP 15b, 15c, 16a: WPA2 + ARP + DHCP DISCOVER (ONLY IF PASSPHRASE ENTERED) ----------
                         val wpa2PassphraseNow = _uiState.value.wpa2Passphrase
                         var wpa2FinalTag = "SKIP (no passphrase)"
                         var step15cFinalTag = "SKIP (no passphrase)"
+                        var step16aFinalTag = "SKIP (no passphrase)"
                         if (wpa2PassphraseNow.isEmpty()) {
-                            val skipMsg = "Step 15b & 15c skipped: no WPA2 passphrase entered"
+                            val skipMsg = "Step 15b, 15c & 16a skipped: no WPA2 passphrase entered"
                             _uiState.update { st ->
                                 st.copy(
                                     wpa2HandshakeStatusNote = skipMsg,
                                     wpa2CompleteStatusNote = skipMsg,
+                                    dhcpStatusNote = skipMsg,
                                     runAllState = st.runAllState.copy(
                                         isRunning = false,
                                         currentStep = null,
@@ -6673,6 +6878,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                         step15bNote = skipMsg,
                                         step15cStatus = StepRunStatus.SKIPPED,
                                         step15cNote = skipMsg,
+                                        step16aStatus = StepRunStatus.SKIPPED,
+                                        step16aNote = skipMsg,
                                         failedStep = null,
                                         failedStepName = null,
                                         failedSummary5Lines = null,
@@ -6808,15 +7015,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                     st.copy(
                                         wpa2CompleteStatusNote = skipMsg15c,
                                         runAllState = st.runAllState.copy(
-                                            isRunning = false,
-                                            currentStep = null,
                                             step15cStatus = StepRunStatus.SKIPPED,
                                             step15cNote = skipMsg15c,
-                                            failedStep = null,
-                                            failedStepName = null,
-                                            failedSummary5Lines = null,
-                                            completed = true,
-                                            allPassed = true,
                                         ),
                                     )
                                 }
@@ -6882,16 +7082,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                                 wpa2CompleteStatusNote = "${res15c.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(res15c.macSysCtrlFinal)} · ${res15c.elapsedMs}ms",
                                                 phase = SwitchPhase.Wpa2CompleteCompleted(summary15c, res15c),
                                                 runAllState = st.runAllState.copy(
-                                                    isRunning = false,
-                                                    currentStep = null,
                                                     step15cStatus = StepRunStatus.PASS,
                                                     step15cNote = step15cFinalTag,
                                                     wpa2CompleteSummary = step15cFinalTag,
-                                                    failedStep = null,
-                                                    failedStepName = null,
-                                                    failedSummary5Lines = null,
-                                                    completed = true,
-                                                    allPassed = true,
                                                 ),
                                             )
                                         }
@@ -6940,6 +7133,121 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                     }
                                 }
                             }
+
+                            // ---------- STEP 16a: DHCP DISCOVER / OFFER (LAST IN RUN ALL) ----------
+                            updateStepStatus(17, StepRunStatus.RUNNING)
+                            val device16a = findTargetWifiUsbDevice()
+                            if (device16a == null) {
+                                failSwitch("148F:7601 disconnected", "USB device detached before Step 16a")
+                                failRunAll(17, "DHCP Discover / Offer", "DEVICE_NOT_FOUND")
+                                return@launch
+                            }
+                            if (!ensureDevicePermission(manager, device16a, "148F:7601 Step 16a")) {
+                                failSwitch("USB permission denied", "Permission required for 148F:7601")
+                                failRunAll(17, "DHCP Discover / Offer", "PERMISSION_DENIED")
+                                return@launch
+                            }
+
+                            val summary16a = device16a.toSummary(true)
+                            val targetSsid16a = _uiState.value.openAuthAssocTargetSsid
+                            _uiState.update {
+                                it.copy(
+                                    isRunningDhcpDiscover = true,
+                                    dhcpRestoreFailed = false,
+                                    dhcpStatusNote = "Running Step 16a DHCP Discover / Offer on \"${targetSsid16a.trim()}\"...",
+                                    phase = SwitchPhase.RunningDhcpDiscover(summary16a),
+                                )
+                            }
+
+                            when (
+                                val dhcpOutcome = Mt7601uDhcpClient.runDhcpDiscover(
+                                    manager = manager,
+                                    device = device16a,
+                                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                                    targetSsid = targetSsid16a,
+                                    passphrase = wpa2PassphraseNow,
+                                    log = ::appendCompactDirect,
+                                    fullLog = ::appendFullOnly,
+                                    onMacRestoreCriticalError = { critMsg ->
+                                        _uiState.update { st ->
+                                            st.copy(
+                                                dhcpRestoreFailed = true,
+                                                dhcpStatusNote = critMsg,
+                                            )
+                                        }
+                                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                                    },
+                                )
+                            ) {
+                                is Mt7601uDhcpClient.DhcpDiscoverOutcome.Completed -> {
+                                    val res16a = dhcpOutcome.result
+                                    val ipPart = res16a.offeredIp?.let { " ($it)" } ?: ""
+                                    step16aFinalTag = "${res16a.outcomeCategory}$ipPart"
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            isRunningDhcpDiscover = false,
+                                            dhcpRestoreFailed = false,
+                                            mt7601uDhcpResult = res16a,
+                                            dhcpStatusNote = "${res16a.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(res16a.macSysCtrlFinal)} · ${res16a.elapsedMs}ms",
+                                            phase = SwitchPhase.DhcpDiscoverCompleted(summary16a, res16a),
+                                            runAllState = st.runAllState.copy(
+                                                isRunning = false,
+                                                currentStep = null,
+                                                step16aStatus = StepRunStatus.PASS,
+                                                step16aNote = step16aFinalTag,
+                                                dhcpSummary = step16aFinalTag,
+                                                failedStep = null,
+                                                failedStepName = null,
+                                                failedSummary5Lines = null,
+                                                completed = true,
+                                                allPassed = true,
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                is Mt7601uDhcpClient.DhcpDiscoverOutcome.FirmwareNotRunning -> {
+                                    val regHex = dhcpOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                                    _uiState.update {
+                                        it.copy(
+                                            isRunningDhcpDiscover = false,
+                                            dhcpStatusNote = msg,
+                                            firmwareState = it.firmwareState.copy(
+                                                firmwareRunning = false,
+                                                lastComReg0Value = dhcpOutcome.comReg0Value,
+                                            ),
+                                        )
+                                    }
+                                    failSwitch("COM_REG0 != 1", msg)
+                                    failRunAll(17, "DHCP Discover / Offer", "COM_REG0=$regHex")
+                                    return@launch
+                                }
+
+                                is Mt7601uDhcpClient.DhcpDiscoverOutcome.FailFastError -> {
+                                    val critMsg = if (dhcpOutcome.restoreFailed) {
+                                        val macStr = dhcpOutcome.macSysCtrlFinal?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "unknown"
+                                        "CRITICAL: MT_MAC_SYS_CTRL restore check failed ($macStr != 0x00000000). ${dhcpOutcome.detail}"
+                                    } else {
+                                        "${dhcpOutcome.stage}: ${dhcpOutcome.detail}"
+                                    }
+                                    _uiState.update { st ->
+                                        val partial = dhcpOutcome.partialResult
+                                        st.copy(
+                                            isRunningDhcpDiscover = false,
+                                            dhcpRestoreFailed = dhcpOutcome.restoreFailed,
+                                            mt7601uDhcpResult = partial ?: st.mt7601uDhcpResult,
+                                            dhcpStatusNote = critMsg,
+                                        )
+                                    }
+                                    failSwitch(
+                                        message = if (dhcpOutcome.restoreFailed) "CRITICAL: MAC_SYS_CTRL != 0x00000000" else dhcpOutcome.message,
+                                        detail = critMsg,
+                                    )
+                                    failRunAll(17, "DHCP Discover / Offer", critMsg)
+                                    return@launch
+                                }
+                            }
                         }
 
                         val finalMac = _uiState.value.runAllState.macAddress ?: "N/A"
@@ -6959,10 +7267,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         val bbpR0Byte = _uiState.value.runAllState.bbpR0Byte ?: authResult.bbpVersionByte
                         appendBothDirect(
                             LogLevel.SUCCESS,
-                            "RUN ALL COMPLETE: Steps 1-14 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Passive=${passiveNets}n/${passiveFrames}f | Active=${activeResps}u (${activeProbes}tx/${activeRx}r) | AuthAssoc=auth=${authResult.authStatusCode},assoc=${authResult.assocStatusCode},AID=${authResult.assocAid} | Step15b=$wpa2FinalTag | Step15c=$step15cFinalTag".format(
+                            "RUN ALL COMPLETE: Steps 1-14 PASS | MAC=$finalMac | BBP R0=0x%02X ($finalMode) | BBP=${bbpWritten}w (${bbpDiff} diff) | RF=${rfWritten}w (${rfDiff} diff) | Cal=$calDone/${Mt7601uCalibrator.TOTAL_ACTIVE_ITEMS} | RXDC=e:${pollsE}p,k:${pollsK}p | Passive=${passiveNets}n/${passiveFrames}f | Active=${activeResps}u (${activeProbes}tx/${activeRx}r) | AuthAssoc=auth=${authResult.authStatusCode},assoc=${authResult.assocStatusCode},AID=${authResult.assocAid} | Step15b=$wpa2FinalTag | Step15c=$step15cFinalTag | Step16a=$step16aFinalTag".format(
                                 bbpR0Byte,
                             ),
-                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(authResult.macSysCtrlFinal)} · RUN ALL finished cleanly; chip left powered on if Step 15c ran.",
+                            "MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(authResult.macSysCtrlFinal)} · RUN ALL finished cleanly; chip left powered on if Step 15c/16a ran.",
                         )
                     }
 
@@ -7022,6 +7330,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         isRunningOpenAuthAssoc = false,
                         isRunningWpa2Handshake = false,
                         isRunningWpa2Complete = false,
+                        isRunningDhcpDiscover = false,
                         rxdcCalStatusNote = "Cancelled during RUN ALL (MAC_SYS_CTRL restored to 0x00000000).",
                         runAllState = it.runAllState.copy(isRunning = false),
                     )

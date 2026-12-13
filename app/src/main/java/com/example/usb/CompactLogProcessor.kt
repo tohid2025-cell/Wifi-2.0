@@ -33,12 +33,14 @@ object StepLogFormatter {
         openAuthAssocResult: Mt7601uOpenAuthAssocResult? = null,
         wpa2HandshakeResult: Mt7601uWpa2HandshakeResult? = null,
         wpa2CompleteResult: Mt7601uWpa2CompleteResult? = null,
+        dhcpResult: Mt7601uDhcpResult? = null,
     ): String {
         if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank()) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 16a:") ||
                     it.title.startsWith("Step 15c:") ||
                     it.title.startsWith("Step 15b:") ||
                     it.title.startsWith("Step 14:") ||
@@ -94,9 +96,19 @@ object StepLogFormatter {
                 }
                 " 15c:$short"
             }.orEmpty()
+            val s16aPart = runAllState.step16aStatus?.let { s ->
+                val short = when (s) {
+                    StepRunStatus.PASS -> "PASS"
+                    StepRunStatus.FAIL -> "FAIL"
+                    StepRunStatus.RUNNING -> "RUN"
+                    StepRunStatus.SKIPPED -> "SKIP"
+                    StepRunStatus.PENDING -> "WAIT"
+                }
+                " 16a:$short"
+            }.orEmpty()
             val macStr = runAllState.macAddress ?: "N/A"
             val r0Str = runAllState.bbpR0Byte?.let { "0x%02X".format(it) } ?: "N/A"
-            outLines += "Final: $stepSummary$s15bPart$s15cPart | MAC=$macStr | BBP R0=$r0Str"
+            outLines += "Final: $stepSummary$s15bPart$s15cPart$s16aPart | MAC=$macStr | BBP R0=$r0Str"
         }
 
         val latestSummaryEntry = currentRunLogs.lastOrNull { STEP_SUMMARY_TITLE_REGEX.containsMatchIn(it.title) }
@@ -353,6 +365,67 @@ object StepLogFormatter {
             }
         } else if (runAllState.step15cStatus == StepRunStatus.SKIPPED && !runAllState.step15cNote.isNullOrBlank() && outLines.size < maxLines) {
             outLines += runAllState.step15cNote
+        }
+
+        val isStep16aContext = dhcpResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 16a SUMMARY") == true ||
+                runAllState.step16aStatus == StepRunStatus.PASS ||
+                runAllState.step16aStatus == StepRunStatus.FAIL ||
+                runAllState.failedStep == 17
+            )
+        if (isStep16aContext && dhcpResult != null) {
+            if (outLines.size < maxLines) {
+                val apDesc = if (dhcpResult.apFound) {
+                    "${dhcpResult.targetSsid} | ${dhcpResult.apBssid ?: "N/A"} | ch ${dhcpResult.apChannel ?: "?"} | ${dhcpResult.apRssiDbm ?: "?"} dBm"
+                } else {
+                    "\"${dhcpResult.targetSsid}\" NOT FOUND"
+                }
+                outLines += "16a AP: $apDesc"
+            }
+            if (!dhcpResult.apFound && outLines.size < maxLines) {
+                if (dhcpResult.seenAps.isEmpty()) {
+                    outLines += "Seen APs (0): none"
+                } else {
+                    outLines += "Seen APs (${dhcpResult.seenAps.size}):"
+                    for (ap in dhcpResult.seenAps) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  ${ap.formattedQuotedLine()}"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a Outcome: ${dhcpResult.outcomeCategory}"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a DHCP: discover=${dhcpResult.discoverSentCount}/${Mt7601uDhcpClient.MAX_DISCOVER_TRIES} | xid=${dhcpResult.xidHex} | offer=${dhcpResult.offerReceived} (${dhcpResult.offerTransportType ?: "none"})"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a Offered: ip=${dhcpResult.offeredIp ?: "N/A"} | serverId=${dhcpResult.serverId ?: "N/A"} | mask=${dhcpResult.subnetMask ?: "N/A"} | router=${dhcpResult.routerIp ?: "N/A"} | dns=${dhcpResult.dnsServers ?: "N/A"} | lease=${dhcpResult.leaseTimeSec?.let { "${it}s" } ?: "N/A"}"
+            }
+            if (outLines.size < maxLines) {
+                outLines += "16a RX: total=${dhcpResult.totalRxFrames} data=${dhcpResult.dataFrames} prot=${dhcpResult.protectedDataFrames} DECRYPT=${dhcpResult.decryptCount} ICVERR=${dhcpResult.icvErrCount} MICERR=${dhcpResult.micErrCount} | KeysWiped=${dhcpResult.keysWiped} | Deauth=${dhcpResult.deauthSent}"
+            }
+            if (outLines.size < maxLines) {
+                if (dhcpResult.rxFlagLogs.isEmpty()) {
+                    outLines += "16a RX flags: none"
+                } else {
+                    outLines += "16a RX flags (${dhcpResult.rxFlagLogs.size}):"
+                    for (rxLine in dhcpResult.rxFlagLogs) {
+                        if (outLines.size >= maxLines) break
+                        outLines += "  $rxLine"
+                    }
+                }
+            }
+            if (outLines.size < maxLines) {
+                val txStatSummary = if (dhcpResult.txStatEntries.isEmpty()) {
+                    "none"
+                } else {
+                    dhcpResult.txStatEntries.joinToString("; ") { it.formattedShort() }
+                }
+                outLines += "16a TX_STAT: $txStatSummary"
+            }
+        } else if (runAllState.step16aStatus == StepRunStatus.SKIPPED && !runAllState.step16aNote.isNullOrBlank() && outLines.size < maxLines) {
+            outLines += runAllState.step16aNote
         }
 
         val warnOrErrorEntries = currentRunLogs.filter { entry ->

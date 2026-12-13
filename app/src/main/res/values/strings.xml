@@ -40,6 +40,7 @@
     <string name="action_wpa2_crypto_self_test">Run WPA2 Crypto Self-Test</string>
     <string name="action_wpa2_handshake">WPA2 Handshake M1–M3 (Step 15b)</string>
     <string name="action_wpa2_complete">WPA2 Connect + ARP (Step 15c)</string>
+    <string name="action_dhcp_discover">DHCP Discover / Offer (Step 16a)</string>
     <string name="label_target_ssid">Target SSID</string>
     <string name="label_wpa2_passphrase">WPA2 Passphrase</string>
     <string name="label_router_ip">Router IP (ARP Target)</string>

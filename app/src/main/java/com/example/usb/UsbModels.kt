@@ -490,6 +490,54 @@ data class Mt7601uWpa2CompleteResult(
     val seenAps: List<Mt7601uSeenAp> = emptyList(),
 )
 
+data class Mt7601uDhcpResult(
+    val targetSsid: String,
+    val apFound: Boolean,
+    val apBssid: String?,
+    val apChannel: Int?,
+    val apRssiDbm: Int?,
+    val authStatusCode: Int?,
+    val assocStatusCode: Int?,
+    val assocAid: Int?,
+    val m3MicOk: Boolean,
+    val m4Sent: Boolean,
+    val m4Acked: Boolean,
+    val ptkInstalled: Boolean,
+    val gtkInstalled: Boolean,
+    val gtkKeyId: Int?,
+    val gtkCipherLabel: String?,
+    val groupM1Received: Boolean,
+    val groupM2Sent: Boolean,
+    val xidHex: String,
+    val discoverSentCount: Int,
+    val offerReceived: Boolean,
+    val offerTransportType: String?,
+    val outcomeCategory: String,
+    val offeredIp: String?,
+    val serverId: String?,
+    val subnetMask: String?,
+    val routerIp: String?,
+    val dnsServers: String?,
+    val leaseTimeSec: Long?,
+    val totalRxFrames: Int,
+    val dataFrames: Int,
+    val protectedDataFrames: Int,
+    val decryptCount: Int,
+    val icvErrCount: Int,
+    val micErrCount: Int,
+    val rxFlagLogs: List<String>,
+    val keysWiped: Boolean,
+    val deauthSent: Boolean,
+    val txStatEntries: List<Mt7601uTxStatEntry>,
+    val macSysCtrlFinal: Int,
+    val elapsedMs: Long,
+    val bbpVersionByte: Int,
+    val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+    val seenAps: List<Mt7601uSeenAp> = emptyList(),
+)
+
 sealed interface SwitchPhase {
     data object Idle : SwitchPhase
     data object RequestingPermission : SwitchPhase
@@ -572,6 +620,11 @@ sealed interface SwitchPhase {
         val device: UsbDeviceSummary,
         val result: Mt7601uWpa2CompleteResult,
     ) : SwitchPhase
+    data class RunningDhcpDiscover(val device: UsbDeviceSummary) : SwitchPhase
+    data class DhcpDiscoverCompleted(
+        val device: UsbDeviceSummary,
+        val result: Mt7601uDhcpResult,
+    ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
 
@@ -591,6 +644,8 @@ data class RunAllState(
     val step15bNote: String? = null,
     val step15cStatus: StepRunStatus? = null,
     val step15cNote: String? = null,
+    val step16aStatus: StepRunStatus? = null,
+    val step16aNote: String? = null,
     val failedStep: Int? = null,
     val failedStepName: String? = null,
     val failedSummary5Lines: String? = null,
@@ -620,6 +675,7 @@ data class RunAllState(
     val openAssocAid: Int? = null,
     val wpa2M3MicStatus: String? = null,
     val wpa2CompleteSummary: String? = null,
+    val dhcpSummary: String? = null,
 )
 
 data class UsbSwitcherUiState(
@@ -678,6 +734,10 @@ data class UsbSwitcherUiState(
     val isRunningWpa2Complete: Boolean = false,
     val wpa2CompleteStatusNote: String? = null,
     val wpa2CompleteRestoreFailed: Boolean = false,
+    val mt7601uDhcpResult: Mt7601uDhcpResult? = null,
+    val isRunningDhcpDiscover: Boolean = false,
+    val dhcpStatusNote: String? = null,
+    val dhcpRestoreFailed: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
