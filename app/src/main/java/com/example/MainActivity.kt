@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
                     onRunDhcpPing = viewModel::runDhcpPing,
                     onConnectSession = viewModel::connectSession,
                     onDisconnectSession = viewModel::disconnectSession,
+                    onStartVpn = viewModel::startVpn,
+                    onStopVpn = viewModel::stopVpn,
                     onSetSavePassphraseEncrypted = viewModel::setSavePassphraseEncrypted,
                     onClearLogs = viewModel::clearLogs,
                     onBuildCopySummaryLogs = viewModel::buildCopySummaryLogs,

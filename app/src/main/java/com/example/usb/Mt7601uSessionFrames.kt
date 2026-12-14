@@ -44,6 +44,19 @@ object Mt7601uSessionFrames {
     const val DNS_CLASS_IN = 1
     const val DEFAULT_DNS_QUERY_DOMAIN = "example.com"
 
+    // reference/linux-mt7601u/mac.h:57
+    const val MT_RXINFO_AMSDU = 1 shl 11
+    val LLC_SNAP_IPV6 = byteArrayOf(
+        0xAA.toByte(),
+        0xAA.toByte(),
+        0x03,
+        0x00,
+        0x00,
+        0x00,
+        0x86.toByte(),
+        0xDD.toByte(),
+    )
+
     /**
      * Thread-safe OFDM TX rate fallback controller driven by MT_TX_STAT_FIFO ACK feedback.
      * Starts high (54 Mbps / index 7), steps down after [STEP_DOWN_FAIL_STREAK] failed ACKs,
@@ -508,6 +521,11 @@ object Mt7601uSessionFrames {
         data class DnsResponse(val reply: DnsReplyMatch) : SessionRxEvent
     }
 
+    data class TunIpv4Candidate(
+        val rawPacket: ByteArray,
+        val matchedEvent: SessionRxEvent? = null,
+    )
+
     data class SessionRxUrbResult(
         val framesInUrb: Int,
         val malformedSegments: Int,
@@ -517,6 +535,13 @@ object Mt7601uSessionFrames {
         val badLengthDrops: Int,
         val groupEncryptedDecryptOk: Int,
         val events: List<SessionRxEvent>,
+        val amsduDrops: Int = 0,
+        val ipv6Drops: Int = 0,
+        val otherProtoDrops: Int = 0,
+        val badIpv4Drops: Int = 0,
+        val notDecryptedDrops: Int = 0,
+        val echoedMulticastDrops: Int = 0,
+        val tunIpv4Packets: List<TunIpv4Candidate> = emptyList(),
     )
 
     /**
@@ -548,7 +573,14 @@ object Mt7601uSessionFrames {
         var micErrors = 0
         var badLengthDrops = 0
         var groupDecryptOk = 0
+        var amsduDrops = 0
+        var ipv6Drops = 0
+        var otherProtoDrops = 0
+        var badIpv4Drops = 0
+        var notDecryptedDrops = 0
+        var echoedMulticastDrops = 0
         val events = mutableListOf<SessionRxEvent>()
+        val tunIpv4Packets = mutableListOf<TunIpv4Candidate>()
 
         while (remaining >= Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
             val dmaLen = Mt7601uProtocol.decodeLe16(buffer, offset)
@@ -620,30 +652,59 @@ object Mt7601uSessionFrames {
                         }
 
                         if (isFromApTa && (isToUs || isMulticastOrBroadcast) && (fSubtype and 0x04) == 0 && !flags.icvErr && !flags.micErr) {
-                            val hdrLen = Mt7601uWpa2Frames.computeDataHdrLen(fc, fSubtype)
-                            val padBytes = if (hasL2Pad) 2 else 0
-                            val baseBodyOffset = mpduOffset + hdrLen + padBytes
-                            val baseBodyLen = trueLen - hdrLen
-                            val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                            val isEchoedFromUs = (fc and 0x0300) == 0x0200 && bytesEqual(buffer, mpduOffset + 16, chipMac)
+                            if (isEchoedFromUs) {
+                                echoedMulticastDrops++
+                            } else {
+                                val hdrLen = Mt7601uWpa2Frames.computeDataHdrLen(fc, fSubtype)
+                                val padBytes = if (hasL2Pad) 2 else 0
+                                val isQosData = (fSubtype and 0x08) != 0
+                                val qosCtrlOffset = mpduOffset + 24 + if ((fc and 0x0300) == 0x0300) 6 else 0
+                                val qosAmsduPresent = isQosData && qosCtrlOffset + 2 <= buffer.size &&
+                                    (Mt7601uProtocol.decodeLe16(buffer, qosCtrlOffset) and 0x0080) != 0
+                                if ((rxinfo and MT_RXINFO_AMSDU) != 0 || qosAmsduPresent) {
+                                    amsduDrops++
+                                } else {
+                                    val baseBodyOffset = mpduOffset + hdrLen + padBytes
+                                    val baseBodyLen = trueLen - hdrLen
+                                    val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
 
-                            for (shift in ivShifts) {
-                                val off = baseBodyOffset + shift
-                                val len = baseBodyLen - shift
-                                val maxAvail = mpduAvail - (hdrLen + padBytes + shift)
-                                val parsedEvent = parseDecryptedOrEapolPayload(
-                                    buffer = buffer,
-                                    bodyOffset = off,
-                                    bodyLen = len,
-                                    mpduAvailRemaining = maxAvail,
-                                    flags = flags,
-                                    isToUs = isToUs,
-                                    isBroadcast = isMulticastOrBroadcast,
-                                    chipMac = chipMac,
-                                    ourIpBytes = ourIpBytes,
-                                )
-                                if (parsedEvent != null) {
-                                    events += parsedEvent
-                                    break
+                                    var matchedAny = false
+                                    for (shift in ivShifts) {
+                                        val off = baseBodyOffset + shift
+                                        val len = baseBodyLen - shift
+                                        val maxAvail = mpduAvail - (hdrLen + padBytes + shift)
+                                        val outcome = parseDecryptedOrEapolPayload(
+                                            buffer = buffer,
+                                            bodyOffset = off,
+                                            bodyLen = len,
+                                            mpduAvailRemaining = maxAvail,
+                                            flags = flags,
+                                            isToUs = isToUs,
+                                            isBroadcast = isMulticastOrBroadcast,
+                                            chipMac = chipMac,
+                                            ourIpBytes = ourIpBytes,
+                                        )
+                                        if (outcome != null) {
+                                            matchedAny = true
+                                            when (outcome) {
+                                                is PayloadParseOutcome.MatchedEvent -> {
+                                                    events += outcome.event
+                                                    outcome.tunCandidate?.let { tunIpv4Packets += it }
+                                                }
+                                                is PayloadParseOutcome.TunIpv4Only -> {
+                                                    tunIpv4Packets += outcome.tunCandidate
+                                                }
+                                                PayloadParseOutcome.DropIpv6 -> ipv6Drops++
+                                                PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
+                                                PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                            }
+                                            break
+                                        }
+                                    }
+                                    if (!matchedAny && !flags.decrypt) {
+                                        notDecryptedDrops++
+                                    }
                                 }
                             }
                         }
@@ -664,7 +725,25 @@ object Mt7601uSessionFrames {
             badLengthDrops = badLengthDrops,
             groupEncryptedDecryptOk = groupDecryptOk,
             events = events,
+            amsduDrops = amsduDrops,
+            ipv6Drops = ipv6Drops,
+            otherProtoDrops = otherProtoDrops,
+            badIpv4Drops = badIpv4Drops,
+            notDecryptedDrops = notDecryptedDrops,
+            echoedMulticastDrops = echoedMulticastDrops,
+            tunIpv4Packets = tunIpv4Packets,
         )
+    }
+
+    private sealed interface PayloadParseOutcome {
+        data class MatchedEvent(
+            val event: SessionRxEvent,
+            val tunCandidate: TunIpv4Candidate? = null,
+        ) : PayloadParseOutcome
+        data class TunIpv4Only(val tunCandidate: TunIpv4Candidate) : PayloadParseOutcome
+        data object DropIpv6 : PayloadParseOutcome
+        data object DropOtherProto : PayloadParseOutcome
+        data object DropBadIpv4 : PayloadParseOutcome
     }
 
     private fun parseDecryptedOrEapolPayload(
@@ -677,7 +756,7 @@ object Mt7601uSessionFrames {
         isBroadcast: Boolean,
         chipMac: ByteArray,
         ourIpBytes: ByteArray?,
-    ): SessionRxEvent? {
+    ): PayloadParseOutcome? {
         val usableLen = minOf(bodyLen, mpduAvailRemaining)
         if (usableLen < 8 || bodyOffset < 0 || bodyOffset + usableLen > buffer.size) return null
 
@@ -685,21 +764,37 @@ object Mt7601uSessionFrames {
             val eapol = parseEapolKeyAt(buffer, bodyOffset, usableLen)
             if (eapol != null) {
                 if (Mt7601uWpa2CompleteFrames.isGroupKeyMessage1(eapol)) {
-                    return SessionRxEvent.GroupM1(eapol)
+                    return PayloadParseOutcome.MatchedEvent(SessionRxEvent.GroupM1(eapol))
                 }
                 eapol.zeroSensitive()
             }
-            return null
+            return PayloadParseOutcome.DropOtherProto
         }
 
         if (!flags.decrypt) return null
 
         if (bytesEqual(buffer, bodyOffset, Mt7601uWpa2CompleteFrames.LLC_SNAP_ARP)) {
-            return parseSessionArpAt(buffer, bodyOffset, usableLen, isBroadcast, flags, chipMac, ourIpBytes)
+            val arpEv = parseSessionArpAt(buffer, bodyOffset, usableLen, isBroadcast, flags, chipMac, ourIpBytes)
+            return if (arpEv != null) PayloadParseOutcome.MatchedEvent(arpEv) else PayloadParseOutcome.DropOtherProto
         }
 
         if (bytesEqual(buffer, bodyOffset, Mt7601uDhcpFrames.LLC_SNAP_IPV4)) {
             return parseSessionIpv4At(buffer, bodyOffset, usableLen, isToUs, isBroadcast, flags)
+        }
+
+        if (bytesEqual(buffer, bodyOffset, LLC_SNAP_IPV6)) {
+            return PayloadParseOutcome.DropIpv6
+        }
+
+        // Only count valid SNAP header frames (AA-AA-03-00-00-00) as other protocols so unaligned ivShift=8 doesn't false-count
+        if (buffer[bodyOffset] == 0xAA.toByte() &&
+            buffer[bodyOffset + 1] == 0xAA.toByte() &&
+            buffer[bodyOffset + 2] == 0x03.toByte() &&
+            buffer[bodyOffset + 3] == 0x00.toByte() &&
+            buffer[bodyOffset + 4] == 0x00.toByte() &&
+            buffer[bodyOffset + 5] == 0x00.toByte()
+        ) {
+            return PayloadParseOutcome.DropOtherProto
         }
 
         return null
@@ -795,58 +890,80 @@ object Mt7601uSessionFrames {
         isToUs: Boolean,
         isBroadcast: Boolean,
         flags: Mt7601uWpa2CompleteFrames.RxFrameFlags,
-    ): SessionRxEvent? {
+    ): PayloadParseOutcome {
         val ipOff = bodyOffset + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size
         val ipAvail = usableLen - Mt7601uDhcpFrames.LLC_SNAP_IPV4.size
-        if (ipAvail < Mt7601uDhcpFrames.IPV4_HDR_LEN) return null
+        if (ipAvail < Mt7601uDhcpFrames.IPV4_HDR_LEN) return PayloadParseOutcome.DropBadIpv4
 
         val verIhl = buffer[ipOff].toInt() and 0xFF
         val version = verIhl ushr 4
+        if (version == 6) return PayloadParseOutcome.DropIpv6
         val ihlBytes = (verIhl and 0x0F) * 4
-        if (version != 4 || ihlBytes < Mt7601uDhcpFrames.IPV4_HDR_LEN || ihlBytes > ipAvail) return null
+        if (version != 4 || ihlBytes < Mt7601uDhcpFrames.IPV4_HDR_LEN || ihlBytes > ipAvail) {
+            return PayloadParseOutcome.DropBadIpv4
+        }
         val ipTotalLen = decodeBe16(buffer, ipOff + 2)
-        val ipEnd = ipOff + minOf(ipTotalLen, ipAvail)
+        if (ipTotalLen < ihlBytes || ipTotalLen > ipAvail || ipOff + ipTotalLen > buffer.size) {
+            return PayloadParseOutcome.DropBadIpv4
+        }
+        val ipEnd = ipOff + ipTotalLen
         val proto = buffer[ipOff + 9].toInt() and 0xFF
+
+        var matchedEvent: SessionRxEvent? = null
 
         if (proto == Mt7601uDhcpPingFrames.IP_PROTO_ICMP && isToUs) {
             val icmpOff = ipOff + ihlBytes
-            if (icmpOff + Mt7601uDhcpPingFrames.ICMP_HDR_LEN > ipEnd) return null
-            val icmpType = buffer[icmpOff].toInt() and 0xFF
-            val icmpCode = buffer[icmpOff + 1].toInt() and 0xFF
-            if (icmpType == Mt7601uDhcpPingFrames.ICMP_TYPE_ECHO_REPLY && icmpCode == 0) {
-                val payloadLen = (ipEnd - icmpOff - Mt7601uDhcpPingFrames.ICMP_HDR_LEN).coerceAtLeast(0)
-                return SessionRxEvent.IcmpEchoReply(
-                    IncomingIcmpEchoReply(
-                        srcIp = Mt7601uWpa2CompleteFrames.formatIpv4(buffer, ipOff + 12),
-                        dstIp = Mt7601uWpa2CompleteFrames.formatIpv4(buffer, ipOff + 16),
-                        id = decodeBe16(buffer, icmpOff + 4),
-                        seq = decodeBe16(buffer, icmpOff + 6),
-                        payloadLen = payloadLen,
-                        ttl = buffer[ipOff + 8].toInt() and 0xFF,
-                    ),
-                )
+            if (icmpOff + Mt7601uDhcpPingFrames.ICMP_HDR_LEN <= ipEnd) {
+                val icmpType = buffer[icmpOff].toInt() and 0xFF
+                val icmpCode = buffer[icmpOff + 1].toInt() and 0xFF
+                if (icmpType == Mt7601uDhcpPingFrames.ICMP_TYPE_ECHO_REPLY && icmpCode == 0) {
+                    val payloadLen = (ipEnd - icmpOff - Mt7601uDhcpPingFrames.ICMP_HDR_LEN).coerceAtLeast(0)
+                    matchedEvent = SessionRxEvent.IcmpEchoReply(
+                        IncomingIcmpEchoReply(
+                            srcIp = Mt7601uWpa2CompleteFrames.formatIpv4(buffer, ipOff + 12),
+                            dstIp = Mt7601uWpa2CompleteFrames.formatIpv4(buffer, ipOff + 16),
+                            id = decodeBe16(buffer, icmpOff + 4),
+                            seq = decodeBe16(buffer, icmpOff + 6),
+                            payloadLen = payloadLen,
+                            ttl = buffer[ipOff + 8].toInt() and 0xFF,
+                        ),
+                    )
+                }
             }
-            return null
-        }
-
-        if (proto == Mt7601uDhcpFrames.IP_PROTO_UDP) {
+        } else if (proto == Mt7601uDhcpFrames.IP_PROTO_UDP) {
             val udpOff = ipOff + ihlBytes
-            if (udpOff + Mt7601uDhcpFrames.UDP_HDR_LEN > ipEnd) return null
-            val srcPort = decodeBe16(buffer, udpOff + 0)
-            val dstPort = decodeBe16(buffer, udpOff + 2)
-            val udpLen = decodeBe16(buffer, udpOff + 4)
-            val payloadOff = udpOff + Mt7601uDhcpFrames.UDP_HDR_LEN
-            val payloadEnd = minOf(ipEnd, udpOff + udpLen)
-            if (payloadEnd <= payloadOff) return null
-
-            if (dstPort == Mt7601uDhcpFrames.DHCP_CLIENT_PORT) {
-                return parseSessionDhcpAt(buffer, payloadOff, payloadEnd - payloadOff, isBroadcast, flags)
-            }
-            if (isToUs && srcPort == DNS_PORT) {
-                return parseDnsResponseAt(buffer, payloadOff, payloadEnd - payloadOff, dstPort)
+            if (udpOff + Mt7601uDhcpFrames.UDP_HDR_LEN <= ipEnd) {
+                val srcPort = decodeBe16(buffer, udpOff + 0)
+                val dstPort = decodeBe16(buffer, udpOff + 2)
+                val udpLen = decodeBe16(buffer, udpOff + 4)
+                val payloadOff = udpOff + Mt7601uDhcpFrames.UDP_HDR_LEN
+                val payloadEnd = minOf(ipEnd, udpOff + udpLen)
+                if (payloadEnd > payloadOff) {
+                    if (dstPort == Mt7601uDhcpFrames.DHCP_CLIENT_PORT) {
+                        // DHCP client replies remain handled exclusively by Step 17a
+                        val dhcpEv = parseSessionDhcpAt(buffer, payloadOff, payloadEnd - payloadOff, isBroadcast, flags)
+                        return if (dhcpEv != null) {
+                            PayloadParseOutcome.MatchedEvent(dhcpEv, tunCandidate = null)
+                        } else {
+                            PayloadParseOutcome.DropOtherProto
+                        }
+                    }
+                    if (isToUs && srcPort == DNS_PORT) {
+                        matchedEvent = parseDnsResponseAt(buffer, payloadOff, payloadEnd - payloadOff, dstPort)
+                    }
+                }
             }
         }
-        return null
+
+        val tunCandidate = TunIpv4Candidate(
+            rawPacket = buffer.copyOfRange(ipOff, ipEnd),
+            matchedEvent = matchedEvent,
+        )
+        return if (matchedEvent != null) {
+            PayloadParseOutcome.MatchedEvent(matchedEvent, tunCandidate = tunCandidate)
+        } else {
+            PayloadParseOutcome.TunIpv4Only(tunCandidate)
+        }
     }
 
     private fun parseSessionDhcpAt(

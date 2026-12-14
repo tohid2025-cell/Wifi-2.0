@@ -44,6 +44,8 @@
     <string name="action_dhcp_ping">DHCP Lease + Ping (Step 16b+16c)</string>
     <string name="action_connect_session">Connect (Step 17a)</string>
     <string name="action_disconnect_session">Disconnect</string>
+    <string name="action_start_vpn">Start VPN</string>
+    <string name="action_stop_vpn">Stop VPN</string>
     <string name="label_remember_passphrase_keystore">Save passphrase (encrypted in Android Keystore)</string>
     <string name="label_target_ssid">Target SSID</string>
     <string name="label_wpa2_passphrase">WPA2 Passphrase</string>

@@ -36,12 +36,14 @@ object StepLogFormatter {
         dhcpResult: Mt7601uDhcpResult? = null,
         dhcpPingResult: Mt7601uDhcpPingResult? = null,
         sessionResult: Mt7601uSessionResult? = null,
+        vpnResult: Mt7601uVpnResult? = null,
     ): String {
-        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null) return ""
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
                 it.title.startsWith("RUN ALL started") ||
+                    it.title.startsWith("Step 17b:") ||
                     it.title.startsWith("Step 17a:") ||
                     it.title.startsWith("Step 16b+16c:") ||
                     it.title.startsWith("Step 16a:") ||
@@ -570,6 +572,32 @@ object StepLogFormatter {
                 "17a Disconnect cleanup: Release=${sessionResult.dhcpReleaseSent} | KeysWiped=${sessionResult.keysWiped} | Deauth=${sessionResult.deauthSent} | MAC_SYS_CTRL=$macCtrlHex verifiedZero=${sessionResult.macSysCtrlVerifiedZero}",
             )
             for (line in reportLines) {
+                if (outLines.size >= maxLines) break
+                outLines += line
+            }
+        }
+
+        val isStep17bContext = vpnResult != null && (
+            latestSummaryEntry?.title?.contains("STEP 17b SUMMARY") == true ||
+                currentRunLogs.any { it.title.startsWith("Step 17b:") } ||
+                latestSummaryEntry == null
+            )
+        if (isStep17bContext && vpnResult != null) {
+            val macCtrlHex = if (vpnResult.macSysCtrlFinal == -1) {
+                "N/A"
+            } else {
+                "0x%08X".format(vpnResult.macSysCtrlFinal)
+            }
+            val vpnLines = listOf(
+                "17b VPN started: ${if (vpnResult.vpnStarted) "yes" else "no"} | TUN=${vpnResult.tunAddress ?: "N/A"}/${vpnResult.prefixLength ?: "?"} | MTU=${vpnResult.mtu} | vpnUp=${vpnResult.vpnUptimeSec}s | sessionUp=${vpnResult.sessionUptimeSec}s | stopReason=${vpnResult.stopReason}",
+                "17b Traffic: TX=${vpnResult.txPackets} pkts (${vpnResult.txBytes} B) | RX=${vpnResult.rxPackets} pkts (${vpnResult.rxBytes} B) | ARP probes=${vpnResult.arpRequestsSent}",
+                "17b TX drops: sessionDown=${vpnResult.txDropSessionDown}, ipv6=${vpnResult.txDropIpv6}, other=${vpnResult.txDropOther}, queueFull=${vpnResult.txDropQueueFull}, arpTimeout=${vpnResult.txDropArpTimeout}",
+                "17b RX drops: amsdu=${vpnResult.rxDropAmsdu}, ipv6=${vpnResult.rxDropIpv6}, other=${vpnResult.rxDropOther}, frameErr=${vpnResult.rxDropFrameErrors}",
+                "17b Errors: rx=${vpnResult.rxErrors}, tx=${vpnResult.txErrors}",
+                "17b Android VPN network: connected=${vpnResult.androidVpnConnected}, validated=${vpnResult.androidVpnValidated} (${vpnResult.androidVpnStatus})",
+                "17b Cleanup: tunClosedFirst=${vpnResult.tunClosedFirst} | sessionClean=${vpnResult.sessionCleanDisconnect} | KeysWiped=${vpnResult.keysWiped} | MAC_SYS_CTRL=$macCtrlHex verifiedZero=${vpnResult.macSysCtrlVerifiedZero}",
+            )
+            for (line in vpnLines) {
                 if (outLines.size >= maxLines) break
                 outLines += line
             }

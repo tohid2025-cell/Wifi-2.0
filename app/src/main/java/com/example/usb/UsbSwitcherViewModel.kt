@@ -368,7 +368,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         appendLog(
             LogLevel.INFO,
             "USB Switcher v${BuildConfig.VERSION_NAME} initialized (no root)",
-            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only) | Step 13: Active scan (1 probe/ch) | Step 14: Open Auth + Assoc (\"Tawhid\") | Step 15a: WPA2 crypto | Step 15b: WPA2 M1-M3 | Step 15c: WPA2 + ARP | Step 16a: DHCP Discover/Offer | Step 16b+16c: DHCP Lease + Ping",
+            "Step 1: 148F:2878->148F:7601 | Step 2: Registers | Step 3: Firmware load | Step 4: EEPROM / MAC | Step 5: MCU command | Step 6: MAC init | Step 7: BBP + WCID | Step 8: BBP init | Step 9: RF init | Step 10: Calibration | Step 11: RXDC Cal | Step 12: Passive scan (RX-only) | Step 13: Active scan (1 probe/ch) | Step 14: Open Auth + Assoc (\"Tawhid\") | Step 15a: WPA2 crypto | Step 15b: WPA2 M1-M3 | Step 15c: WPA2 + ARP | Step 16a: DHCP Discover/Offer | Step 16b+16c: DHCP Lease + Ping | Step 17a: Persistent Session | Step 17b: VPN Bridge",
         )
         if (!_uiState.value.isUsbHostSupported) {
             appendLog(
@@ -426,7 +426,46 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             mt7601uSessionResult = res,
                             sessionRestoreFailed = !res.macSysCtrlVerifiedZero,
                             sessionStatusNote = "${res.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(res.macSysCtrlFinal)} · ${res.elapsedMs / 1000L}s",
-                            phase = SwitchPhase.SessionCompleted(current.targetWifiDevice, res),
+                            phase = if (Mt7601uVpnController.isActive()) current.phase else SwitchPhase.SessionCompleted(current.targetWifiDevice, res),
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            Mt7601uVpnController.snapshot.collect { vSnap ->
+                _uiState.update { current ->
+                    val wifiDev = current.targetWifiDevice
+                    val nextPhase = when (vSnap.state) {
+                        VpnBridgeState.STARTING,
+                        VpnBridgeState.ACTIVE,
+                        VpnBridgeState.FAIL_CLOSED,
+                        VpnBridgeState.STOPPING ->
+                            if (wifiDev != null) SwitchPhase.VpnRunning(wifiDev, vSnap.tunAddress) else current.phase
+                        VpnBridgeState.IDLE -> current.phase
+                    }
+                    current.copy(
+                        vpnSnapshot = vSnap,
+                        vpnStatusNote = if (vSnap.state != VpnBridgeState.IDLE) {
+                            vSnap.statusText
+                        } else {
+                            current.vpnStatusNote
+                        },
+                        phase = nextPhase,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            Mt7601uVpnController.lastResult.collect { vRes ->
+                if (vRes != null) {
+                    _uiState.update { current ->
+                        current.copy(
+                            mt7601uVpnResult = vRes,
+                            vpnStatusNote = vRes.summaryHeadline,
+                            phase = SwitchPhase.VpnCompleted(current.targetWifiDevice, vRes),
                         )
                     }
                 }
@@ -519,7 +558,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.phase is SwitchPhase.DhcpPingCompleted ||
                         current.phase is SwitchPhase.SessionConnecting ||
                         current.phase is SwitchPhase.SessionConnected ||
-                        current.phase is SwitchPhase.SessionCompleted
+                        current.phase is SwitchPhase.SessionCompleted ||
+                        current.phase is SwitchPhase.VpnRunning ||
+                        current.phase is SwitchPhase.VpnCompleted
                     ) -> current.phase
                 wifiTarget != null -> SwitchPhase.SwitchedToWifi(wifiTarget)
                 current.phase is SwitchPhase.SwitchedToWifi ||
@@ -3397,6 +3438,51 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    // ==================== STEP 17b: ANDROID VPNSERVICE RAW IPV4 BRIDGE ====================
+
+    fun startVpn() {
+        val currentState = _uiState.value
+        if (Mt7601uVpnController.isActive() || currentState.vpnSnapshot.state != VpnBridgeState.IDLE) {
+            appendLog(LogLevel.WARN, "Step 17b VPN is already active.")
+            return
+        }
+        val linkInfo = Mt7601uSessionController.currentVpnLinkInfo()
+        if (currentState.sessionSnapshot.state != SessionConnectionState.CONNECTED ||
+            linkInfo == null ||
+            !Mt7601uSessionController.isDataPathReady()
+        ) {
+            val msg = "Connect Step 17a session first (waiting for CONNECTED state with DHCP lease)."
+            _uiState.update { it.copy(vpnStatusNote = msg) }
+            appendLog(LogLevel.WARN, "Step 17b blocked: Step 17a not connected", msg)
+            return
+        }
+
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 17b: Starting VPN raw IPv4 bridge (MTU=${Mt7601uVpnPackets.TUN_MTU}, 10-min cap)",
+            null,
+        )
+        Mt7601uVpnController.startVpn(
+            context = appContext,
+            config = Mt7601uVpnController.PendingVpnConfig(
+                log = ::appendCompactDirect,
+                fullLog = ::appendFullOnly,
+            ),
+        )
+    }
+
+    fun stopVpn() {
+        if (!Mt7601uVpnController.isActive() && _uiState.value.vpnSnapshot.state == VpnBridgeState.IDLE) {
+            return
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 17b: Stop VPN requested by user (closing TUN first, then 17a clean disconnect)",
+            null,
+        )
+        Mt7601uVpnController.stopVpn(appContext, "User Stop VPN")
+    }
+
     private fun executeFirmwareUpload(
         manager: UsbManager,
         device: UsbDevice,
@@ -5115,6 +5201,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             dhcpResult = snapshot.mt7601uDhcpResult,
             dhcpPingResult = snapshot.mt7601uDhcpPingResult,
             sessionResult = snapshot.mt7601uSessionResult,
+            vpnResult = snapshot.mt7601uVpnResult,
         )
     }
 

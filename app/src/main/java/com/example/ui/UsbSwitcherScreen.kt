@@ -125,6 +125,7 @@ import com.example.usb.SwitchPhase
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.UsbTargetConstants
+import com.example.usb.VpnBridgeState
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -176,6 +177,8 @@ fun UsbSwitcherScreen(
     onRunDhcpPing: () -> Unit,
     onConnectSession: () -> Unit,
     onDisconnectSession: () -> Unit,
+    onStartVpn: () -> Unit,
+    onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
@@ -416,6 +419,8 @@ fun UsbSwitcherScreen(
                             onRunDhcpPing = onRunDhcpPing,
                             onConnectSession = onConnectSession,
                             onDisconnectSession = onDisconnectSession,
+                            onStartVpn = onStartVpn,
+                            onStopVpn = onStopVpn,
                             onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -504,6 +509,8 @@ fun UsbSwitcherScreen(
                             onRunDhcpPing = onRunDhcpPing,
                             onConnectSession = onConnectSession,
                             onDisconnectSession = onDisconnectSession,
+                            onStartVpn = onStartVpn,
+                            onStopVpn = onStopVpn,
                             onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
@@ -583,6 +590,8 @@ private fun ControlPaneContent(
     onRunDhcpPing: () -> Unit,
     onConnectSession: () -> Unit,
     onDisconnectSession: () -> Unit,
+    onStartVpn: () -> Unit,
+    onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
@@ -808,6 +817,12 @@ private fun ControlPaneContent(
         onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
     )
 
+    Mt7601uVpnCard(
+        state = state,
+        onStartVpn = onStartVpn,
+        onStopVpn = onStopVpn,
+    )
+
     AnimatedVisibility(visible = state.showAlternateComposer && state.targetWifiDevice == null) {
         AlternateMessageComposer(
             state = state,
@@ -902,11 +917,14 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         state.phase is SwitchPhase.SessionConnecting ||
         state.sessionSnapshot.state == SessionConnectionState.CONNECTING ||
         state.sessionSnapshot.state == SessionConnectionState.RECONNECTING ||
-        state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING
+        state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING ||
+        state.vpnSnapshot.state == VpnBridgeState.STARTING ||
+        state.vpnSnapshot.state == VpnBridgeState.STOPPING
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            state.phase is SwitchPhase.Failed -> MaterialTheme.colorScheme.error
+            state.phase is SwitchPhase.Failed || state.vpnSnapshot.state == VpnBridgeState.FAIL_CLOSED ->
+                MaterialTheme.colorScheme.error
             wifiDevice != null -> MaterialTheme.colorScheme.tertiary
             massDevice != null -> MaterialTheme.colorScheme.secondary
             else -> MaterialTheme.colorScheme.outline
@@ -944,6 +962,15 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
                     )
                     Text(
                         text = when {
+                            state.vpnSnapshot.state == VpnBridgeState.STOPPING ->
+                                "Stopping Step 17b VPN & Session..."
+                            state.vpnSnapshot.state == VpnBridgeState.FAIL_CLOSED ->
+                                "VPN Fail-Closed (17a Down · Dropping TX)"
+                            state.vpnSnapshot.state == VpnBridgeState.ACTIVE ->
+                                "VPN Active (${state.vpnSnapshot.tunAddress ?: "TUN"} · TX=${state.vpnSnapshot.txPackets}p RX=${state.vpnSnapshot.rxPackets}p)"
+                            state.vpnSnapshot.state == VpnBridgeState.STARTING ->
+                                "Starting Step 17b VPN..."
+                            state.phase is SwitchPhase.VpnCompleted -> state.phase.result.summaryHeadline
                             state.sessionSnapshot.state == SessionConnectionState.DISCONNECTING ->
                                 "Disconnecting Step 17a Session..."
                             state.sessionSnapshot.state == SessionConnectionState.CONNECTED ->

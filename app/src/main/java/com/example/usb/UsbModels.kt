@@ -616,6 +616,7 @@ data class Mt7601uSessionSnapshot(
     val apBssid: String? = null,
     val channel: Int? = null,
     val leasedIp: String? = null,
+    val subnetMask: String? = null,
     val routerIp: String? = null,
     val dnsServers: String? = null,
     val currentTxRateMbps: Int? = null,
@@ -677,6 +678,80 @@ data class Mt7601uSessionResult(
     val disconnectedReason: String,
     val elapsedMs: Long,
     val summaryHeadline: String,
+    val failed: Boolean = false,
+    val failureReason: String? = null,
+)
+
+enum class VpnBridgeState {
+    IDLE,
+    STARTING,
+    ACTIVE,
+    FAIL_CLOSED,
+    STOPPING,
+}
+
+data class Mt7601uVpnSnapshot(
+    val state: VpnBridgeState = VpnBridgeState.IDLE,
+    val statusText: String = "Idle",
+    val tunAddress: String? = null,
+    val prefixLength: Int? = null,
+    val mtu: Int = 1400,
+    val txPackets: Long = 0L,
+    val txBytes: Long = 0L,
+    val rxPackets: Long = 0L,
+    val rxBytes: Long = 0L,
+    val txDropSessionDown: Long = 0L,
+    val txDropIpv6: Long = 0L,
+    val txDropOther: Long = 0L,
+    val txDropQueueFull: Long = 0L,
+    val txDropArpTimeout: Long = 0L,
+    val txErrors: Long = 0L,
+    val rxDropAmsdu: Long = 0L,
+    val rxDropIpv6: Long = 0L,
+    val rxDropOther: Long = 0L,
+    val rxErrors: Long = 0L,
+    val arpCacheEntries: Int = 0,
+    val arpRequestsSent: Long = 0L,
+    val uptimeSec: Long = 0L,
+    val androidVpnConnected: Boolean = false,
+    val androidVpnValidated: Boolean = false,
+    val androidVpnCapabilitiesSummary: String = "not started",
+    val tunOpen: Boolean = false,
+)
+
+data class Mt7601uVpnResult(
+    val vpnStarted: Boolean,
+    val summaryHeadline: String,
+    val tunAddress: String?,
+    val prefixLength: Int?,
+    val mtu: Int,
+    val txPackets: Long,
+    val txBytes: Long,
+    val rxPackets: Long,
+    val rxBytes: Long,
+    val txDropSessionDown: Long,
+    val txDropIpv6: Long,
+    val txDropOther: Long,
+    val txDropQueueFull: Long,
+    val txDropArpTimeout: Long,
+    val txErrors: Long,
+    val rxDropAmsdu: Long,
+    val rxDropIpv6: Long,
+    val rxDropOther: Long,
+    val rxDropFrameErrors: Long,
+    val rxErrors: Long,
+    val arpRequestsSent: Long,
+    val sessionUptimeSec: Long,
+    val vpnUptimeSec: Long,
+    val androidVpnConnected: Boolean,
+    val androidVpnValidated: Boolean,
+    val androidVpnStatus: String,
+    val tunClosedFirst: Boolean,
+    val sessionCleanDisconnect: Boolean,
+    val keysWiped: Boolean,
+    val macSysCtrlFinal: Int,
+    val macSysCtrlVerifiedZero: Boolean,
+    val stopReason: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
 )
@@ -782,6 +857,14 @@ sealed interface SwitchPhase {
     data class SessionCompleted(
         val device: UsbDeviceSummary?,
         val result: Mt7601uSessionResult,
+    ) : SwitchPhase
+    data class VpnRunning(
+        val device: UsbDeviceSummary,
+        val tunAddress: String?,
+    ) : SwitchPhase
+    data class VpnCompleted(
+        val device: UsbDeviceSummary?,
+        val result: Mt7601uVpnResult,
     ) : SwitchPhase
     data class Failed(val message: String, val detail: String? = null) : SwitchPhase
 }
@@ -907,6 +990,9 @@ data class UsbSwitcherUiState(
     val mt7601uSessionResult: Mt7601uSessionResult? = null,
     val sessionStatusNote: String? = null,
     val sessionRestoreFailed: Boolean = false,
+    val vpnSnapshot: Mt7601uVpnSnapshot = Mt7601uVpnSnapshot(),
+    val mt7601uVpnResult: Mt7601uVpnResult? = null,
+    val vpnStatusNote: String? = null,
     val savePassphraseEncrypted: Boolean = false,
     val hasSavedEncryptedPassphrase: Boolean = false,
     val runAllState: RunAllState = RunAllState(),

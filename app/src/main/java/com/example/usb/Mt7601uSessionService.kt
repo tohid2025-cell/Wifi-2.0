@@ -56,15 +56,60 @@ object Mt7601uSessionController {
     private var pendingConfig: PendingLaunchConfig? = null
     @Volatile
     private var activeEngine: Mt7601uSessionEngine? = null
+    @Volatile
+    private var lastVpnTelemetry: Mt7601uSessionEngine.VpnSessionTelemetry? = null
+    @Volatile
+    private var pendingResultWaiter: kotlinx.coroutines.CompletableDeferred<Mt7601uSessionResult>? = null
 
     fun isActive(): Boolean {
         val st = _snapshot.value.state
         return st != SessionConnectionState.IDLE
     }
 
+    fun isDataPathReady(): Boolean = activeEngine?.isDataPathReady() == true
+
+    fun currentVpnLinkInfo(): Mt7601uSessionEngine.VpnSessionLinkInfo? =
+        activeEngine?.currentVpnLinkInfo()
+
+    fun currentVpnTelemetry(): Mt7601uSessionEngine.VpnSessionTelemetry? =
+        activeEngine?.currentVpnTelemetry() ?: lastVpnTelemetry
+
+    fun setVpnBridgeListener(listener: Mt7601uSessionEngine.VpnBridgeListener?) {
+        activeEngine?.setVpnBridgeListener(listener)
+    }
+
+    fun setVpnHardCapDeadline(deadlineMs: Long?) {
+        activeEngine?.setVpnHardCapDeadline(deadlineMs)
+    }
+
+    fun transmitProtectedVpnMpdu(mpdu: ByteArray): Boolean =
+        activeEngine?.transmitProtectedVpnMpdu(mpdu) ?: false
+
+    fun sendVpnArpProbe(targetIpBytes: ByteArray): Boolean =
+        activeEngine?.sendVpnArpProbe(targetIpBytes) ?: false
+
+    suspend fun requestDisconnectAndAwaitResult(
+        context: Context,
+        reason: String,
+        timeoutMs: Long = 8_000L,
+    ): Mt7601uSessionResult? {
+        if (activeEngine == null && _snapshot.value.state == SessionConnectionState.IDLE) {
+            return _lastResult.value
+        }
+        val deferred = kotlinx.coroutines.CompletableDeferred<Mt7601uSessionResult>()
+        pendingResultWaiter = deferred
+        requestDisconnect(context, reason, detached = false)
+        val res = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (pendingResultWaiter === deferred) {
+            pendingResultWaiter = null
+        }
+        return res ?: _lastResult.value
+    }
+
     fun startSession(context: Context, config: PendingLaunchConfig) {
         pendingConfig?.zeroPassphrase()
         pendingConfig = config
+        lastVpnTelemetry = null
         _snapshot.value = Mt7601uSessionSnapshot(
             state = SessionConnectionState.CONNECTING,
             statusText = "Starting foreground session...",
@@ -105,6 +150,11 @@ object Mt7601uSessionController {
     }
 
     internal fun attachEngine(engine: Mt7601uSessionEngine?) {
+        if (engine == null) {
+            activeEngine?.let { lastVpnTelemetry = it.currentVpnTelemetry() }
+        } else {
+            lastVpnTelemetry = null
+        }
         activeEngine = engine
     }
 
@@ -113,7 +163,9 @@ object Mt7601uSessionController {
     }
 
     internal fun publishResult(result: Mt7601uSessionResult) {
+        activeEngine?.let { lastVpnTelemetry = it.currentVpnTelemetry() }
         _lastResult.value = result
+        pendingResultWaiter?.complete(result)
     }
 
     fun clearResult() {

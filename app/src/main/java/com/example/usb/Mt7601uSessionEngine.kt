@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +74,38 @@ class Mt7601uSessionEngine(
         }
     }
 
+    data class VpnSessionLinkInfo(
+        val ssid: String,
+        val leasedIpBytes: ByteArray,
+        val leasedIpStr: String,
+        val subnetMaskBytes: ByteArray?,
+        val subnetMaskStr: String?,
+        val routerIpBytes: ByteArray?,
+        val routerMacBytes: ByteArray,
+        val dnsServers: List<String>,
+        val apBssidBytes: ByteArray,
+        val chipMacBytes: ByteArray,
+        val connected: Boolean,
+    )
+
+    data class VpnSessionTelemetry(
+        val rxDropAmsdu: Long,
+        val rxDropIpv6: Long,
+        val rxDropOtherProto: Long,
+        val rxDropBadIpv4: Long,
+        val rxDropNotDecrypted: Long,
+        val rxDropEchoedMulticast: Long,
+        val rxFrameErrors: Long,
+        val txUsbErrors: Long,
+        val sessionUptimeSec: Long,
+    )
+
+    interface VpnBridgeListener {
+        fun onIpv4PacketFromDongle(rawIpv4Packet: ByteArray)
+        fun onArpLearned(ipBytes: ByteArray, macBytes: ByteArray)
+        fun onLinkStateChanged(connected: Boolean)
+    }
+
     private class SessionFailException(
         val stage: String,
         val detail: String,
@@ -107,6 +140,13 @@ class Mt7601uSessionEngine(
     private val rng = SecureRandom()
     private val sessionStartMs = System.currentTimeMillis()
     private val hardStopDeadlineMs = sessionStartMs + HARD_SESSION_CAP_MS
+    @Volatile
+    private var vpnHardStopDeadlineMs: Long? = null
+
+    private fun effectiveDeadlineMs(): Long = vpnHardStopDeadlineMs ?: hardStopDeadlineMs
+
+    private fun capReachedReason(): String =
+        if (vpnHardStopDeadlineMs != null) "10-minute VPN cap reached" else "5-minute hard cap reached"
 
     private val disconnectRequested = AtomicBoolean(false)
     @Volatile
@@ -198,6 +238,17 @@ class Mt7601uSessionEngine(
     private val rxMalformedDrops = AtomicInteger(0)
     private val rxUsbErrors = AtomicInteger(0)
 
+    // Step 17b VPN bridge listeners and drop/error counters
+    @Volatile
+    private var vpnListener: VpnBridgeListener? = null
+    private val vpnRxDropAmsdu = AtomicLong(0L)
+    private val vpnRxDropIpv6 = AtomicLong(0L)
+    private val vpnRxDropOther = AtomicLong(0L)
+    private val vpnRxDropBadIpv4 = AtomicLong(0L)
+    private val vpnRxDropNotDecrypted = AtomicLong(0L)
+    private val vpnRxDropEchoedMulticast = AtomicLong(0L)
+    private val vpnTxUsbErrors = AtomicLong(0L)
+
     // Probe metrics collected once connected
     private var initialProbesRan = false
     private var routerPingSent = 0
@@ -240,12 +291,89 @@ class Mt7601uSessionEngine(
     @Volatile
     private var pendingDnsKey: Pair<Int, Int>? = null
 
+    fun setVpnBridgeListener(listener: VpnBridgeListener?) {
+        vpnListener = listener
+    }
+
+    fun setVpnHardCapDeadline(deadlineMs: Long?) {
+        vpnHardStopDeadlineMs = deadlineMs
+    }
+
+    fun isDataPathReady(): Boolean =
+        !disconnectRequested.get() &&
+            !deviceDetached &&
+            associated &&
+            ptkInstalled &&
+            rxLoopRunning &&
+            pendingDeauthReason == null &&
+            currentAp != null &&
+            leasedIpBytes != null &&
+            routerMacBytes != null
+
+    fun currentVpnLinkInfo(): VpnSessionLinkInfo? {
+        val ap = currentAp ?: return null
+        val ipBytes = leasedIpBytes ?: return null
+        val ipStr = leasedIpStr ?: return null
+        val rtrMac = routerMacBytes ?: return null
+        if (!::txPowerCfg.isInitialized) return null
+        return VpnSessionLinkInfo(
+            ssid = ap.ssid,
+            leasedIpBytes = ipBytes.copyOf(),
+            leasedIpStr = ipStr,
+            subnetMaskBytes = subnetMaskBytes?.copyOf(),
+            subnetMaskStr = subnetMaskStr,
+            routerIpBytes = routerIpBytes?.copyOf(),
+            routerMacBytes = rtrMac.copyOf(),
+            dnsServers = dnsServersList.toList(),
+            apBssidBytes = ap.bssidBytes.copyOf(),
+            chipMacBytes = txPowerCfg.chipMac.copyOf(),
+            connected = isDataPathReady(),
+        )
+    }
+
+    fun currentVpnTelemetry(): VpnSessionTelemetry = VpnSessionTelemetry(
+        rxDropAmsdu = vpnRxDropAmsdu.get(),
+        rxDropIpv6 = vpnRxDropIpv6.get(),
+        rxDropOtherProto = vpnRxDropOther.get(),
+        rxDropBadIpv4 = vpnRxDropBadIpv4.get(),
+        rxDropNotDecrypted = vpnRxDropNotDecrypted.get(),
+        rxDropEchoedMulticast = vpnRxDropEchoedMulticast.get(),
+        rxFrameErrors = (rxCrcErrors.get() + rxIcvErrors.get() + rxMicErrors.get() + rxMalformedDrops.get() + rxUsbErrors.get()).toLong(),
+        txUsbErrors = vpnTxUsbErrors.get(),
+        sessionUptimeSec = computeUptimeSeconds(),
+    )
+
+    fun transmitProtectedVpnMpdu(mpdu: ByteArray): Boolean {
+        if (!isDataPathReady()) return false
+        val pkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
+            mpdu = mpdu,
+            wcid = Mt7601uWpa2Connector.STA_WCID,
+            pktId = nextPktId(),
+            rateCtl = rateController.currentRateCtl(),
+        )
+        return sendBulkTxAndUpdateRate(pkt, settleDelayMs = 2L)
+    }
+
+    fun sendVpnArpProbe(targetIpBytes: ByteArray): Boolean {
+        val ap = currentAp ?: return false
+        val ourIp = leasedIpBytes ?: return false
+        if (!isDataPathReady() || targetIpBytes.size != 4 || !::txPowerCfg.isInitialized) return false
+        val arpMpdu = Mt7601uWpa2CompleteFrames.buildProtectedArpProbeMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            targetIpBytes = targetIpBytes,
+            clientIpBytes = ourIp,
+        )
+        return transmitProtectedVpnMpdu(arpMpdu)
+    }
+
     fun requestDisconnect(reason: String, detached: Boolean = false) {
         if (detached) deviceDetached = true
         if (disconnectRequested.compareAndSet(false, true)) {
             disconnectReason = reason
         }
         rxLoopRunning = false
+        vpnListener?.onLinkStateChanged(false)
     }
 
     suspend fun run(): Mt7601uSessionResult {
@@ -394,7 +522,7 @@ class Mt7601uSessionEngine(
     }
 
     private suspend fun runSessionLifecycleLoop() {
-        while (!disconnectRequested.get() && System.currentTimeMillis() < hardStopDeadlineMs) {
+        while (!disconnectRequested.get() && System.currentTimeMillis() < effectiveDeadlineMs()) {
             val attemptIdx = reconnectCount.get()
             if (attemptIdx > 0) {
                 emitBoth(LogLevel.WARN, "Step 17a: Reconnecting (attempt #$attemptIdx)...", null)
@@ -404,12 +532,12 @@ class Mt7601uSessionEngine(
             }
 
             establishAssociationAndLease()
-            if (disconnectRequested.get() || System.currentTimeMillis() >= hardStopDeadlineMs) break
+            if (disconnectRequested.get() || System.currentTimeMillis() >= effectiveDeadlineMs()) break
 
             val dropReason = maintainConnectedSession()
             if (disconnectRequested.get()) break
-            if (System.currentTimeMillis() >= hardStopDeadlineMs) {
-                disconnectReason = "5-minute hard cap reached"
+            if (System.currentTimeMillis() >= effectiveDeadlineMs()) {
+                disconnectReason = capReachedReason()
                 disconnectRequested.set(true)
                 break
             }
@@ -419,8 +547,8 @@ class Mt7601uSessionEngine(
             teardownLinkForReconnect()
             delay(500L)
         }
-        if (System.currentTimeMillis() >= hardStopDeadlineMs && !disconnectRequested.get()) {
-            disconnectReason = "5-minute hard cap reached"
+        if (System.currentTimeMillis() >= effectiveDeadlineMs() && !disconnectRequested.get()) {
+            disconnectReason = capReachedReason()
         }
     }
 
@@ -460,6 +588,7 @@ class Mt7601uSessionEngine(
             SessionConnectionState.CONNECTED,
             "Connected ${leasedIpStr ?: ""} · ${rateController.currentMbps()} Mbps",
         )
+        vpnListener?.onLinkStateChanged(true)
     }
 
     private suspend fun maintainConnectedSession(): String {
@@ -474,7 +603,7 @@ class Mt7601uSessionEngine(
             var lastKeepaliveMs = System.currentTimeMillis()
             var lastSnapshotMs = 0L
 
-            while (!disconnectRequested.get() && System.currentTimeMillis() < hardStopDeadlineMs) {
+            while (!disconnectRequested.get() && System.currentTimeMillis() < effectiveDeadlineMs()) {
                 pendingDeauthReason?.let { reason ->
                     return "AP Deauth/Disassoc reason=$reason"
                 }
@@ -578,7 +707,7 @@ class Mt7601uSessionEngine(
         val dstIpStr = Mt7601uWpa2CompleteFrames.formatIpv4(dstIp)
 
         for (seq in 1..PING_COUNT_17A) {
-            if (disconnectRequested.get() || pendingDeauthReason != null || System.currentTimeMillis() >= hardStopDeadlineMs) break
+            if (disconnectRequested.get() || pendingDeauthReason != null || System.currentTimeMillis() >= effectiveDeadlineMs()) break
             val curSeq = icmpSeqCounter.getAndIncrement() and 0xFFFF
             val deferred = CompletableDeferred<Mt7601uSessionFrames.IncomingIcmpEchoReply>()
             pendingIcmpKey = Triple(dstIpStr, icmpId and 0xFFFF, curSeq)
@@ -927,22 +1056,28 @@ class Mt7601uSessionEngine(
         return sendBulkTxAndUpdateRate(pkt)
     }
 
-    private fun sendBulkTxAndUpdateRate(pkt: ByteArray): Boolean {
+    private fun sendBulkTxAndUpdateRate(pkt: ByteArray, settleDelayMs: Long = 10L): Boolean {
         if (disconnectRequested.get()) return false
         val future = txExecutor.submit<Boolean> {
             val ret = stepConn.bulkTransfer(epTxMgmt, pkt, pkt.size, Mt7601uWpa2Connector.TX_BULK_TIMEOUT_MS)
             if (ret != pkt.size) {
+                vpnTxUsbErrors.incrementAndGet()
                 fullLog(LogLevel.WARN, "Step 17a TX EP 0x%02X returned $ret/${pkt.size}".format(epTxMgmt.address), null)
                 false
             } else {
-                Thread.sleep(10L)
+                if (settleDelayMs > 0L) {
+                    Thread.sleep(settleDelayMs)
+                }
                 synchronized(ctrlLock) {
                     drainTxStatLocked("data")
                 }
                 true
             }
         }
-        return runCatching { future.get(3500L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        return runCatching { future.get(3500L, TimeUnit.MILLISECONDS) }.getOrElse {
+            vpnTxUsbErrors.incrementAndGet()
+            false
+        }
     }
 
     private fun startRxThread() {
@@ -975,7 +1110,22 @@ class Mt7601uSessionEngine(
                     if (parsed.groupEncryptedDecryptOk > 0) {
                         groupFramesDecryptedOk.addAndGet(parsed.groupEncryptedDecryptOk)
                     }
-                    dispatchRxEvents(parsed.events)
+                    if (parsed.amsduDrops > 0) vpnRxDropAmsdu.addAndGet(parsed.amsduDrops.toLong())
+                    if (parsed.ipv6Drops > 0) vpnRxDropIpv6.addAndGet(parsed.ipv6Drops.toLong())
+                    if (parsed.otherProtoDrops > 0) vpnRxDropOther.addAndGet(parsed.otherProtoDrops.toLong())
+                    if (parsed.badIpv4Drops > 0) vpnRxDropBadIpv4.addAndGet(parsed.badIpv4Drops.toLong())
+                    if (parsed.notDecryptedDrops > 0) vpnRxDropNotDecrypted.addAndGet(parsed.notDecryptedDrops.toLong())
+                    if (parsed.echoedMulticastDrops > 0) vpnRxDropEchoedMulticast.addAndGet(parsed.echoedMulticastDrops.toLong())
+
+                    val consumedEvents = dispatchRxEvents(parsed.events)
+                    val listener = vpnListener
+                    if (listener != null) {
+                        for (cand in parsed.tunIpv4Packets) {
+                            if (cand.matchedEvent == null || !consumedEvents.contains(cand.matchedEvent)) {
+                                listener.onIpv4PacketFromDongle(cand.rawPacket)
+                            }
+                        }
+                    }
                 } else if (ret < 0) {
                     // Normal idle timeout waits ~RX_BULK_TIMEOUT_MS; immediate failures indicate USB error
                     if (callMs < RX_BULK_TIMEOUT_MS / 2) {
@@ -984,6 +1134,7 @@ class Mt7601uSessionEngine(
                         fullLog(LogLevel.WARN, "Step 17a RX EP 0x84 error #$errTotal ret=$ret (${callMs}ms)", null)
                         if (consecutiveFastErrors >= 10) {
                             rxLoopRunning = false
+                            vpnListener?.onLinkStateChanged(false)
                             break
                         }
                         Thread.sleep(20L)
@@ -996,17 +1147,22 @@ class Mt7601uSessionEngine(
         thread.start()
     }
 
-    private fun dispatchRxEvents(events: List<Mt7601uSessionFrames.SessionRxEvent>) {
+    private fun dispatchRxEvents(events: List<Mt7601uSessionFrames.SessionRxEvent>): Set<Mt7601uSessionFrames.SessionRxEvent> {
+        val consumed = HashSet<Mt7601uSessionFrames.SessionRxEvent>()
         for (ev in events) {
             when (ev) {
                 is Mt7601uSessionFrames.SessionRxEvent.DeauthOrDisassoc -> {
                     pendingDeauthReason = ev.reason
+                    vpnListener?.onLinkStateChanged(false)
                 }
-                is Mt7601uSessionFrames.SessionRxEvent.GroupM1,
-                is Mt7601uSessionFrames.SessionRxEvent.ArpRequestForUs -> {
-                    if (rxAsyncQueue.trySend(ev).isFailure && ev is Mt7601uSessionFrames.SessionRxEvent.GroupM1) {
+                is Mt7601uSessionFrames.SessionRxEvent.GroupM1 -> {
+                    if (rxAsyncQueue.trySend(ev).isFailure) {
                         ev.eapol.zeroSensitive()
                     }
+                }
+                is Mt7601uSessionFrames.SessionRxEvent.ArpRequestForUs -> {
+                    vpnListener?.onArpLearned(ev.req.senderIp, ev.req.senderMac)
+                    rxAsyncQueue.trySend(ev)
                 }
                 is Mt7601uSessionFrames.SessionRxEvent.DhcpOffer -> {
                     if (ev.offer.xid == pendingDhcpOfferXid) {
@@ -1019,6 +1175,9 @@ class Mt7601uSessionEngine(
                     }
                 }
                 is Mt7601uSessionFrames.SessionRxEvent.ArpReply -> {
+                    Mt7601uWpa2CompleteFrames.parseIpv4Address(ev.match.senderIp)?.let { senderIpBytes ->
+                        vpnListener?.onArpLearned(senderIpBytes, ev.match.routerMac)
+                    }
                     if (ev.match.senderIp == pendingArpTargetIp) {
                         pendingArpWaiter?.complete(ev.match)
                     }
@@ -1028,19 +1187,25 @@ class Mt7601uSessionEngine(
                     if (key != null &&
                         ev.reply.srcIp == key.first &&
                         ev.reply.id == key.second &&
-                        ev.reply.seq == key.third
+                        ev.reply.seq == key.third &&
+                        pendingIcmpWaiter?.complete(ev.reply) == true
                     ) {
-                        pendingIcmpWaiter?.complete(ev.reply)
+                        consumed += ev
                     }
                 }
                 is Mt7601uSessionFrames.SessionRxEvent.DnsResponse -> {
                     val key = pendingDnsKey
-                    if (key != null && ev.reply.txId == key.first && ev.reply.dstPort == key.second) {
-                        pendingDnsWaiter?.complete(ev.reply)
+                    if (key != null &&
+                        ev.reply.txId == key.first &&
+                        ev.reply.dstPort == key.second &&
+                        pendingDnsWaiter?.complete(ev.reply) == true
+                    ) {
+                        consumed += ev
                     }
                 }
             }
         }
+        return consumed
     }
 
     private fun stopRxThreadAndDrain() {
@@ -1362,6 +1527,7 @@ class Mt7601uSessionEngine(
     }
 
     private fun teardownLinkForReconnect() {
+        vpnListener?.onLinkStateChanged(false)
         stopRxThreadAndDrain()
         bestEffortDeauth()
         synchronized(ctrlLock) {
@@ -1378,6 +1544,7 @@ class Mt7601uSessionEngine(
     }
 
     private fun performHardwareCleanup() {
+        vpnListener?.onLinkStateChanged(false)
         if (!::stepConn.isInitialized) return
         if (!deviceDetached) {
             bestEffortDhcpRelease()
@@ -1815,6 +1982,7 @@ class Mt7601uSessionEngine(
                 apBssid = currentAp?.bssidString,
                 channel = currentAp?.channel,
                 leasedIp = leasedIpStr,
+                subnetMask = subnetMaskStr,
                 routerIp = routerIpStr,
                 dnsServers = dnsServersList.joinToString(", ").ifEmpty { null },
                 currentTxRateMbps = rateController.currentMbps(),
