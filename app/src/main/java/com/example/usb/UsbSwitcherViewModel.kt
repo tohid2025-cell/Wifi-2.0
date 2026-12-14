@@ -15,6 +15,7 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.hardware.usb.UsbRequest
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -73,12 +74,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var pendingPermissionDeferred: CompletableDeferred<Boolean>? = null
     private var reenumerationTimeoutJob: Job? = null
+    private var quickConnectJob: Job? = null
+    @Volatile
+    private var quickConnectOwnsFlow: Boolean = false
     @Volatile
     private var step1AwaitingSummary: Boolean = false
 
     private val initialRememberPassphrase = PassphraseKeystore.isRememberEnabled(appContext)
+    private val initialVault = if (initialRememberPassphrase) {
+        PassphraseKeystore.loadSavedVault(appContext)
+    } else {
+        PassphraseKeystore.SavedWifiVault()
+    }
+    private val initialSavedSsids = initialVault.credentialsBySsid.keys
+    private val initialTargetSsid = initialVault.lastSsid?.takeIf { it.isNotBlank() }
+        ?: Mt7601uMgmtFrames.TARGET_SSID
     private val initialDecryptedPassphrase = if (initialRememberPassphrase) {
-        PassphraseKeystore.loadDecrypted(appContext).orEmpty()
+        initialVault.credentialsBySsid[initialTargetSsid]
+            ?: PassphraseKeystore.loadDecrypted(appContext).orEmpty()
     } else {
         ""
     }
@@ -89,9 +102,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             isUsbHostSupported = appContext.packageManager.hasSystemFeature(
                 PackageManager.FEATURE_USB_HOST,
             ),
+            openAuthAssocTargetSsid = initialTargetSsid,
             wpa2Passphrase = initialDecryptedPassphrase,
             savePassphraseEncrypted = initialRememberPassphrase,
             hasSavedEncryptedPassphrase = initialHasSavedPassphrase,
+            savedSsids = initialSavedSsids,
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
             firmwareState = FirmwareUiState(
@@ -327,6 +342,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 dhcpPingStatusNote = if (isWifiDetached) null else it.dhcpPingStatusNote,
                                 dhcpPingRestoreFailed = if (isWifiDetached) false else it.dhcpPingRestoreFailed,
                                 sessionRestoreFailed = if (isWifiDetached) false else it.sessionRestoreFailed,
+                                scannedNetworks = if (isWifiDetached) emptyList() else it.scannedNetworks,
+                                selectedNetworkBssid = if (isWifiDetached) null else it.selectedNetworkBssid,
                                 firmwareState = if (isWifiDetached) {
                                     it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
                                 } else {
@@ -415,6 +432,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         phase = nextPhase,
                     )
                 }
+                syncQuickConnectStatusFromControllers()
             }
         }
 
@@ -429,6 +447,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             phase = if (Mt7601uVpnController.isActive()) current.phase else SwitchPhase.SessionCompleted(current.targetWifiDevice, res),
                         )
                     }
+                    syncQuickConnectStatusFromControllers()
                 }
             }
         }
@@ -455,6 +474,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         phase = nextPhase,
                     )
                 }
+                syncQuickConnectStatusFromControllers()
             }
         }
 
@@ -468,6 +488,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             phase = SwitchPhase.VpnCompleted(current.targetWifiDevice, vRes),
                         )
                     }
+                    syncQuickConnectStatusFromControllers()
                 }
             }
         }
@@ -2146,6 +2167,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 isRunningPassiveScan = false,
                                 passiveScanRestoreFailed = false,
                                 mt7601uPassiveScanResult = result,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = result,
+                                    activeResult = it.mt7601uActiveScanResult,
+                                    savedSsids = it.savedSsids,
+                                ),
                                 passiveScanStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
                                 phase = SwitchPhase.PassiveScanCompleted(summary, result),
                             )
@@ -2306,6 +2332,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 isRunningActiveScan = false,
                                 activeScanRestoreFailed = false,
                                 mt7601uActiveScanResult = result,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = it.mt7601uPassiveScanResult,
+                                    activeResult = result,
+                                    savedSsids = it.savedSsids,
+                                ),
                                 activeScanStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
                                 phase = SwitchPhase.ActiveScanCompleted(summary, result),
                             )
@@ -2362,7 +2393,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun updateTargetSsid(ssid: String) {
-        _uiState.update { it.copy(openAuthAssocTargetSsid = ssid) }
+        val current = _uiState.value
+        val trimmed = ssid.trim()
+        val matchedSaved = if (current.savePassphraseEncrypted && trimmed.isNotEmpty()) {
+            PassphraseKeystore.getSavedPassphrase(appContext, trimmed)
+        } else {
+            null
+        }
+        val matchedScanned = current.scannedNetworks.firstOrNull { it.ssid == trimmed }
+        _uiState.update {
+            it.copy(
+                openAuthAssocTargetSsid = ssid,
+                selectedNetworkBssid = matchedScanned?.bssid,
+                selectedNetworkIsSecured = matchedScanned?.isSecured,
+                wpa2Passphrase = matchedSaved ?: if (it.openAuthAssocTargetSsid.trim() != trimmed && it.selectedNetworkBssid != null) "" else it.wpa2Passphrase,
+            )
+        }
     }
 
     fun runOpenAuthAssoc() {
@@ -2548,35 +2594,62 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun updateWpa2Passphrase(passphrase: String) {
         // Memory or AES-GCM AndroidKeyStore only: NEVER log passphrase or its contents
-        val savedNow = if (_uiState.value.savePassphraseEncrypted) {
+        val currentState = _uiState.value
+        val currentSsid = currentState.openAuthAssocTargetSsid.trim()
+        val savedNow = if (currentState.savePassphraseEncrypted) {
             PassphraseKeystore.saveEncrypted(appContext, passphrase)
+            if (currentSsid.isNotEmpty()) {
+                PassphraseKeystore.saveNetworkCredentials(appContext, currentSsid, passphrase)
+            }
             PassphraseKeystore.hasSavedPassphrase(appContext)
         } else {
-            _uiState.value.hasSavedEncryptedPassphrase
+            currentState.hasSavedEncryptedPassphrase
+        }
+        val updatedSavedSsids = if (currentState.savePassphraseEncrypted) {
+            PassphraseKeystore.getSavedSsids(appContext)
+        } else {
+            emptySet()
         }
         _uiState.update {
             it.copy(
                 wpa2Passphrase = passphrase,
                 hasSavedEncryptedPassphrase = savedNow,
+                savedSsids = updatedSavedSsids,
+                scannedNetworks = WifiNetworkListMerger.merge(
+                    passiveResult = it.mt7601uPassiveScanResult,
+                    activeResult = it.mt7601uActiveScanResult,
+                    savedSsids = updatedSavedSsids,
+                ),
             )
         }
     }
 
     fun setSavePassphraseEncrypted(enabled: Boolean) {
         PassphraseKeystore.setRememberEnabled(appContext, enabled)
+        val currentSsid = _uiState.value.openAuthAssocTargetSsid.trim()
         val hasSaved = if (enabled) {
             val currentPass = _uiState.value.wpa2Passphrase
             if (currentPass.isNotEmpty()) {
                 PassphraseKeystore.saveEncrypted(appContext, currentPass)
+                if (currentSsid.isNotEmpty()) {
+                    PassphraseKeystore.saveNetworkCredentials(appContext, currentSsid, currentPass)
+                }
             }
             PassphraseKeystore.hasSavedPassphrase(appContext)
         } else {
             false
         }
+        val updatedSavedSsids = if (enabled) PassphraseKeystore.getSavedSsids(appContext) else emptySet()
         _uiState.update {
             it.copy(
                 savePassphraseEncrypted = enabled,
                 hasSavedEncryptedPassphrase = hasSaved,
+                savedSsids = updatedSavedSsids,
+                scannedNetworks = WifiNetworkListMerger.merge(
+                    passiveResult = it.mt7601uPassiveScanResult,
+                    activeResult = it.mt7601uActiveScanResult,
+                    savedSsids = updatedSavedSsids,
+                ),
             )
         }
     }
@@ -7184,6 +7257,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 isRunningPassiveScan = false,
                                 passiveScanRestoreFailed = false,
                                 mt7601uPassiveScanResult = scanResult,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = scanResult,
+                                    activeResult = st.mt7601uActiveScanResult,
+                                    savedSsids = st.savedSsids,
+                                ),
                                 passiveScanStatusNote = "${scanResult.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(scanResult.macSysCtrlFinal)} · ${scanResult.elapsedMs}ms",
                                 phase = SwitchPhase.PassiveScanCompleted(summary12, scanResult),
                                 runAllState = st.runAllState.copy(
@@ -7294,6 +7372,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 isRunningActiveScan = false,
                                 activeScanRestoreFailed = false,
                                 mt7601uActiveScanResult = activeResult,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = st.mt7601uPassiveScanResult,
+                                    activeResult = activeResult,
+                                    savedSsids = st.savedSsids,
+                                ),
                                 activeScanStatusNote = "${activeResult.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(activeResult.macSysCtrlFinal)} · ${activeResult.elapsedMs}ms",
                                 phase = SwitchPhase.ActiveScanCompleted(summary13, activeResult),
                                 runAllState = st.runAllState.copy(
@@ -8148,6 +8231,1032 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    // ==================== QUICK CONNECT (SCAN, CREDENTIALS, SESSION + VPN) ====================
+
+    fun selectScannedNetwork(network: ScannedWifiNetwork) {
+        val current = _uiState.value
+        val isHidden = network.ssid == "<hidden>"
+        val cleanSsid = if (isHidden) "" else network.ssid
+        val savedPass = if (network.isSecured && current.savePassphraseEncrypted && cleanSsid.isNotEmpty()) {
+            PassphraseKeystore.getSavedPassphrase(appContext, cleanSsid)
+        } else {
+            null
+        }
+        if (current.savePassphraseEncrypted && cleanSsid.isNotEmpty()) {
+            PassphraseKeystore.saveLastSelectedSsid(appContext, cleanSsid)
+        }
+
+        _uiState.update {
+            it.copy(
+                openAuthAssocTargetSsid = cleanSsid,
+                selectedNetworkBssid = network.bssid,
+                selectedNetworkIsSecured = network.isSecured,
+                wpa2Passphrase = if (network.isSecured) savedPass.orEmpty() else "",
+                passwordPromptNetwork = if (network.isSecured && savedPass.isNullOrEmpty()) network else null,
+                quickConnectStatus = if (it.quickConnectStatus is QuickConnectStatus.Failed) {
+                    QuickConnectStatus.Idle
+                } else {
+                    it.quickConnectStatus
+                },
+            )
+        }
+
+        if (!network.isSecured && !isHidden) {
+            connectFullSequence()
+        }
+    }
+
+    fun openPasswordPromptForSelected() {
+        val current = _uiState.value
+        val matched = current.scannedNetworks.firstOrNull {
+            (current.selectedNetworkBssid != null && it.bssid == current.selectedNetworkBssid) ||
+                it.ssid == current.openAuthAssocTargetSsid.trim()
+        } ?: ScannedWifiNetwork(
+            ssid = current.openAuthAssocTargetSsid.trim(),
+            bssid = current.selectedNetworkBssid ?: "",
+            channel = 1,
+            rssiDbm = -50,
+            isSecured = current.selectedNetworkIsSecured ?: true,
+            hasSavedPassword = current.savedSsids.contains(current.openAuthAssocTargetSsid.trim()),
+        )
+        _uiState.update { it.copy(passwordPromptNetwork = matched) }
+    }
+
+    fun dismissPasswordPrompt() {
+        _uiState.update { it.copy(passwordPromptNetwork = null) }
+    }
+
+    fun submitPasswordPrompt(
+        ssid: String,
+        passphrase: String,
+        remember: Boolean,
+        autoConnect: Boolean = true,
+    ) {
+        val cleanSsid = ssid.trim()
+        PassphraseKeystore.setRememberEnabled(appContext, remember)
+        val hasSaved = if (remember && passphrase.isNotEmpty()) {
+            PassphraseKeystore.saveEncrypted(appContext, passphrase)
+            if (cleanSsid.isNotEmpty()) {
+                PassphraseKeystore.saveNetworkCredentials(appContext, cleanSsid, passphrase)
+            }
+            PassphraseKeystore.hasSavedPassphrase(appContext)
+        } else {
+            false
+        }
+        val updatedSavedSsids = if (remember) PassphraseKeystore.getSavedSsids(appContext) else emptySet()
+        _uiState.update {
+            it.copy(
+                openAuthAssocTargetSsid = cleanSsid,
+                wpa2Passphrase = passphrase,
+                savePassphraseEncrypted = remember,
+                hasSavedEncryptedPassphrase = hasSaved,
+                savedSsids = updatedSavedSsids,
+                selectedNetworkIsSecured = true,
+                passwordPromptNetwork = null,
+                scannedNetworks = WifiNetworkListMerger.merge(
+                    passiveResult = it.mt7601uPassiveScanResult,
+                    activeResult = it.mt7601uActiveScanResult,
+                    savedSsids = updatedSavedSsids,
+                ),
+            )
+        }
+        if (autoConnect) {
+            connectFullSequence()
+        }
+    }
+
+    fun reportQuickConnectFailure(reason: String) {
+        _uiState.update {
+            it.copy(
+                isQuickScanOrConnectRunning = false,
+                quickConnectStatus = QuickConnectStatus.Failed(reason),
+            )
+        }
+    }
+
+    fun scanWifiNetworks() {
+        val current = _uiState.value
+        if (current.isQuickScanOrConnectRunning ||
+            current.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            Mt7601uSessionController.isActive() ||
+            current.runAllState.isRunning ||
+            current.isRunningPassiveScan ||
+            current.isRunningActiveScan
+        ) {
+            appendLog(LogLevel.WARN, "Another Wi-Fi or USB operation is already running.")
+            return
+        }
+
+        quickConnectJob?.cancel()
+        quickConnectJob = viewModelScope.launch {
+            quickConnectOwnsFlow = true
+            _uiState.update {
+                it.copy(
+                    isQuickScanOrConnectRunning = true,
+                    quickConnectStatus = QuickConnectStatus.Scanning("Checking USB adapter..."),
+                )
+            }
+            try {
+                val initResult = ensureAdapterInitializedForRadio { stage ->
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Scanning(stage))
+                    }
+                }
+                val device = initResult.getOrElse { err ->
+                    val reason = err.message ?: "Adapter initialization failed"
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Failed(reason))
+                    }
+                    return@launch
+                }
+
+                val manager = usbManager ?: run {
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Failed("UsbManager unavailable"))
+                    }
+                    return@launch
+                }
+
+                val summary = device.toSummary(true)
+                var passiveOk = false
+                var passiveErr: String? = null
+
+                _uiState.update { st ->
+                    st.copy(
+                        isRunningPassiveScan = true,
+                        passiveScanRestoreFailed = false,
+                        passiveScanStatusNote = "Running Step 12 passive scan (ch 1, 6, 11; listen-only, NO TX)...",
+                        phase = SwitchPhase.ScanningPassive(summary),
+                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1, 6, 11 (Passive)..."),
+                    )
+                }
+                appendBothDirect(
+                    LogLevel.STEP,
+                    "Step 12: Passive Scan (RX-only ch 1, 6, 11; EP 0x84; NO TX)",
+                    null,
+                )
+
+                val passiveOutcome = Mt7601uPassiveScanner.runPassiveScan(
+                    manager = manager,
+                    device = device,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                    onMacRestoreCriticalError = { critMsg ->
+                        _uiState.update { st ->
+                            st.copy(
+                                passiveScanRestoreFailed = true,
+                                passiveScanStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                    },
+                )
+                when (passiveOutcome) {
+                    is Mt7601uPassiveScanner.PassiveScanOutcome.Completed -> {
+                        passiveOk = true
+                        val result = passiveOutcome.result
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningPassiveScan = false,
+                                passiveScanRestoreFailed = false,
+                                mt7601uPassiveScanResult = result,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = result,
+                                    activeResult = st.mt7601uActiveScanResult,
+                                    savedSsids = st.savedSsids,
+                                ),
+                                passiveScanStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
+                                phase = SwitchPhase.PassiveScanCompleted(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uPassiveScanner.PassiveScanOutcome.FirmwareNotRunning -> {
+                        val regHex = passiveOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        passiveErr = "Firmware not running (COM_REG0=$regHex)"
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningPassiveScan = false,
+                                passiveScanStatusNote = passiveErr,
+                                firmwareState = st.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = passiveOutcome.comReg0Value,
+                                ),
+                            )
+                        }
+                    }
+
+                    is Mt7601uPassiveScanner.PassiveScanOutcome.FailFastError -> {
+                        passiveErr = "${passiveOutcome.stage}: ${passiveOutcome.detail}"
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningPassiveScan = false,
+                                passiveScanRestoreFailed = passiveOutcome.restoreFailed,
+                                mt7601uPassiveScanResult = passiveOutcome.partialResult ?: st.mt7601uPassiveScanResult,
+                                passiveScanStatusNote = passiveErr,
+                            )
+                        }
+                    }
+                }
+
+                // Run Step 13 Active Scan as well so Probe Responses / hidden SSIDs populate cleanly
+                var activeOk = false
+                var activeErr: String? = null
+                val devActive = findTargetWifiUsbDevice() ?: device
+                _uiState.update { st ->
+                    st.copy(
+                        isRunningActiveScan = true,
+                        activeScanRestoreFailed = false,
+                        activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                        phase = SwitchPhase.ScanningActive(summary),
+                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1, 6, 11 (Active probes)..."),
+                    )
+                }
+                appendBothDirect(
+                    LogLevel.STEP,
+                    "Step 13: Active Scan (1 Probe Req/ch 1, 6, 11 -> 3 total max; out_eps[4]; EP 0x84 RX)",
+                    null,
+                )
+
+                val activeOutcome = Mt7601uActiveScanner.runActiveScan(
+                    manager = manager,
+                    device = devActive,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                    onMacRestoreCriticalError = { critMsg ->
+                        _uiState.update { st ->
+                            st.copy(
+                                activeScanRestoreFailed = true,
+                                activeScanStatusNote = critMsg,
+                            )
+                        }
+                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                    },
+                )
+                when (activeOutcome) {
+                    is Mt7601uActiveScanner.ActiveScanOutcome.Completed -> {
+                        activeOk = true
+                        val result = activeOutcome.result
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = false,
+                                mt7601uActiveScanResult = result,
+                                scannedNetworks = WifiNetworkListMerger.merge(
+                                    passiveResult = st.mt7601uPassiveScanResult,
+                                    activeResult = result,
+                                    savedSsids = st.savedSsids,
+                                ),
+                                activeScanStatusNote = "${result.summaryHeadline} · MAC_SYS_CTRL=${Mt7601uProtocol.formatU32Hex(result.macSysCtrlFinal)} · ${result.elapsedMs}ms",
+                                phase = SwitchPhase.ActiveScanCompleted(summary, result),
+                            )
+                        }
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FirmwareNotRunning -> {
+                        val regHex = activeOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        activeErr = "Firmware not running (COM_REG0=$regHex)"
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningActiveScan = false,
+                                activeScanStatusNote = activeErr,
+                                firmwareState = st.firmwareState.copy(
+                                    firmwareRunning = false,
+                                    lastComReg0Value = activeOutcome.comReg0Value,
+                                ),
+                            )
+                        }
+                    }
+
+                    is Mt7601uActiveScanner.ActiveScanOutcome.FailFastError -> {
+                        activeErr = "${activeOutcome.stage}: ${activeOutcome.detail}"
+                        _uiState.update { st ->
+                            st.copy(
+                                isRunningActiveScan = false,
+                                activeScanRestoreFailed = activeOutcome.restoreFailed,
+                                mt7601uActiveScanResult = activeOutcome.partialResult ?: st.mt7601uActiveScanResult,
+                                activeScanStatusNote = activeErr,
+                            )
+                        }
+                    }
+                }
+
+                if (!passiveOk && !activeOk) {
+                    val reason = passiveErr ?: activeErr ?: "Scan failed"
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Failed(reason))
+                    }
+                    failSwitch("Wi-Fi scan failed", reason)
+                } else {
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Idle)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { st ->
+                    st.copy(
+                        isRunningPassiveScan = false,
+                        isRunningActiveScan = false,
+                        quickConnectStatus = QuickConnectStatus.Idle,
+                    )
+                }
+                throw ce
+            } finally {
+                quickConnectOwnsFlow = false
+                _uiState.update { st ->
+                    st.copy(
+                        isRunningPassiveScan = false,
+                        isRunningActiveScan = false,
+                        isQuickScanOrConnectRunning = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectFullSequence() {
+        val currentState = _uiState.value
+        if (currentState.isQuickScanOrConnectRunning ||
+            currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            Mt7601uSessionController.isActive() ||
+            Mt7601uVpnController.isActive() ||
+            currentState.runAllState.isRunning ||
+            currentState.isRunningDhcpPing ||
+            currentState.isRunningDhcpDiscover ||
+            currentState.isRunningWpa2Complete ||
+            currentState.isRunningWpa2Handshake ||
+            currentState.isRunningOpenAuthAssoc ||
+            currentState.isRunningActiveScan ||
+            currentState.isRunningPassiveScan
+        ) {
+            appendLog(LogLevel.WARN, "Another USB or network operation is already active.")
+            return
+        }
+
+        val targetSsid = currentState.openAuthAssocTargetSsid
+        val trimmedTarget = targetSsid.trim()
+        if (trimmedTarget.isEmpty()) {
+            reportQuickConnectFailure("Select or enter a Wi-Fi network first.")
+            return
+        }
+
+        val matchedNetwork = currentState.scannedNetworks.firstOrNull {
+            (currentState.selectedNetworkBssid != null && it.bssid == currentState.selectedNetworkBssid) ||
+                it.ssid == trimmedTarget
+        }
+        val isSecured = currentState.selectedNetworkIsSecured ?: matchedNetwork?.isSecured ?: true
+        val passphrase = currentState.wpa2Passphrase
+
+        if (isSecured) {
+            if (passphrase.isEmpty()) {
+                val promptTarget = matchedNetwork ?: ScannedWifiNetwork(
+                    ssid = trimmedTarget,
+                    bssid = currentState.selectedNetworkBssid.orEmpty(),
+                    channel = 1,
+                    rssiDbm = -50,
+                    isSecured = true,
+                    hasSavedPassword = currentState.savedSsids.contains(trimmedTarget),
+                )
+                _uiState.update { it.copy(passwordPromptNetwork = promptTarget) }
+                return
+            }
+            if (passphrase.length !in 8..63) {
+                reportQuickConnectFailure("Password must be 8–63 characters for WPA2 networks.")
+                return
+            }
+            if (currentState.savePassphraseEncrypted) {
+                PassphraseKeystore.saveEncrypted(appContext, passphrase)
+                PassphraseKeystore.saveNetworkCredentials(appContext, trimmedTarget, passphrase)
+            }
+        } else if (currentState.savePassphraseEncrypted) {
+            PassphraseKeystore.saveLastSelectedSsid(appContext, trimmedTarget)
+        }
+
+        val refreshedSavedSsids = if (currentState.savePassphraseEncrypted) {
+            PassphraseKeystore.getSavedSsids(appContext)
+        } else {
+            emptySet()
+        }
+
+        quickConnectJob?.cancel()
+        quickConnectJob = viewModelScope.launch {
+            quickConnectOwnsFlow = true
+            _uiState.update {
+                it.copy(
+                    isQuickScanOrConnectRunning = true,
+                    savedSsids = refreshedSavedSsids,
+                    hasSavedEncryptedPassphrase = PassphraseKeystore.hasSavedPassphrase(appContext),
+                    scannedNetworks = WifiNetworkListMerger.merge(
+                        passiveResult = it.mt7601uPassiveScanResult,
+                        activeResult = it.mt7601uActiveScanResult,
+                        savedSsids = refreshedSavedSsids,
+                    ),
+                    quickConnectStatus = QuickConnectStatus.Connecting("Checking USB adapter..."),
+                )
+            }
+            try {
+                val initResult = ensureAdapterInitializedForRadio { stage ->
+                    _uiState.update { st ->
+                        st.copy(quickConnectStatus = QuickConnectStatus.Connecting(stage))
+                    }
+                }
+                val device = initResult.getOrElse { err ->
+                    reportQuickConnectFailure(err.message ?: "Adapter initialization failed")
+                    return@launch
+                }
+
+                if (!isSecured && passphrase.isEmpty()) {
+                    val openMsg = "Open (unencrypted) networks are not supported yet — Step 17a/17b currently supports WPA2-PSK networks only."
+                    appendLog(LogLevel.WARN, "Connect stopped: Open network selected", openMsg)
+                    reportQuickConnectFailure(openMsg)
+                    return@launch
+                }
+
+                val manager = usbManager ?: run {
+                    reportQuickConnectFailure("UsbManager unavailable")
+                    return@launch
+                }
+
+                val summary = device.toSummary(true)
+                val previousResult = Mt7601uSessionController.lastResult.value
+                _uiState.update {
+                    it.copy(
+                        sessionRestoreFailed = false,
+                        sessionStatusNote = "Starting Step 17a persistent session for \"$trimmedTarget\"...",
+                        phase = SwitchPhase.SessionConnecting(summary),
+                        quickConnectStatus = QuickConnectStatus.Connecting("Connecting to \"$trimmedTarget\" (Auth / WPA2 / DHCP)..."),
+                    )
+                }
+                appendBothDirect(
+                    LogLevel.STEP,
+                    "Step 17a: Persistent Session Connect -> \"$trimmedTarget\" (OFDM 6..54 Mbps, passphrase len=${passphrase.length})",
+                    null,
+                )
+
+                Mt7601uSessionController.startSession(
+                    context = appContext,
+                    config = Mt7601uSessionController.PendingLaunchConfig(
+                        device = device,
+                        eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                        targetSsid = targetSsid,
+                        passphraseChars = passphrase.toCharArray(),
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                        onMacRestoreCriticalError = { critMsg ->
+                            _uiState.update { st ->
+                                st.copy(
+                                    sessionRestoreFailed = true,
+                                    sessionStatusNote = critMsg,
+                                )
+                            }
+                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                        },
+                    ),
+                )
+
+                // Wait for Step 17a session to reach CONNECTED with DHCP lease (or fail/stop)
+                val waitStartMs = System.currentTimeMillis()
+                var sessionReady = false
+                while (System.currentTimeMillis() - waitStartMs < 90_000L) {
+                    val snap = Mt7601uSessionController.snapshot.value
+                    if (snap.state == SessionConnectionState.CONNECTED &&
+                        Mt7601uSessionController.isDataPathReady() &&
+                        Mt7601uSessionController.currentVpnLinkInfo() != null
+                    ) {
+                        sessionReady = true
+                        break
+                    }
+                    val curRes = Mt7601uSessionController.lastResult.value
+                    val hasNewResult = curRes != null && curRes !== previousResult
+                    if ((hasNewResult || (System.currentTimeMillis() - waitStartMs > 1_200L && !Mt7601uSessionController.isActive())) &&
+                        snap.state == SessionConnectionState.IDLE
+                    ) {
+                        val failReason = curRes?.failureReason
+                            ?: curRes?.disconnectedReason
+                            ?: _uiState.value.sessionStatusNote
+                            ?: "Wi-Fi connection failed"
+                        reportQuickConnectFailure(failReason)
+                        return@launch
+                    }
+                    if (snap.state != SessionConnectionState.IDLE) {
+                        _uiState.update { st ->
+                            st.copy(
+                                quickConnectStatus = QuickConnectStatus.Connecting(
+                                    snap.statusText.ifBlank { "Connecting to \"$trimmedTarget\"..." },
+                                ),
+                            )
+                        }
+                    }
+                    delay(150L)
+                }
+
+                if (!sessionReady) {
+                    reportQuickConnectFailure("Timed out waiting for Wi-Fi connection and DHCP lease.")
+                    return@launch
+                }
+
+                if (VpnService.prepare(appContext) != null) {
+                    reportQuickConnectFailure("VPN permission not granted. Allow VPN access when prompted.")
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(quickConnectStatus = QuickConnectStatus.Connecting("Starting VPN tunnel..."))
+                }
+                val prevVpnRes = Mt7601uVpnController.lastResult.value
+                startVpn()
+
+                val vpnWaitStart = System.currentTimeMillis()
+                while (System.currentTimeMillis() - vpnWaitStart < 20_000L) {
+                    val vSnap = Mt7601uVpnController.snapshot.value
+                    if (vSnap.state == VpnBridgeState.ACTIVE) {
+                        quickConnectOwnsFlow = false
+                        syncQuickConnectStatusFromControllers()
+                        return@launch
+                    }
+                    if (vSnap.state == VpnBridgeState.FAIL_CLOSED) {
+                        val vRes = Mt7601uVpnController.lastResult.value
+                        reportQuickConnectFailure(vRes?.failureReason ?: vSnap.statusText)
+                        return@launch
+                    }
+                    val vResNow = Mt7601uVpnController.lastResult.value
+                    if (vResNow != null && vResNow !== prevVpnRes && vSnap.state == VpnBridgeState.IDLE) {
+                        reportQuickConnectFailure(vResNow.failureReason ?: vResNow.summaryHeadline)
+                        return@launch
+                    }
+                    delay(100L)
+                }
+
+                reportQuickConnectFailure("Timed out starting VPN tunnel.")
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                quickConnectOwnsFlow = false
+                _uiState.update { st ->
+                    st.copy(isQuickScanOrConnectRunning = false)
+                }
+                syncQuickConnectStatusFromControllers()
+            }
+        }
+    }
+
+    fun disconnectFullSequence() {
+        quickConnectJob?.cancel()
+        quickConnectJob = null
+        quickConnectOwnsFlow = false
+        _uiState.update {
+            it.copy(
+                isQuickScanOrConnectRunning = false,
+                quickConnectStatus = QuickConnectStatus.Idle,
+            )
+        }
+        if (Mt7601uVpnController.isActive() || _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE) {
+            stopVpn()
+        } else if (Mt7601uSessionController.isActive() || _uiState.value.sessionSnapshot.state != SessionConnectionState.IDLE) {
+            disconnectSession()
+        }
+    }
+
+    private fun syncQuickConnectStatusFromControllers() {
+        if (quickConnectOwnsFlow) return
+        _uiState.update { st ->
+            if (st.isRunningPassiveScan || st.isRunningActiveScan) {
+                return@update st
+            }
+            val sSnap = st.sessionSnapshot
+            val vSnap = st.vpnSnapshot
+            val sRes = st.mt7601uSessionResult
+            val vRes = st.mt7601uVpnResult
+            val ssidLabel = sSnap.ssid ?: st.openAuthAssocTargetSsid.trim().ifEmpty { "Wi-Fi" }
+
+            val nextQuickStatus: QuickConnectStatus = when {
+                vSnap.state == VpnBridgeState.ACTIVE -> QuickConnectStatus.Connected(
+                    ssid = ssidLabel,
+                    leasedIp = sSnap.leasedIp ?: vSnap.tunAddress,
+                    txRateMbps = sSnap.currentTxRateMbps,
+                    vpnActive = true,
+                    txPackets = vSnap.txPackets,
+                    rxPackets = vSnap.rxPackets,
+                )
+                vSnap.state == VpnBridgeState.STARTING -> QuickConnectStatus.Connecting("Starting VPN tunnel...")
+                vSnap.state == VpnBridgeState.FAIL_CLOSED -> QuickConnectStatus.Failed(
+                    vRes?.failureReason ?: vSnap.statusText,
+                )
+                vSnap.state == VpnBridgeState.STOPPING || sSnap.state == SessionConnectionState.DISCONNECTING ->
+                    QuickConnectStatus.Connecting("Disconnecting...")
+                sSnap.state == SessionConnectionState.CONNECTED -> QuickConnectStatus.Connected(
+                    ssid = ssidLabel,
+                    leasedIp = sSnap.leasedIp,
+                    txRateMbps = sSnap.currentTxRateMbps,
+                    vpnActive = false,
+                )
+                sSnap.state == SessionConnectionState.CONNECTING || sSnap.state == SessionConnectionState.RECONNECTING ->
+                    QuickConnectStatus.Connecting(sSnap.statusText.ifBlank { "Connecting to \"$ssidLabel\"..." })
+                else -> when {
+                    st.quickConnectStatus is QuickConnectStatus.Failed -> st.quickConnectStatus
+                    sRes != null && sRes.failed && st.quickConnectStatus is QuickConnectStatus.Connected ->
+                        QuickConnectStatus.Failed(sRes.failureReason ?: sRes.disconnectedReason)
+                    vRes != null && vRes.failed && st.quickConnectStatus is QuickConnectStatus.Connected ->
+                        QuickConnectStatus.Failed(vRes.failureReason ?: vRes.stopReason)
+                    else -> QuickConnectStatus.Idle
+                }
+            }
+            if (nextQuickStatus == st.quickConnectStatus) st else st.copy(quickConnectStatus = nextQuickStatus)
+        }
+    }
+
+    private suspend fun ensureAdapterInitializedForRadio(
+        onStage: (String) -> Unit,
+    ): Result<UsbDevice> {
+        val manager = usbManager
+            ?: return Result.failure(IllegalStateException("UsbManager unavailable"))
+
+        var wifiDev = findTargetWifiUsbDevice()
+        if (wifiDev == null) {
+            val massDev = findTargetMassStorageUsbDevice()
+                ?: return Result.failure(IllegalStateException("USB Wi-Fi dongle not attached. Plug in via OTG first."))
+            onStage("Switching dongle from storage to Wi-Fi mode (Step 1)...")
+            if (!ensureDevicePermission(manager, massDev, "148F:2878")) {
+                return Result.failure(IllegalStateException("USB permission denied for 148F:2878"))
+            }
+            val standardCbw = ScsiBotProtocol.buildScsiStartStopCbw(
+                tag = 0x00000001,
+                immed = false,
+                loEj = true,
+                start = false,
+            )
+            val (switchOk, switchErr) = sendScsiBotSwitchAndCheckCsw(manager, massDev, standardCbw)
+            if (!switchOk) {
+                return Result.failure(IllegalStateException("USB mode switch failed: $switchErr"))
+            }
+            _uiState.update { it.copy(phase = SwitchPhase.AwaitingReenumeration) }
+            val deadline = System.currentTimeMillis() + UsbTargetConstants.REENUMERATION_WAIT_MS
+            while (System.currentTimeMillis() < deadline) {
+                wifiDev = findTargetWifiUsbDevice()
+                if (wifiDev != null) break
+                delay(250L)
+            }
+            refreshDevices(silent = true)
+            if (wifiDev == null) {
+                return Result.failure(IllegalStateException("Dongle did not re-enumerate to 148F:7601 within 12s"))
+            }
+        }
+
+        if (!ensureDevicePermission(manager, wifiDev, "148F:7601")) {
+            return Result.failure(IllegalStateException("USB permission denied for 148F:7601"))
+        }
+
+        val currentSnap = _uiState.value
+        if (currentSnap.firmwareState.lastComReg0Value == 1 && currentSnap.mt7601uRxdcCalResult != null) {
+            return Result.success(wifiDev)
+        }
+
+        val cachedFw = currentSnap.firmwareState.cachedFirmware
+            ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            cachedFirmware = loaded,
+                            statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                        ),
+                    )
+                }
+            }
+            ?: return Result.failure(
+                IllegalStateException("Firmware mt7601u.bin not cached. Download or import firmware first."),
+            )
+
+        // Step 3: Firmware upload if COM_REG0 != 1
+        if (_uiState.value.firmwareState.lastComReg0Value != 1) {
+            onStage("Uploading firmware (Step 3/11)...")
+            val dev3 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update {
+                it.copy(
+                    phase = SwitchPhase.UploadingFirmware(dev3.toSummary(true)),
+                    firmwareState = it.firmwareState.copy(
+                        isUploading = true,
+                        statusNote = "Uploading firmware to MT7601U...",
+                    ),
+                )
+            }
+            when (
+                val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
+                    manager = manager,
+                    device = dev3,
+                    fw = cachedFw.image,
+                    chunkPayloadBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
+                    skipVendorReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET,
+                    useUsbRequestUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
+                    log = ::appendLog,
+                )
+            ) {
+                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            firmwareState = it.firmwareState.copy(
+                                isUploading = false,
+                                firmwareRunning = fwOutcome.running,
+                                lastComReg0Value = fwOutcome.comReg0Value,
+                                statusNote = if (fwOutcome.running) {
+                                    "Firmware running (COM_REG0=0x00000001)"
+                                } else {
+                                    "COM_REG0 != 1"
+                                },
+                            ),
+                        )
+                    }
+                    if (!fwOutcome.running) {
+                        return Result.failure(IllegalStateException("Firmware did not start (COM_REG0 != 1)"))
+                    }
+                }
+                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
+                    _uiState.update { it.copy(firmwareState = it.firmwareState.copy(isUploading = false)) }
+                    return Result.failure(IllegalStateException("${fwOutcome.message}: ${fwOutcome.detail}"))
+                }
+            }
+        }
+
+        // Step 4: EEPROM / MAC
+        if (_uiState.value.mt7601uEepromResult == null) {
+            onStage("Reading EEPROM / MAC (Step 4/11)...")
+            val dev4 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isReadingEeprom = true) }
+            when (val res4 = Mt7601uEepromReader.readEepromAndMac(manager, dev4, ::appendLog)) {
+                is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isReadingEeprom = false,
+                            mt7601uEepromResult = res4.result,
+                            eepromStatusNote = "MAC=${res4.result.macAddress}",
+                        )
+                    }
+                }
+                is Mt7601uEepromReader.EepromReadOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isReadingEeprom = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during EEPROM read"))
+                }
+                is Mt7601uEepromReader.EepromReadOutcome.ChipNotResponding -> {
+                    _uiState.update { it.copy(isReadingEeprom = false) }
+                    return Result.failure(IllegalStateException(res4.message))
+                }
+                is Mt7601uEepromReader.EepromReadOutcome.Failed -> {
+                    _uiState.update { it.copy(isReadingEeprom = false) }
+                    return Result.failure(IllegalStateException(res4.message))
+                }
+            }
+        }
+
+        // Step 5: MCU command test
+        if (_uiState.value.mt7601uMcuTestResult == null) {
+            onStage("Testing MCU command channel (Step 5/11)...")
+            val dev5 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isTestingMcu = true) }
+            when (val res5 = Mt7601uMcuTester.runMcuCommandTest(manager, dev5, ::appendLog)) {
+                is Mt7601uMcuTester.McuTestOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isTestingMcu = false,
+                            mt7601uMcuTestResult = res5.result,
+                            mcuStatusNote = res5.result.summaryHeadline,
+                        )
+                    }
+                    if (!res5.result.responded) {
+                        return Result.failure(IllegalStateException("MCU did not respond on EP 0x85"))
+                    }
+                }
+                is Mt7601uMcuTester.McuTestOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isTestingMcu = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during MCU test"))
+                }
+                is Mt7601uMcuTester.McuTestOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isTestingMcu = false) }
+                    return Result.failure(IllegalStateException("${res5.operation}: ${res5.detail}"))
+                }
+            }
+        }
+
+        // Step 6: MAC init
+        if (_uiState.value.mt7601uMacInitResult == null) {
+            onStage("Initializing MAC (Step 6/11)...")
+            val dev6 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isInitializingMac = true) }
+            when (
+                val res6 = Mt7601uMacInitializer.initMac(
+                    manager = manager,
+                    device = dev6,
+                    cachedEeprom = _uiState.value.mt7601uEepromResult,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uMacInitializer.MacInitOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isInitializingMac = false,
+                            mt7601uEepromResult = it.mt7601uEepromResult ?: res6.eepromLoaded,
+                            mt7601uMacInitResult = res6.result,
+                            macInitStatusNote = res6.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uMacInitializer.MacInitOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isInitializingMac = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during MAC init"))
+                }
+                is Mt7601uMacInitializer.MacInitOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isInitializingMac = false) }
+                    return Result.failure(IllegalStateException("${res6.stepOrRegister}: ${res6.detail}"))
+                }
+            }
+        }
+
+        // Step 7: BBP check + WCID init
+        if (_uiState.value.mt7601uBbpWcidResult == null) {
+            onStage("Checking BBP & WCID (Step 7/11)...")
+            val dev7 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isCheckingBbpWcid = true) }
+            when (
+                val res7 = Mt7601uBbpWcidInitializer.runBbpCheckAndWcidInit(
+                    manager = manager,
+                    device = dev7,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBbpWcid = false,
+                            mt7601uBbpWcidResult = res7.result,
+                            bbpWcidStatusNote = res7.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isCheckingBbpWcid = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during BBP/WCID init"))
+                }
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.BbpNotReady -> {
+                    _uiState.update { it.copy(isCheckingBbpWcid = false) }
+                    return Result.failure(IllegalStateException(res7.message))
+                }
+                is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isCheckingBbpWcid = false) }
+                    return Result.failure(IllegalStateException("${res7.stepOrRegister}: ${res7.detail}"))
+                }
+            }
+        }
+
+        // Step 8: BBP init
+        if (_uiState.value.mt7601uBbpInitResult == null) {
+            onStage("Initializing baseband (Step 8/11)...")
+            val dev8 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isInitializingBbp = true) }
+            when (
+                val res8 = Mt7601uBbpInitializer.initBbp(
+                    manager = manager,
+                    device = dev8,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uBbpInitializer.BbpInitOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isInitializingBbp = false,
+                            mt7601uBbpInitResult = res8.result,
+                            bbpInitStatusNote = res8.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uBbpInitializer.BbpInitOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isInitializingBbp = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during BBP init"))
+                }
+                is Mt7601uBbpInitializer.BbpInitOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isInitializingBbp = false) }
+                    return Result.failure(IllegalStateException("${res8.stepOrRegister}: ${res8.detail}"))
+                }
+            }
+        }
+
+        // Step 9: RF init
+        if (_uiState.value.mt7601uRfInitResult == null) {
+            onStage("Initializing RF radio (Step 9/11)...")
+            val dev9 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isInitializingRf = true) }
+            when (
+                val res9 = Mt7601uRfInitializer.initRf(
+                    manager = manager,
+                    device = dev9,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uRfInitializer.RfInitOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isInitializingRf = false,
+                            mt7601uRfInitResult = res9.result,
+                            rfInitStatusNote = res9.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uRfInitializer.RfInitOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isInitializingRf = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during RF init"))
+                }
+                is Mt7601uRfInitializer.RfInitOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isInitializingRf = false) }
+                    return Result.failure(IllegalStateException("${res9.stepOrRegister}: ${res9.detail}"))
+                }
+            }
+        }
+
+        // Step 10: Calibration
+        if (_uiState.value.mt7601uCalResult == null) {
+            onStage("Running radio calibration (Step 10/11)...")
+            val dev10 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isCalibrating = true) }
+            when (
+                val res10 = Mt7601uCalibrator.runCalibration(
+                    manager = manager,
+                    device = dev10,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                )
+            ) {
+                is Mt7601uCalibrator.CalOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            mt7601uCalResult = res10.result,
+                            calStatusNote = res10.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uCalibrator.CalOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isCalibrating = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during calibration"))
+                }
+                is Mt7601uCalibrator.CalOutcome.FailFastError -> {
+                    _uiState.update { it.copy(isCalibrating = false) }
+                    return Result.failure(IllegalStateException("${res10.failedItem}: ${res10.detail}"))
+                }
+            }
+        }
+
+        // Step 11: RXDC Cal
+        if (_uiState.value.mt7601uRxdcCalResult == null) {
+            onStage("Calibrating RX DC offset (Step 11/11)...")
+            val dev11 = findTargetWifiUsbDevice() ?: wifiDev
+            _uiState.update { it.copy(isRunningRxdcCal = true, rxdcCalRestoreFailed = false) }
+            when (
+                val res11 = Mt7601uRxdcCalibrator.runRxdcCalibration(
+                    manager = manager,
+                    device = dev11,
+                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                    log = ::appendCompactDirect,
+                    fullLog = ::appendFullOnly,
+                    onMacRestoreCriticalError = { critMsg ->
+                        _uiState.update { st ->
+                            st.copy(rxdcCalRestoreFailed = true, rxdcCalStatusNote = critMsg)
+                        }
+                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                    },
+                )
+            ) {
+                is Mt7601uRxdcCalibrator.RxdcCalOutcome.Completed -> {
+                    _uiState.update {
+                        it.copy(
+                            isRunningRxdcCal = false,
+                            rxdcCalRestoreFailed = false,
+                            mt7601uRxdcCalResult = res11.result,
+                            rxdcCalStatusNote = res11.result.summaryHeadline,
+                        )
+                    }
+                }
+                is Mt7601uRxdcCalibrator.RxdcCalOutcome.FirmwareNotRunning -> {
+                    _uiState.update { it.copy(isRunningRxdcCal = false) }
+                    return Result.failure(IllegalStateException("Firmware not running during RXDC cal"))
+                }
+                is Mt7601uRxdcCalibrator.RxdcCalOutcome.FailFastError -> {
+                    _uiState.update {
+                        it.copy(isRunningRxdcCal = false, rxdcCalRestoreFailed = res11.restoreFailed)
+                    }
+                    return Result.failure(IllegalStateException("${res11.failedItem}: ${res11.detail}"))
+                }
+            }
+        }
+
+        val readyDev = findTargetWifiUsbDevice()
+            ?: return Result.failure(IllegalStateException("148F:7601 disconnected during initialization"))
+        return Result.success(readyDev)
+    }
+
     private fun appendStepSummary(
         step: Int,
         passed: Boolean,
@@ -8206,6 +9315,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        quickConnectJob?.cancel()
         pendingPermissionDeferred?.cancel()
         pendingPermissionDeferred = null
         reenumerationTimeoutJob?.cancel()

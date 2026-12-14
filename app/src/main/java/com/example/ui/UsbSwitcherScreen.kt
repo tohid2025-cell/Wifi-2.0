@@ -117,6 +117,7 @@ import com.example.usb.LogLevel
 import com.example.usb.Mt7601uProbeResult
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.RunAllState
+import com.example.usb.ScannedWifiNetwork
 import com.example.usb.ScsiBotProtocol
 import com.example.usb.SessionConnectionState
 import com.example.usb.StepRunStatus
@@ -180,6 +181,14 @@ fun UsbSwitcherScreen(
     onStartVpn: () -> Unit,
     onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
+    onScanWifi: () -> Unit,
+    onSelectScannedNetwork: (ScannedWifiNetwork) -> Unit,
+    onOpenPasswordPrompt: () -> Unit,
+    onDismissPasswordPrompt: () -> Unit,
+    onSubmitPasswordPrompt: (String, String, Boolean, Boolean) -> Unit,
+    onQuickConnectAll: () -> Unit,
+    onQuickDisconnectAll: () -> Unit,
+    onReportQuickConnectFailure: (String) -> Unit,
     onClearLogs: () -> Unit,
     onBuildCopySummaryLogs: () -> String,
     onBuildEssentialLogs: () -> String,
@@ -422,6 +431,14 @@ fun UsbSwitcherScreen(
                             onStartVpn = onStartVpn,
                             onStopVpn = onStopVpn,
                             onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                            onScanWifi = onScanWifi,
+                            onSelectScannedNetwork = onSelectScannedNetwork,
+                            onOpenPasswordPrompt = onOpenPasswordPrompt,
+                            onDismissPasswordPrompt = onDismissPasswordPrompt,
+                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                            onQuickConnectAll = onQuickConnectAll,
+                            onQuickDisconnectAll = onQuickDisconnectAll,
+                            onReportQuickConnectFailure = onReportQuickConnectFailure,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -512,6 +529,14 @@ fun UsbSwitcherScreen(
                             onStartVpn = onStartVpn,
                             onStopVpn = onStopVpn,
                             onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                            onScanWifi = onScanWifi,
+                            onSelectScannedNetwork = onSelectScannedNetwork,
+                            onOpenPasswordPrompt = onOpenPasswordPrompt,
+                            onDismissPasswordPrompt = onDismissPasswordPrompt,
+                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                            onQuickConnectAll = onQuickConnectAll,
+                            onQuickDisconnectAll = onQuickDisconnectAll,
+                            onReportQuickConnectFailure = onReportQuickConnectFailure,
                             onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
                         )
                     }
@@ -593,9 +618,17 @@ private fun ControlPaneContent(
     onStartVpn: () -> Unit,
     onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
+    onScanWifi: () -> Unit,
+    onSelectScannedNetwork: (ScannedWifiNetwork) -> Unit,
+    onOpenPasswordPrompt: () -> Unit,
+    onDismissPasswordPrompt: () -> Unit,
+    onSubmitPasswordPrompt: (String, String, Boolean, Boolean) -> Unit,
+    onQuickConnectAll: () -> Unit,
+    onQuickDisconnectAll: () -> Unit,
+    onReportQuickConnectFailure: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
 ) {
-    val isOtherUsbBusy = state.runAllState.isRunning ||
+    val isBaseOtherUsbBusy = state.runAllState.isRunning ||
         state.phase is SwitchPhase.UploadingFirmware ||
         state.phase is SwitchPhase.InspectingMt7601u ||
         state.phase is SwitchPhase.RequestingPermission ||
@@ -633,6 +666,8 @@ private fun ControlPaneContent(
         state.firmwareState.isDownloading ||
         state.firmwareState.isUploading
 
+    val isOtherUsbBusy = isBaseOtherUsbBusy || state.isQuickScanOrConnectRunning
+
     val isUsbBusy = isOtherUsbBusy ||
         state.sessionSnapshot.state != SessionConnectionState.IDLE ||
         state.phase is SwitchPhase.SessionConnecting ||
@@ -659,6 +694,22 @@ private fun ControlPaneContent(
             )
         }
     }
+
+    Mt7601uQuickConnectCard(
+        state = state,
+        isOtherUsbBusy = isBaseOtherUsbBusy,
+        onScanWifi = onScanWifi,
+        onSelectNetwork = onSelectScannedNetwork,
+        onOpenPasswordPrompt = onOpenPasswordPrompt,
+        onDismissPasswordPrompt = onDismissPasswordPrompt,
+        onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+        onUpdateTargetSsid = onUpdateTargetSsid,
+        onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+        onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+        onConnectAll = onQuickConnectAll,
+        onDisconnectAll = onQuickDisconnectAll,
+        onReportFailure = onReportQuickConnectFailure,
+    )
 
     RunAllControlAndSummaryCard(
         runAllState = state.runAllState,

@@ -409,6 +409,8 @@ object Mt7601uPassiveScanner {
         }
 
         // Fixed beacon header = 12 bytes (8B Timestamp, 2B Beacon Interval, 2B Capability)
+        val capInfo = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 10)
+        var hasSecurity = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY) != 0
         var iePos = bodyOffset + 12
         val ieEnd = bodyOffset + bodyLen
         var ssid: String? = null
@@ -444,6 +446,19 @@ object Mt7601uPassiveScanner {
                         }
                     }
                 }
+                48 -> { // RSN IE (WPA2)
+                    hasSecurity = true
+                }
+                221 -> { // Vendor Specific (check WPA OUI 00:50:F2:01)
+                    if (ieLen >= 4 &&
+                        (buffer[iePos].toInt() and 0xFF) == 0x00 &&
+                        (buffer[iePos + 1].toInt() and 0xFF) == 0x50 &&
+                        (buffer[iePos + 2].toInt() and 0xFF) == 0xF2 &&
+                        (buffer[iePos + 3].toInt() and 0xFF) == 0x01
+                    ) {
+                        hasSecurity = true
+                    }
+                }
             }
             iePos += ieLen
         }
@@ -454,6 +469,7 @@ object Mt7601uPassiveScanner {
             channel = dsChannel ?: tunedChannel,
             rssiDbm = rssiDbm,
             beaconCount = 1,
+            isSecured = hasSecurity,
         )
     }
 
@@ -477,6 +493,7 @@ object Mt7601uPassiveScanner {
                     channel = preferredChannel,
                     rssiDbm = bestRssi,
                     beaconCount = existing.beaconCount + item.beaconCount,
+                    isSecured = existing.isSecured || item.isSecured,
                 )
             }
         }

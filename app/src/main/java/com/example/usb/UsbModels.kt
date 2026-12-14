@@ -297,6 +297,7 @@ data class Mt7601uPassiveScanNetwork(
     val channel: Int,
     val rssiDbm: Int,
     val beaconCount: Int = 1,
+    val isSecured: Boolean = true,
 ) {
     fun formattedLine(): String =
         "$ssid | $bssid | ch $channel | $rssiDbm dBm"
@@ -331,6 +332,7 @@ data class Mt7601uActiveScanResponder(
     val channel: Int,
     val rssiDbm: Int,
     val responseCount: Int = 1,
+    val isSecured: Boolean = true,
 ) {
     fun formattedLine(): String =
         "$ssid | $bssid | ch $channel | $rssiDbm dBm"
@@ -922,6 +924,30 @@ data class RunAllState(
     val dhcpPingSummary: String? = null,
 )
 
+data class ScannedWifiNetwork(
+    val ssid: String,
+    val bssid: String,
+    val channel: Int,
+    val rssiDbm: Int,
+    val isSecured: Boolean,
+    val hasSavedPassword: Boolean = false,
+)
+
+sealed interface QuickConnectStatus {
+    data object Idle : QuickConnectStatus
+    data class Scanning(val detail: String = "Scanning Wi-Fi channels 1, 6, 11...") : QuickConnectStatus
+    data class Connecting(val detail: String) : QuickConnectStatus
+    data class Connected(
+        val ssid: String,
+        val leasedIp: String?,
+        val txRateMbps: Int?,
+        val vpnActive: Boolean,
+        val txPackets: Long = 0L,
+        val rxPackets: Long = 0L,
+    ) : QuickConnectStatus
+    data class Failed(val reason: String) : QuickConnectStatus
+}
+
 data class UsbSwitcherUiState(
     val isUsbHostSupported: Boolean = true,
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
@@ -993,8 +1019,15 @@ data class UsbSwitcherUiState(
     val vpnSnapshot: Mt7601uVpnSnapshot = Mt7601uVpnSnapshot(),
     val mt7601uVpnResult: Mt7601uVpnResult? = null,
     val vpnStatusNote: String? = null,
-    val savePassphraseEncrypted: Boolean = false,
+    val savePassphraseEncrypted: Boolean = true,
     val hasSavedEncryptedPassphrase: Boolean = false,
+    val scannedNetworks: List<ScannedWifiNetwork> = emptyList(),
+    val selectedNetworkBssid: String? = null,
+    val selectedNetworkIsSecured: Boolean? = null,
+    val savedSsids: Set<String> = emptySet(),
+    val passwordPromptNetwork: ScannedWifiNetwork? = null,
+    val quickConnectStatus: QuickConnectStatus = QuickConnectStatus.Idle,
+    val isQuickScanOrConnectRunning: Boolean = false,
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
