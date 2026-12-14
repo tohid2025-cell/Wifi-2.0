@@ -542,6 +542,7 @@ object Mt7601uSessionFrames {
         val notDecryptedDrops: Int = 0,
         val echoedMulticastDrops: Int = 0,
         val tunIpv4Packets: List<TunIpv4Candidate> = emptyList(),
+        val apBeaconCount: Int = 0,
     )
 
     /**
@@ -579,6 +580,7 @@ object Mt7601uSessionFrames {
         var badIpv4Drops = 0
         var notDecryptedDrops = 0
         var echoedMulticastDrops = 0
+        var apBeacons = 0
         val events = mutableListOf<SessionRxEvent>()
         val tunIpv4Packets = mutableListOf<TunIpv4Candidate>()
 
@@ -641,6 +643,11 @@ object Mt7601uSessionFrames {
                             0
                         }
                         events += SessionRxEvent.DeauthOrDisassoc(reason)
+                    } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_MGMT &&
+                        fSubtype == 8 &&
+                        (isFromApTa || bytesEqual(buffer, mpduOffset + 16, apBssid))
+                    ) {
+                        apBeacons++
                     } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_DATA) {
                         val flags = Mt7601uWpa2CompleteFrames.decodeRxFlags(rxinfo, trueLen)
                         if (flags.icvErr) icvErrors++
@@ -732,6 +739,7 @@ object Mt7601uSessionFrames {
             notDecryptedDrops = notDecryptedDrops,
             echoedMulticastDrops = echoedMulticastDrops,
             tunIpv4Packets = tunIpv4Packets,
+            apBeaconCount = apBeacons,
         )
     }
 

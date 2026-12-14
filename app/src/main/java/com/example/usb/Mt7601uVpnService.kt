@@ -55,12 +55,19 @@ object Mt7601uVpnController {
     private val _lastResult = MutableStateFlow<Mt7601uVpnResult?>(null)
     val lastResult: StateFlow<Mt7601uVpnResult?> = _lastResult.asStateFlow()
 
+    private val _manualStopSignal = MutableStateFlow(0L)
+    val manualStopSignal: StateFlow<Long> = _manualStopSignal.asStateFlow()
+
     @Volatile
     private var pendingConfig: PendingVpnConfig? = null
     @Volatile
     private var activeService: Mt7601uVpnService? = null
 
     fun isActive(): Boolean = _snapshot.value.state != VpnBridgeState.IDLE
+
+    internal fun notifyManualStopRequested() {
+        _manualStopSignal.value = _manualStopSignal.value + 1L
+    }
 
     fun startVpn(context: Context, config: PendingVpnConfig) {
         pendingConfig = config
@@ -190,6 +197,7 @@ class Mt7601uVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_VPN -> {
+                Mt7601uVpnController.notifyManualStopRequested()
                 requestStop("Notification Stop VPN")
                 return START_NOT_STICKY
             }
@@ -211,6 +219,7 @@ class Mt7601uVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        Mt7601uVpnController.notifyManualStopRequested()
         requestStop("VPN permission revoked")
         super.onRevoke()
     }
@@ -309,9 +318,12 @@ class Mt7601uVpnService : VpnService() {
                 // 3) Trigger and await Step 17a clean disconnect (Release, Deauth, Keys wiped, MAC_SYS_CTRL == 0x00000000)
                 if (vpnStarted || failureMessage == null) {
                     if (Mt7601uSessionController.isActive()) {
+                        val isDetachedStop = stopReason.contains("unplug", ignoreCase = true) ||
+                            stopReason.contains("detach", ignoreCase = true)
                         sessionResult = Mt7601uSessionController.requestDisconnectAndAwaitResult(
                             context = this@Mt7601uVpnService,
                             reason = "Step 17b Stop ($stopReason)",
+                            detached = isDetachedStop,
                         )
                     } else {
                         sessionResult = Mt7601uSessionController.lastResult.value
@@ -621,8 +633,10 @@ class Mt7601uVpnService : VpnService() {
         val statusText = when (curState) {
             VpnBridgeState.ACTIVE ->
                 "ACTIVE ${tunAddress ?: ""}/${tunPrefixLength ?: 24} · TX=${txPackets.get()}p/${txBytes.get()}B · RX=${rxPackets.get()}p/${rxBytes.get()}B · ${uptimeSec}s"
-            VpnBridgeState.FAIL_CLOSED ->
-                "FAIL-CLOSED (17a down, dropping TX=${txDropSessionDown.get()}) · TUN open"
+            VpnBridgeState.FAIL_CLOSED -> {
+                val dropNote = Mt7601uSessionController.lastDropReason.value?.let { " · $it" }.orEmpty()
+                "FAIL-CLOSED (17a down$dropNote, dropping TX=${txDropSessionDown.get()}) · TUN open"
+            }
             VpnBridgeState.STOPPING -> "Stopping VPN & 17a session..."
             VpnBridgeState.STARTING -> "Starting VPN TUN..."
             VpnBridgeState.IDLE -> "Idle"

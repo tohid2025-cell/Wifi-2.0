@@ -682,6 +682,7 @@ data class Mt7601uSessionResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val dropReason: String? = null,
 )
 
 enum class VpnBridgeState {

@@ -51,11 +51,14 @@ class Mt7601uSessionEngine(
     private val fullLog: (LogLevel, String, String?) -> Unit,
     private val onSnapshot: (Mt7601uSessionSnapshot) -> Unit,
     private val onMacRestoreCriticalError: (String) -> Unit,
+    private val exitOnDropForSupervisor: Boolean = false,
 ) {
     companion object {
         const val HARD_SESSION_CAP_MS = 300_000L // 5 minutes hard stop for v1.30
         const val LINK_HOLD_GOAL_MS = 60_000L
         const val KEEPALIVE_INTERVAL_MS = 10_000L
+        const val BEACON_LOSS_TIMEOUT_MS = 10_000L
+        const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
         const val PING_COUNT_17A = 10
         const val PING_PAYLOAD_BYTES_17A = 1000
@@ -265,6 +268,14 @@ class Mt7601uSessionEngine(
     // Dedicated RX thread & async event channel
     @Volatile
     private var rxLoopRunning = false
+    @Volatile
+    private var lastAnyRxAtMs: Long = 0L
+    @Volatile
+    private var lastApBeaconAtMs: Long = 0L
+    @Volatile
+    private var rxStopReason: String? = null
+    @Volatile
+    private var lastDropReason: String? = null
     private var rxThread: Thread? = null
     private val rxAsyncQueue = Channel<Mt7601uSessionFrames.SessionRxEvent>(capacity = 64)
 
@@ -543,7 +554,12 @@ class Mt7601uSessionEngine(
             }
 
             reconnectCount.incrementAndGet()
-            emitBoth(LogLevel.WARN, "Step 17a: Connection lost ($dropReason) — tearing down link for reconnect", null)
+            lastDropReason = dropReason
+            emitBoth(LogLevel.WARN, "Step 17a: Connection lost ($dropReason)", null)
+            if (exitOnDropForSupervisor) {
+                disconnectReason = dropReason
+                break
+            }
             teardownLinkForReconnect()
             delay(500L)
         }
@@ -600,18 +616,28 @@ class Mt7601uSessionEngine(
                 runInitialValidationProbes()
             }
 
-            var lastKeepaliveMs = System.currentTimeMillis()
+            val connectedEnterMs = System.currentTimeMillis()
+            lastAnyRxAtMs = connectedEnterMs
+            lastApBeaconAtMs = connectedEnterMs
+
+            var lastKeepaliveMs = connectedEnterMs
             var lastSnapshotMs = 0L
 
             while (!disconnectRequested.get() && System.currentTimeMillis() < effectiveDeadlineMs()) {
                 pendingDeauthReason?.let { reason ->
-                    return "AP Deauth/Disassoc reason=$reason"
+                    return "AP Deauth/Disassoc (reason=$reason)"
                 }
                 if (!rxLoopRunning) {
-                    return "RX thread stopped"
+                    return rxStopReason ?: "RX thread stopped"
                 }
 
                 val now = System.currentTimeMillis()
+                if (now - lastApBeaconAtMs >= BEACON_LOSS_TIMEOUT_MS) {
+                    return "No beacons from AP for ${BEACON_LOSS_TIMEOUT_MS / 1000L}s"
+                }
+                if (now - lastAnyRxAtMs >= NO_RX_TIMEOUT_MS) {
+                    return "No RX frames for ${NO_RX_TIMEOUT_MS / 1000L}s"
+                }
                 val connStart = connectEstablishedAtMs
                 if (!linkStayedUp60s && connStart != null && now - connStart >= LINK_HOLD_GOAL_MS) {
                     linkStayedUp60s = true
@@ -1082,6 +1108,10 @@ class Mt7601uSessionEngine(
 
     private fun startRxThread() {
         stopRxThreadAndDrain()
+        rxStopReason = null
+        val rxInitNow = System.currentTimeMillis()
+        lastAnyRxAtMs = rxInitNow
+        lastApBeaconAtMs = rxInitNow
         rxLoopRunning = true
         val thread = Thread({
             val ap = currentAp ?: return@Thread
@@ -1100,6 +1130,13 @@ class Mt7601uSessionEngine(
                         apBssid = ap.bssidBytes,
                         ourIpBytes = leasedIpBytes,
                     )
+                    val rxNow = System.currentTimeMillis()
+                    if (parsed.framesInUrb > 0) {
+                        lastAnyRxAtMs = rxNow
+                    }
+                    if (parsed.apBeaconCount > 0) {
+                        lastApBeaconAtMs = rxNow
+                    }
                     rxTotalFrames.addAndGet(parsed.framesInUrb)
                     if (parsed.crcErrors > 0) rxCrcErrors.addAndGet(parsed.crcErrors)
                     if (parsed.icvErrors > 0) rxIcvErrors.addAndGet(parsed.icvErrors)
@@ -1133,6 +1170,7 @@ class Mt7601uSessionEngine(
                         val errTotal = rxUsbErrors.incrementAndGet()
                         fullLog(LogLevel.WARN, "Step 17a RX EP 0x84 error #$errTotal ret=$ret (${callMs}ms)", null)
                         if (consecutiveFastErrors >= 10) {
+                            rxStopReason = "USB RX error streak ($consecutiveFastErrors)"
                             rxLoopRunning = false
                             vpnListener?.onLinkStateChanged(false)
                             break
@@ -2062,6 +2100,7 @@ class Mt7601uSessionEngine(
             summaryHeadline = headline,
             failed = failed,
             failureReason = failureReason,
+            dropReason = lastDropReason,
         )
     }
 

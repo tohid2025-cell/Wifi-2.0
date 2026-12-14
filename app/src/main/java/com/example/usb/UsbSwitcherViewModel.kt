@@ -35,11 +35,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -70,11 +72,36 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     private val latestStepSummaries = mutableMapOf<Int, String>()
     private val stepSummaryTitleRegex = Regex("^=== STEP (\\d+[a-z0-9+]*) SUMMARY:")
 
+    private class SupervisorSessionProfile(
+        val ssid: String,
+        private val passphraseChars: CharArray,
+        @Volatile var wantVpn: Boolean,
+    ) {
+        fun copyPassphrase(): CharArray = passphraseChars.copyOf()
+        fun passphraseLength(): Int = passphraseChars.size
+        fun zero() {
+            passphraseChars.fill('\u0000')
+        }
+    }
+
     private var pendingActionAfterPermission: (() -> Unit)? = null
     @Volatile
     private var pendingPermissionDeferred: CompletableDeferred<Boolean>? = null
     private var reenumerationTimeoutJob: Job? = null
     private var quickConnectJob: Job? = null
+    private var supervisorJob: Job? = null
+    private var usbReplugWatcherJob: Job? = null
+    private val usbAttachSignalChannel = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var activeSupervisorProfile: SupervisorSessionProfile? = null
+    @Volatile
+    private var awaitingUsbReplugResume: Boolean = false
+    @Volatile
+    private var manualDisconnectRequested: Boolean = false
+    @Volatile
+    private var supervisorInReconnectOrTransition: Boolean = false
+    @Volatile
+    private var lastRecordedDropReason: String? = null
     @Volatile
     private var quickConnectOwnsFlow: Boolean = false
     @Volatile
@@ -273,8 +300,19 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             _uiState.update {
                                 it.copy(phase = SwitchPhase.SwitchedToWifi(summary))
                             }
-                        } else if (summary.isMassStorageTarget && _uiState.value.phase !is SwitchPhase.Switching) {
-                            _uiState.update { it.copy(phase = SwitchPhase.Idle) }
+                            if (awaitingUsbReplugResume) {
+                                usbAttachSignalChannel.trySend(Unit)
+                            }
+                        } else if (summary.isMassStorageTarget) {
+                            if (_uiState.value.phase !is SwitchPhase.Switching &&
+                                !awaitingUsbReplugResume &&
+                                supervisorJob?.isActive != true
+                            ) {
+                                _uiState.update { it.copy(phase = SwitchPhase.Idle) }
+                            }
+                            if (awaitingUsbReplugResume) {
+                                usbAttachSignalChannel.trySend(Unit)
+                            }
                         }
                     } else {
                         appendLog(LogLevel.INFO, "USB ATTACHED broadcast received (no EXTRA_DEVICE)")
@@ -292,12 +330,19 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                         val isWifiDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
                             device.productId == UsbTargetConstants.TARGET_WIFI_PID
+                        val handledBySupervisor = isWifiDetached &&
+                            activeSupervisorProfile != null &&
+                            !manualDisconnectRequested &&
+                            !awaitingUsbReplugResume
                         if (isWifiDetached && Mt7601uSessionController.isActive()) {
                             Mt7601uSessionController.requestDisconnect(
                                 context = appContext,
                                 reason = "USB Detached",
                                 detached = true,
                             )
+                        }
+                        if (handledBySupervisor) {
+                            handleSupervisorUsbDetached("USB dongle unplugged ($vidPid)")
                         }
                         _uiState.update {
                             it.copy(
@@ -485,10 +530,40 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         current.copy(
                             mt7601uVpnResult = vRes,
                             vpnStatusNote = vRes.summaryHeadline,
-                            phase = SwitchPhase.VpnCompleted(current.targetWifiDevice, vRes),
+                            phase = if (supervisorInReconnectOrTransition || awaitingUsbReplugResume) {
+                                current.phase
+                            } else {
+                                SwitchPhase.VpnCompleted(current.targetWifiDevice, vRes)
+                            },
                         )
                     }
                     syncQuickConnectStatusFromControllers()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            var initialized = false
+            Mt7601uSessionController.manualStopSignal.collect { sig ->
+                if (!initialized) {
+                    initialized = true
+                    return@collect
+                }
+                if (sig > 0L) {
+                    handleExternalManualStop("Notification Disconnect")
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            var initialized = false
+            Mt7601uVpnController.manualStopSignal.collect { sig ->
+                if (!initialized) {
+                    initialized = true
+                    return@collect
+                }
+                if (sig > 0L) {
+                    handleExternalManualStop("VPN Notification/Revoke Stop")
                 }
             }
         }
@@ -523,6 +598,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
             refreshDevices(silent = false)
+            if (awaitingUsbReplugResume) {
+                usbAttachSignalChannel.trySend(Unit)
+            }
         }
     }
 
@@ -3377,6 +3455,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         if (currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
             Mt7601uSessionController.isActive() ||
+            supervisorJob?.isActive == true ||
+            awaitingUsbReplugResume ||
             currentState.isRunningDhcpPing ||
             currentState.isRunningDhcpDiscover ||
             currentState.isRunningWpa2Complete ||
@@ -3463,47 +3543,29 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     phase = SwitchPhase.SessionConnecting(summary),
                 )
             }
-            appendBothDirect(
-                LogLevel.STEP,
-                "Step 17a: Persistent Session Connect -> \"$trimmedTarget\" (OFDM 6..54 Mbps, passphrase len=${passphrase.length})",
-                null,
-            )
-
-            Mt7601uSessionController.startSession(
-                context = appContext,
-                config = Mt7601uSessionController.PendingLaunchConfig(
-                    device = device,
-                    eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
-                    targetSsid = targetSsid,
-                    passphraseChars = passphrase.toCharArray(),
-                    log = ::appendCompactDirect,
-                    fullLog = ::appendFullOnly,
-                    onMacRestoreCriticalError = { critMsg ->
-                        _uiState.update { st ->
-                            st.copy(
-                                sessionRestoreFailed = true,
-                                sessionStatusNote = critMsg,
-                            )
-                        }
-                        failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
-                    },
-                ),
+            launchSupervisedSessionOnly(
+                device = device,
+                targetSsid = targetSsid,
+                passphraseChars = passphrase.toCharArray(),
             )
         }
     }
 
     fun disconnectSession() {
-        val currentState = _uiState.value
-        if (currentState.sessionSnapshot.state == SessionConnectionState.IDLE &&
-            !Mt7601uSessionController.isActive()
-        ) {
+        val hasSessionOrSupervisor = _uiState.value.sessionSnapshot.state != SessionConnectionState.IDLE ||
+            Mt7601uSessionController.isActive() ||
+            supervisorJob?.isActive == true ||
+            awaitingUsbReplugResume
+        if (!hasSessionOrSupervisor) {
             return
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 17a: Disconnect requested by user",
+            "Step 17a: Disconnect requested by user (${nowLogTimestamp()})",
             null,
         )
+        stopSupervisorOnUserRequest()
+        Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         Mt7601uSessionController.requestDisconnect(
             context = appContext,
             reason = "User Disconnect",
@@ -3530,6 +3592,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        activeSupervisorProfile?.wantVpn = true
         appendBothDirect(
             LogLevel.STEP,
             "Step 17b: Starting VPN raw IPv4 bridge (MTU=${Mt7601uVpnPackets.TUN_MTU}, 10-min cap)",
@@ -3545,14 +3608,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun stopVpn() {
-        if (!Mt7601uVpnController.isActive() && _uiState.value.vpnSnapshot.state == VpnBridgeState.IDLE) {
+        val hasVpnOrSupervisor = Mt7601uVpnController.isActive() ||
+            _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE ||
+            supervisorJob?.isActive == true ||
+            awaitingUsbReplugResume
+        if (!hasVpnOrSupervisor) {
             return
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 17b: Stop VPN requested by user (closing TUN first, then 17a clean disconnect)",
+            "Step 17b: Stop VPN requested by user (${nowLogTimestamp()})",
             null,
         )
+        stopSupervisorOnUserRequest()
+        Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         Mt7601uVpnController.stopVpn(appContext, "User Stop VPN")
     }
 
@@ -8337,6 +8406,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     fun scanWifiNetworks() {
         val current = _uiState.value
         if (current.isQuickScanOrConnectRunning ||
+            supervisorJob?.isActive == true ||
+            awaitingUsbReplugResume ||
             current.sessionSnapshot.state != SessionConnectionState.IDLE ||
             Mt7601uSessionController.isActive() ||
             current.runAllState.isRunning ||
@@ -8579,6 +8650,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     fun connectFullSequence() {
         val currentState = _uiState.value
         if (currentState.isQuickScanOrConnectRunning ||
+            supervisorJob?.isActive == true ||
+            awaitingUsbReplugResume ||
             currentState.sessionSnapshot.state != SessionConnectionState.IDLE ||
             Mt7601uSessionController.isActive() ||
             Mt7601uVpnController.isActive() ||
@@ -8640,9 +8713,36 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             emptySet()
         }
 
+        if (!isSecured && passphrase.isEmpty()) {
+            val openMsg = "Open (unencrypted) networks are not supported yet — Step 17a/17b currently supports WPA2-PSK networks only."
+            appendLog(LogLevel.WARN, "Connect stopped: Open network selected", openMsg)
+            reportQuickConnectFailure(openMsg)
+            return
+        }
+
+        val profile = setActiveSupervisorProfile(
+            ssid = targetSsid,
+            passphraseChars = passphrase.toCharArray(),
+            wantVpn = true,
+        )
+        manualDisconnectRequested = false
+        awaitingUsbReplugResume = false
+        lastRecordedDropReason = null
+
+        usbReplugWatcherJob?.cancel()
+        usbReplugWatcherJob = null
         quickConnectJob?.cancel()
-        quickConnectJob = viewModelScope.launch {
+        supervisorJob?.cancel()
+
+        val launchedJob = viewModelScope.launch {
             quickConnectOwnsFlow = true
+            supervisorInReconnectOrTransition = true
+            Mt7601uSessionController.setSupervisorHoldForeground(true)
+            Mt7601uSessionController.updateSupervisorNotification(
+                title = "Wi-Fi Connecting ($trimmedTarget)",
+                text = "Checking USB adapter...",
+                ongoing = true,
+            )
             _uiState.update {
                 it.copy(
                     isQuickScanOrConnectRunning = true,
@@ -8656,156 +8756,795 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     quickConnectStatus = QuickConnectStatus.Connecting("Checking USB adapter..."),
                 )
             }
-            try {
-                val initResult = ensureAdapterInitializedForRadio { stage ->
-                    _uiState.update { st ->
-                        st.copy(quickConnectStatus = QuickConnectStatus.Connecting(stage))
+            runSupervisorAttachAndConnect(profile, isUsbResume = false)
+        }
+        quickConnectJob = launchedJob
+        supervisorJob = launchedJob
+    }
+
+    private fun launchSupervisedSessionOnly(
+        device: UsbDevice,
+        targetSsid: String,
+        passphraseChars: CharArray,
+    ) {
+        val profile = setActiveSupervisorProfile(
+            ssid = targetSsid,
+            passphraseChars = passphraseChars,
+            wantVpn = false,
+        )
+        manualDisconnectRequested = false
+        awaitingUsbReplugResume = false
+        lastRecordedDropReason = null
+        usbReplugWatcherJob?.cancel()
+        usbReplugWatcherJob = null
+        supervisorJob?.cancel()
+        supervisorJob = viewModelScope.launch {
+            supervisorInReconnectOrTransition = true
+            Mt7601uSessionController.setSupervisorHoldForeground(true)
+            Mt7601uSessionController.updateSupervisorNotification(
+                title = "Wi-Fi Connecting (${profile.ssid})",
+                text = "Starting Step 17a persistent session...",
+                ongoing = true,
+            )
+            val err = startSessionAndAwaitConnected(device, profile)
+            if (err != null) {
+                supervisorInReconnectOrTransition = false
+                if (!manualDisconnectRequested && findTargetWifiUsbDevice() == null) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged during connect ($err)")
+                } else if (!manualDisconnectRequested) {
+                    val failMsg = "Connect failed at ${nowLogTimestamp()}: $err"
+                    appendBothDirect(LogLevel.ERROR, failMsg, null)
+                    val (title, text) = ReconnectBackoffPolicy.formatFailedNotification(profile.ssid, null, err)
+                    Mt7601uSessionController.releaseSupervisorForeground(
+                        context = appContext,
+                        removeNotification = false,
+                        finalTitle = title,
+                        finalText = text,
+                    )
+                    clearActiveSupervisorProfile()
+                    reportQuickConnectFailure(err)
+                }
+                return@launch
+            }
+            appendBothDirect(
+                LogLevel.SUCCESS,
+                "Wi-Fi connected at ${nowLogTimestamp()} -> \"${profile.ssid}\"",
+                null,
+            )
+            supervisorInReconnectOrTransition = false
+            syncQuickConnectStatusFromControllers()
+            superviseActiveLink(profile)
+        }
+    }
+
+    private suspend fun runSupervisorAttachAndConnect(
+        profile: SupervisorSessionProfile,
+        isUsbResume: Boolean,
+    ) {
+        try {
+            val initResult = ensureAdapterInitializedForRadio { stage ->
+                Mt7601uSessionController.updateSupervisorNotification(
+                    title = if (isUsbResume) "USB Resuming (${profile.ssid})" else "Wi-Fi Connecting (${profile.ssid})",
+                    text = stage,
+                    ongoing = true,
+                )
+                _uiState.update { st ->
+                    st.copy(quickConnectStatus = QuickConnectStatus.Connecting(stage))
+                }
+            }
+            val device = initResult.getOrElse { err ->
+                val msg = err.message ?: "Adapter initialization failed"
+                if (!manualDisconnectRequested &&
+                    isUsbResume &&
+                    findTargetWifiUsbDevice() == null &&
+                    findTargetMassStorageUsbDevice() == null
+                ) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged during resume ($msg)")
+                    return
+                }
+                if (!manualDisconnectRequested && isUsbResume) {
+                    // Dongle returned but init failed (e.g. cold switch glitch); enter backoff retry
+                    supervisorInReconnectOrTransition = true
+                    attemptAutoReconnectWithBackoff(profile, "USB resume error: $msg")
+                    return
+                }
+                Mt7601uSessionController.releaseSupervisorForeground(
+                    context = appContext,
+                    removeNotification = !isUsbResume,
+                    finalTitle = if (isUsbResume) "Wi-Fi Failed (${profile.ssid})" else null,
+                    finalText = if (isUsbResume) msg else null,
+                )
+                clearActiveSupervisorProfile()
+                reportQuickConnectFailure(msg)
+                return
+            }
+
+            if (manualDisconnectRequested) return
+
+            val err = startSessionAndAwaitConnected(device, profile)
+            if (err != null) {
+                if (!manualDisconnectRequested &&
+                    findTargetWifiUsbDevice() == null &&
+                    findTargetMassStorageUsbDevice() == null
+                ) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged while connecting ($err)")
+                    return
+                }
+                if (!manualDisconnectRequested && isUsbResume) {
+                    attemptAutoReconnectWithBackoff(profile, "Reconnect after USB replug ($err)")
+                    return
+                }
+                val failMsg = "Wi-Fi connect failed at ${nowLogTimestamp()}: $err"
+                appendBothDirect(LogLevel.ERROR, failMsg, null)
+                val (fTitle, fText) = ReconnectBackoffPolicy.formatFailedNotification(profile.ssid, null, err)
+                Mt7601uSessionController.releaseSupervisorForeground(
+                    context = appContext,
+                    removeNotification = false,
+                    finalTitle = fTitle,
+                    finalText = fText,
+                )
+                clearActiveSupervisorProfile()
+                reportQuickConnectFailure(err)
+                return
+            }
+
+            appendBothDirect(
+                LogLevel.SUCCESS,
+                if (isUsbResume) {
+                    "Resumed after USB replug at ${nowLogTimestamp()} -> \"${profile.ssid}\""
+                } else {
+                    "Wi-Fi connected at ${nowLogTimestamp()} -> \"${profile.ssid}\""
+                },
+                null,
+            )
+
+            if (profile.wantVpn) {
+                val vpnErr = startAndAwaitVpnReady(profile, isReconnect = isUsbResume)
+                if (vpnErr != null) {
+                    if (!manualDisconnectRequested && findTargetWifiUsbDevice() == null) {
+                        enterUsbUnpluggedWaitState(profile, "USB unplugged during VPN start")
+                        return
                     }
+                    stopVpnForSupervisorAndAwaitIdle(vpnErr)
+                    stopSessionForSupervisorAndAwaitIdle(vpnErr, detached = false)
+                    val (fTitle, fText) = ReconnectBackoffPolicy.formatFailedNotification(profile.ssid, null, vpnErr)
+                    Mt7601uSessionController.releaseSupervisorForeground(
+                        context = appContext,
+                        removeNotification = false,
+                        finalTitle = fTitle,
+                        finalText = fText,
+                    )
+                    clearActiveSupervisorProfile()
+                    reportQuickConnectFailure(vpnErr)
+                    return
                 }
-                val device = initResult.getOrElse { err ->
-                    reportQuickConnectFailure(err.message ?: "Adapter initialization failed")
-                    return@launch
-                }
+            }
 
-                if (!isSecured && passphrase.isEmpty()) {
-                    val openMsg = "Open (unencrypted) networks are not supported yet — Step 17a/17b currently supports WPA2-PSK networks only."
-                    appendLog(LogLevel.WARN, "Connect stopped: Open network selected", openMsg)
-                    reportQuickConnectFailure(openMsg)
-                    return@launch
-                }
+            quickConnectOwnsFlow = false
+            supervisorInReconnectOrTransition = false
+            _uiState.update { st -> st.copy(isQuickScanOrConnectRunning = false) }
+            syncQuickConnectStatusFromControllers()
+            superviseActiveLink(profile)
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            quickConnectOwnsFlow = false
+            if (!awaitingUsbReplugResume && supervisorJob?.isActive != true) {
+                supervisorInReconnectOrTransition = false
+            }
+            _uiState.update { st -> st.copy(isQuickScanOrConnectRunning = false) }
+            syncQuickConnectStatusFromControllers()
+        }
+    }
 
-                val manager = usbManager ?: run {
-                    reportQuickConnectFailure("UsbManager unavailable")
-                    return@launch
-                }
+    private suspend fun startSessionAndAwaitConnected(
+        device: UsbDevice,
+        profile: SupervisorSessionProfile,
+    ): String? {
+        val summary = device.toSummary(true)
+        val previousResult = Mt7601uSessionController.lastResult.value
+        _uiState.update {
+            it.copy(
+                sessionRestoreFailed = false,
+                sessionStatusNote = "Starting Step 17a persistent session for \"${profile.ssid}\"...",
+                phase = SwitchPhase.SessionConnecting(summary),
+                quickConnectStatus = QuickConnectStatus.Connecting("Connecting to \"${profile.ssid}\" (Auth / WPA2 / DHCP)..."),
+            )
+        }
+        Mt7601uSessionController.updateSupervisorNotification(
+            title = "Wi-Fi Connecting (${profile.ssid})",
+            text = "Auth / WPA2 handshake / DHCP...",
+            ongoing = true,
+        )
+        appendBothDirect(
+            LogLevel.STEP,
+            "Step 17a: Persistent Session Connect (${nowLogTimestamp()}) -> \"${profile.ssid}\" (OFDM 6..54 Mbps, passphrase len=${profile.passphraseLength()})",
+            null,
+        )
 
-                val summary = device.toSummary(true)
-                val previousResult = Mt7601uSessionController.lastResult.value
-                _uiState.update {
-                    it.copy(
-                        sessionRestoreFailed = false,
-                        sessionStatusNote = "Starting Step 17a persistent session for \"$trimmedTarget\"...",
-                        phase = SwitchPhase.SessionConnecting(summary),
-                        quickConnectStatus = QuickConnectStatus.Connecting("Connecting to \"$trimmedTarget\" (Auth / WPA2 / DHCP)..."),
+        val passCopy = profile.copyPassphrase()
+        Mt7601uSessionController.startSession(
+            context = appContext,
+            config = Mt7601uSessionController.PendingLaunchConfig(
+                device = device,
+                eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
+                targetSsid = profile.ssid,
+                passphraseChars = passCopy,
+                log = ::appendCompactDirect,
+                fullLog = ::appendFullOnly,
+                onMacRestoreCriticalError = { critMsg ->
+                    _uiState.update { st ->
+                        st.copy(
+                            sessionRestoreFailed = true,
+                            sessionStatusNote = critMsg,
+                        )
+                    }
+                    failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
+                },
+                exitOnDropForSupervisor = true,
+            ),
+        )
+
+        val waitStartMs = System.currentTimeMillis()
+        while (System.currentTimeMillis() - waitStartMs < 90_000L) {
+            if (manualDisconnectRequested || awaitingUsbReplugResume) {
+                return "Cancelled"
+            }
+            val snap = Mt7601uSessionController.snapshot.value
+            if (snap.state == SessionConnectionState.CONNECTED &&
+                Mt7601uSessionController.isDataPathReady() &&
+                Mt7601uSessionController.currentVpnLinkInfo() != null
+            ) {
+                return null
+            }
+            val curRes = Mt7601uSessionController.lastResult.value
+            val hasNewResult = curRes != null && curRes !== previousResult
+            if ((hasNewResult || (System.currentTimeMillis() - waitStartMs > 1_200L && !Mt7601uSessionController.isActive())) &&
+                snap.state == SessionConnectionState.IDLE
+            ) {
+                return curRes?.failureReason
+                    ?: curRes?.dropReason
+                    ?: curRes?.disconnectedReason
+                    ?: _uiState.value.sessionStatusNote
+                    ?: "Wi-Fi connection failed"
+            }
+            if (snap.state != SessionConnectionState.IDLE) {
+                val stMsg = snap.statusText.ifBlank { "Connecting to \"${profile.ssid}\"..." }
+                Mt7601uSessionController.updateSupervisorNotification(
+                    title = "Wi-Fi Connecting (${profile.ssid})",
+                    text = stMsg,
+                    ongoing = true,
+                )
+                _uiState.update { st ->
+                    st.copy(quickConnectStatus = QuickConnectStatus.Connecting(stMsg))
+                }
+            }
+            delay(150L)
+        }
+        return "Timed out waiting for Wi-Fi connection and DHCP lease."
+    }
+
+    private suspend fun startAndAwaitVpnReady(
+        profile: SupervisorSessionProfile,
+        isReconnect: Boolean,
+    ): String? {
+        if (VpnService.prepare(appContext) != null) {
+            return "VPN permission not granted. Allow VPN access when prompted."
+        }
+        val statusMsg = if (isReconnect) "Re-establishing VPN tunnel..." else "Starting VPN tunnel..."
+        Mt7601uSessionController.updateSupervisorNotification(
+            title = "Wi-Fi Connected (${profile.ssid})",
+            text = statusMsg,
+            ongoing = true,
+        )
+        _uiState.update {
+            it.copy(quickConnectStatus = QuickConnectStatus.Connecting(statusMsg))
+        }
+        val prevVpnRes = Mt7601uVpnController.lastResult.value
+        startVpn()
+
+        val vpnWaitStart = System.currentTimeMillis()
+        while (System.currentTimeMillis() - vpnWaitStart < 20_000L) {
+            if (manualDisconnectRequested || awaitingUsbReplugResume) {
+                return "Cancelled"
+            }
+            val vSnap = Mt7601uVpnController.snapshot.value
+            if (vSnap.state == VpnBridgeState.ACTIVE) {
+                if (isReconnect) {
+                    appendBothDirect(
+                        LogLevel.SUCCESS,
+                        "VPN re-established at ${nowLogTimestamp()} (${vSnap.tunAddress ?: "TUN"}) -> \"${profile.ssid}\"",
+                        null,
                     )
                 }
-                appendBothDirect(
-                    LogLevel.STEP,
-                    "Step 17a: Persistent Session Connect -> \"$trimmedTarget\" (OFDM 6..54 Mbps, passphrase len=${passphrase.length})",
-                    null,
-                )
+                return null
+            }
+            if (vSnap.state == VpnBridgeState.FAIL_CLOSED) {
+                val vRes = Mt7601uVpnController.lastResult.value
+                return vRes?.failureReason ?: vSnap.statusText
+            }
+            val vResNow = Mt7601uVpnController.lastResult.value
+            if (vResNow != null && vResNow !== prevVpnRes && vSnap.state == VpnBridgeState.IDLE) {
+                return vResNow.failureReason ?: vResNow.summaryHeadline
+            }
+            delay(100L)
+        }
+        return "Timed out starting VPN tunnel."
+    }
 
-                Mt7601uSessionController.startSession(
-                    context = appContext,
-                    config = Mt7601uSessionController.PendingLaunchConfig(
-                        device = device,
-                        eepromBytes = _uiState.value.mt7601uEepromResult?.rawBytes,
-                        targetSsid = targetSsid,
-                        passphraseChars = passphrase.toCharArray(),
-                        log = ::appendCompactDirect,
-                        fullLog = ::appendFullOnly,
-                        onMacRestoreCriticalError = { critMsg ->
-                            _uiState.update { st ->
-                                st.copy(
-                                    sessionRestoreFailed = true,
-                                    sessionStatusNote = critMsg,
-                                )
-                            }
-                            failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
-                        },
-                    ),
-                )
+    private suspend fun superviseActiveLink(profile: SupervisorSessionProfile) {
+        var lastNotifSec = -1L
+        while (!manualDisconnectRequested && !awaitingUsbReplugResume) {
+            val sSnap = Mt7601uSessionController.snapshot.value
+            val vSnap = Mt7601uVpnController.snapshot.value
+            val nowSec = System.currentTimeMillis() / 1000L
 
-                // Wait for Step 17a session to reach CONNECTED with DHCP lease (or fail/stop)
-                val waitStartMs = System.currentTimeMillis()
-                var sessionReady = false
-                while (System.currentTimeMillis() - waitStartMs < 90_000L) {
-                    val snap = Mt7601uSessionController.snapshot.value
-                    if (snap.state == SessionConnectionState.CONNECTED &&
-                        Mt7601uSessionController.isDataPathReady() &&
-                        Mt7601uSessionController.currentVpnLinkInfo() != null
-                    ) {
-                        sessionReady = true
-                        break
+            if (sSnap.state == SessionConnectionState.CONNECTED && nowSec != lastNotifSec) {
+                lastNotifSec = nowSec
+                val dropSuffix = lastRecordedDropReason?.let { " · Last drop: $it" }.orEmpty()
+                val title = if (vSnap.state == VpnBridgeState.ACTIVE) {
+                    "Wi-Fi Connected (${profile.ssid}) · VPN Active"
+                } else {
+                    "Wi-Fi Connected (${profile.ssid})"
+                }
+                val body = buildString {
+                    append("IP ${sSnap.leasedIp ?: vSnap.tunAddress ?: "?"}")
+                    sSnap.currentTxRateMbps?.let { append(" · TX ${it} Mbps") }
+                    if (vSnap.state == VpnBridgeState.ACTIVE) {
+                        append(" · VPN TX=${vSnap.txPackets}p RX=${vSnap.rxPackets}p")
                     }
-                    val curRes = Mt7601uSessionController.lastResult.value
-                    val hasNewResult = curRes != null && curRes !== previousResult
-                    if ((hasNewResult || (System.currentTimeMillis() - waitStartMs > 1_200L && !Mt7601uSessionController.isActive())) &&
-                        snap.state == SessionConnectionState.IDLE
-                    ) {
-                        val failReason = curRes?.failureReason
-                            ?: curRes?.disconnectedReason
-                            ?: _uiState.value.sessionStatusNote
-                            ?: "Wi-Fi connection failed"
-                        reportQuickConnectFailure(failReason)
-                        return@launch
+                    append(dropSuffix)
+                }
+                Mt7601uSessionController.updateSupervisorNotification(title, body, ongoing = true)
+            }
+
+            val wifiPresent = findTargetWifiUsbDevice() != null
+            if (!wifiPresent && !awaitingUsbReplugResume && !manualDisconnectRequested) {
+                enterUsbUnpluggedWaitState(profile, "Dongle removed (${nowLogTimestamp()})")
+                return
+            }
+
+            val sessionActive = Mt7601uSessionController.isActive()
+            val lastSessRes = Mt7601uSessionController.lastResult.value
+            if (!sessionActive && sSnap.state == SessionConnectionState.IDLE) {
+                if (manualDisconnectRequested || awaitingUsbReplugResume) return
+
+                if (!wifiPresent) {
+                    enterUsbUnpluggedWaitState(profile, "Dongle removed (${nowLogTimestamp()})")
+                    return
+                }
+
+                val dropReason = lastSessRes?.dropReason
+                    ?: Mt7601uSessionController.lastDropReason.value
+                    ?: lastSessRes?.failureReason
+                    ?: lastSessRes?.disconnectedReason
+                    ?: "Link dropped"
+
+                val hardCapReached = dropReason.contains("hard cap", ignoreCase = true) ||
+                    (lastSessRes?.disconnectedReason?.contains("hard cap", ignoreCase = true) == true)
+                val macFailed = lastSessRes != null && !lastSessRes.macSysCtrlVerifiedZero
+
+                if (!ReconnectBackoffPolicy.shouldAutoReconnectOnDrop(
+                        hasConnectedPreviously = true,
+                        userRequestedStop = manualDisconnectRequested,
+                        deviceDetached = awaitingUsbReplugResume || !wifiPresent,
+                        hardCapReached = hardCapReached,
+                        macRestoreFailed = macFailed,
+                        dropReason = lastSessRes?.dropReason ?: dropReason,
+                        failureReason = lastSessRes?.failureReason,
+                    )
+                ) {
+                    val endMsg = "Session ended at ${nowLogTimestamp()} ($dropReason)"
+                    appendBothDirect(LogLevel.WARN, endMsg, null)
+                    supervisorInReconnectOrTransition = true
+                    if (Mt7601uVpnController.isActive()) {
+                        stopVpnForSupervisorAndAwaitIdle("Session ended: $dropReason")
                     }
-                    if (snap.state != SessionConnectionState.IDLE) {
+                    supervisorInReconnectOrTransition = false
+                    Mt7601uSessionController.releaseSupervisorForeground(
+                        context = appContext,
+                        removeNotification = false,
+                        finalTitle = "Wi-Fi Disconnected (${profile.ssid})",
+                        finalText = endMsg,
+                    )
+                    clearActiveSupervisorProfile()
+                    if (lastSessRes?.failed == true) {
+                        reportQuickConnectFailure(dropReason)
+                    } else {
                         _uiState.update { st ->
-                            st.copy(
-                                quickConnectStatus = QuickConnectStatus.Connecting(
-                                    snap.statusText.ifBlank { "Connecting to \"$trimmedTarget\"..." },
-                                ),
-                            )
+                            st.copy(isQuickScanOrConnectRunning = false, quickConnectStatus = QuickConnectStatus.Idle)
                         }
                     }
-                    delay(150L)
+                    return
                 }
 
-                if (!sessionReady) {
-                    reportQuickConnectFailure("Timed out waiting for Wi-Fi connection and DHCP lease.")
-                    return@launch
+                val recovered = attemptAutoReconnectWithBackoff(profile, dropReason)
+                if (!recovered) {
+                    return
                 }
+                lastNotifSec = -1L
+                continue
+            }
 
-                if (VpnService.prepare(appContext) != null) {
-                    reportQuickConnectFailure("VPN permission not granted. Allow VPN access when prompted.")
-                    return@launch
+            delay(250L)
+        }
+    }
+
+    private suspend fun attemptAutoReconnectWithBackoff(
+        profile: SupervisorSessionProfile,
+        dropReason: String,
+    ): Boolean {
+        supervisorInReconnectOrTransition = true
+        quickConnectOwnsFlow = true
+        lastRecordedDropReason = dropReason
+        val dropTs = nowLogTimestamp()
+        appendBothDirect(
+            LogLevel.WARN,
+            "Wi-Fi link dropped at $dropTs: $dropReason — auto-reconnect with backoff 2s, 5s, 10s",
+            null,
+        )
+
+        val (dropTitle, dropText) = ReconnectBackoffPolicy.formatReconnectingNotification(
+            ssid = profile.ssid,
+            dropReason = dropReason,
+            attempt = 1,
+            maxAttempts = ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS,
+            backoffDelayMs = ReconnectBackoffPolicy.BACKOFF_DELAYS_MS.first(),
+            attemptingNow = false,
+        )
+        Mt7601uSessionController.updateSupervisorNotification(dropTitle, dropText, ongoing = true)
+        _uiState.update {
+            it.copy(
+                quickConnectStatus = QuickConnectStatus.Connecting(dropText),
+                isQuickScanOrConnectRunning = false,
+            )
+        }
+
+        if (Mt7601uVpnController.isActive() || _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE) {
+            stopVpnForSupervisorAndAwaitIdle("Wi-Fi link dropped: $dropReason")
+            if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+            Mt7601uSessionController.updateSupervisorNotification(dropTitle, dropText, ongoing = true)
+        }
+
+        var lastAttemptError: String? = null
+        for (attempt in 1..ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS) {
+            val delayMs = ReconnectBackoffPolicy.delayMsForAttempt(attempt) ?: break
+            val (waitTitle, waitText) = ReconnectBackoffPolicy.formatReconnectingNotification(
+                ssid = profile.ssid,
+                dropReason = dropReason,
+                attempt = attempt,
+                maxAttempts = ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS,
+                backoffDelayMs = delayMs,
+                attemptingNow = false,
+            )
+            Mt7601uSessionController.updateSupervisorNotification(waitTitle, waitText, ongoing = true)
+            _uiState.update { it.copy(quickConnectStatus = QuickConnectStatus.Connecting(waitText)) }
+            appendBothDirect(
+                LogLevel.INFO,
+                "Auto-reconnect attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} scheduled in ${delayMs / 1000L}s (${nowLogTimestamp()})...",
+                null,
+            )
+
+            var slept = 0L
+            while (slept < delayMs) {
+                if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+                if (findTargetWifiUsbDevice() == null && findTargetMassStorageUsbDevice() == null) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged during reconnect wait")
+                    return false
                 }
+                val slice = minOf(150L, delayMs - slept)
+                delay(slice)
+                slept += slice
+            }
 
-                _uiState.update {
-                    it.copy(quickConnectStatus = QuickConnectStatus.Connecting("Starting VPN tunnel..."))
+            if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+
+            val attemptTs = nowLogTimestamp()
+            appendBothDirect(
+                LogLevel.STEP,
+                "Auto-reconnect attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} started at $attemptTs -> \"${profile.ssid}\"",
+                null,
+            )
+            val (tryTitle, tryText) = ReconnectBackoffPolicy.formatReconnectingNotification(
+                ssid = profile.ssid,
+                dropReason = dropReason,
+                attempt = attempt,
+                maxAttempts = ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS,
+                backoffDelayMs = delayMs,
+                attemptingNow = true,
+            )
+            Mt7601uSessionController.updateSupervisorNotification(tryTitle, tryText, ongoing = true)
+            _uiState.update { it.copy(quickConnectStatus = QuickConnectStatus.Connecting(tryText)) }
+
+            val initRes = ensureAdapterInitializedForRadio { stage ->
+                val stageText = "Attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS}: $stage"
+                Mt7601uSessionController.updateSupervisorNotification(tryTitle, stageText, ongoing = true)
+                _uiState.update { it.copy(quickConnectStatus = QuickConnectStatus.Connecting(stageText)) }
+            }
+            val device = initRes.getOrElse { err ->
+                val initErr = err.message ?: "Adapter unavailable"
+                if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+                if (findTargetWifiUsbDevice() == null && findTargetMassStorageUsbDevice() == null) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged during retry $attempt ($initErr)")
+                    return false
                 }
-                val prevVpnRes = Mt7601uVpnController.lastResult.value
-                startVpn()
+                lastAttemptError = initErr
+                appendBothDirect(
+                    LogLevel.WARN,
+                    "Auto-reconnect attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} failed at ${nowLogTimestamp()}: $initErr",
+                    null,
+                )
+                continue
+            }
 
-                val vpnWaitStart = System.currentTimeMillis()
-                while (System.currentTimeMillis() - vpnWaitStart < 20_000L) {
-                    val vSnap = Mt7601uVpnController.snapshot.value
-                    if (vSnap.state == VpnBridgeState.ACTIVE) {
-                        quickConnectOwnsFlow = false
-                        syncQuickConnectStatusFromControllers()
-                        return@launch
+            val connectErr = startSessionAndAwaitConnected(device, profile)
+            if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+
+            if (connectErr == null) {
+                val okTs = nowLogTimestamp()
+                appendBothDirect(
+                    LogLevel.SUCCESS,
+                    "Auto-reconnect succeeded at $okTs (attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS}) -> \"${profile.ssid}\"",
+                    "Recovered from drop: $dropReason",
+                )
+                if (profile.wantVpn) {
+                    val vpnErr = startAndAwaitVpnReady(profile, isReconnect = true)
+                    if (vpnErr != null) {
+                        if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+                        if (findTargetWifiUsbDevice() == null) {
+                            enterUsbUnpluggedWaitState(profile, "USB unplugged while re-establishing VPN")
+                            return false
+                        }
+                        lastAttemptError = vpnErr
+                        appendBothDirect(
+                            LogLevel.WARN,
+                            "VPN re-establish failed at ${nowLogTimestamp()} on attempt $attempt: $vpnErr",
+                            null,
+                        )
+                        stopVpnForSupervisorAndAwaitIdle(vpnErr)
+                        stopSessionForSupervisorAndAwaitIdle(vpnErr, detached = false)
+                        continue
                     }
-                    if (vSnap.state == VpnBridgeState.FAIL_CLOSED) {
-                        val vRes = Mt7601uVpnController.lastResult.value
-                        reportQuickConnectFailure(vRes?.failureReason ?: vSnap.statusText)
-                        return@launch
-                    }
-                    val vResNow = Mt7601uVpnController.lastResult.value
-                    if (vResNow != null && vResNow !== prevVpnRes && vSnap.state == VpnBridgeState.IDLE) {
-                        reportQuickConnectFailure(vResNow.failureReason ?: vResNow.summaryHeadline)
-                        return@launch
-                    }
-                    delay(100L)
                 }
-
-                reportQuickConnectFailure("Timed out starting VPN tunnel.")
-            } catch (ce: CancellationException) {
-                throw ce
-            } finally {
                 quickConnectOwnsFlow = false
-                _uiState.update { st ->
-                    st.copy(isQuickScanOrConnectRunning = false)
-                }
+                supervisorInReconnectOrTransition = false
                 syncQuickConnectStatusFromControllers()
+                return true
+            } else {
+                // Ensure session fully stopped before next backoff attempt
+                if (Mt7601uSessionController.isActive()) {
+                    stopSessionForSupervisorAndAwaitIdle("Retry $attempt cleanup", detached = findTargetWifiUsbDevice() == null)
+                }
+                if (manualDisconnectRequested || awaitingUsbReplugResume) return false
+                if (findTargetWifiUsbDevice() == null && findTargetMassStorageUsbDevice() == null) {
+                    enterUsbUnpluggedWaitState(profile, "USB unplugged during retry $attempt ($connectErr)")
+                    return false
+                }
+                lastAttemptError = connectErr
+                appendBothDirect(
+                    LogLevel.WARN,
+                    "Auto-reconnect attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} failed at ${nowLogTimestamp()}: $connectErr",
+                    null,
+                )
+            }
+        }
+
+        val failTs = nowLogTimestamp()
+        val detail = lastAttemptError ?: "All ${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} reconnect attempts failed"
+        val failMsg = "Auto-reconnect FAILED at $failTs after ${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS} attempts (Drop: $dropReason; Last: $detail)"
+        appendBothDirect(LogLevel.ERROR, failMsg, null)
+        quickConnectOwnsFlow = false
+        supervisorInReconnectOrTransition = false
+        val (failTitle, failNotifText) = ReconnectBackoffPolicy.formatFailedNotification(
+            ssid = profile.ssid,
+            dropReason = dropReason,
+            errorDetail = detail,
+        )
+        Mt7601uSessionController.releaseSupervisorForeground(
+            context = appContext,
+            removeNotification = false,
+            finalTitle = failTitle,
+            finalText = failNotifText,
+        )
+        clearActiveSupervisorProfile()
+        reportQuickConnectFailure(failMsg)
+        return false
+    }
+
+    private fun handleSupervisorUsbDetached(reason: String) {
+        val profile = activeSupervisorProfile ?: return
+        if (manualDisconnectRequested || awaitingUsbReplugResume) return
+        enterUsbUnpluggedWaitState(profile, reason)
+    }
+
+    private fun enterUsbUnpluggedWaitState(
+        profile: SupervisorSessionProfile,
+        reason: String,
+    ) {
+        if (manualDisconnectRequested || awaitingUsbReplugResume) return
+        awaitingUsbReplugResume = true
+        supervisorInReconnectOrTransition = true
+        quickConnectOwnsFlow = true
+        lastRecordedDropReason = reason
+
+        val ts = nowLogTimestamp()
+        appendBothDirect(
+            LogLevel.WARN,
+            "USB dongle unplugged at $ts: $reason — stopping VPN & session cleanly; waiting to resume \"${profile.ssid}\"",
+            null,
+        )
+
+        val (notifTitle, notifText) = ReconnectBackoffPolicy.formatUsbUnpluggedNotification(profile.ssid, reason)
+        Mt7601uSessionController.setSupervisorHoldForeground(true)
+        Mt7601uSessionController.updateSupervisorNotification(notifTitle, notifText, ongoing = true)
+        _uiState.update {
+            it.copy(
+                isQuickScanOrConnectRunning = false,
+                firmwareState = if (findTargetWifiUsbDevice() == null) {
+                    it.firmwareState.copy(firmwareRunning = null, lastComReg0Value = null)
+                } else {
+                    it.firmwareState
+                },
+                mt7601uRxdcCalResult = if (findTargetWifiUsbDevice() == null) null else it.mt7601uRxdcCalResult,
+                quickConnectStatus = QuickConnectStatus.Connecting(notifText),
+            )
+        }
+
+        // Hand off lifecycle from supervisorJob to usbReplugWatcherJob
+        val oldSupervisor = supervisorJob
+        supervisorJob = null
+        usbReplugWatcherJob?.cancel()
+        usbReplugWatcherJob = viewModelScope.launch {
+            if (oldSupervisor != null && oldSupervisor.isActive && oldSupervisor !== coroutineContext[Job]) {
+                oldSupervisor.cancel()
+            }
+            if (Mt7601uVpnController.isActive() || _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE) {
+                stopVpnForSupervisorAndAwaitIdle("USB dongle unplugged")
+            }
+            if (Mt7601uSessionController.isActive()) {
+                stopSessionForSupervisorAndAwaitIdle("USB dongle unplugged", detached = true)
+            }
+            if (manualDisconnectRequested) return@launch
+
+            Mt7601uSessionController.updateSupervisorNotification(notifTitle, notifText, ongoing = true)
+            _uiState.update {
+                it.copy(quickConnectStatus = QuickConnectStatus.Connecting(notifText))
+            }
+
+            // Drain any stale attach signals before waiting
+            while (usbAttachSignalChannel.tryReceive().isSuccess) Unit
+
+            while (isActive && !manualDisconnectRequested && awaitingUsbReplugResume) {
+                val presentDev = findTargetWifiUsbDevice() ?: findTargetMassStorageUsbDevice()
+                if (presentDev != null) {
+                    delay(500L)
+                    refreshDevices(silent = true)
+                    val stableDev = findTargetWifiUsbDevice() ?: findTargetMassStorageUsbDevice()
+                    if (stableDev != null && !manualDisconnectRequested && awaitingUsbReplugResume) {
+                        val devLabel = formatVidPid(stableDev.vendorId, stableDev.productId)
+                        appendBothDirect(
+                            LogLevel.STEP,
+                            "USB dongle returned ($devLabel) at ${nowLogTimestamp()} — resuming \"${profile.ssid}\"...",
+                            null,
+                        )
+                        awaitingUsbReplugResume = false
+                        Mt7601uSessionController.updateSupervisorNotification(
+                            title = "USB Resuming (${profile.ssid})",
+                            text = "Dongle $devLabel returned — initializing...",
+                            ongoing = true,
+                        )
+                        _uiState.update {
+                            it.copy(quickConnectStatus = QuickConnectStatus.Connecting("Dongle returned ($devLabel) — resuming..."))
+                        }
+                        val resumedJob = viewModelScope.launch {
+                            runSupervisorAttachAndConnect(profile, isUsbResume = true)
+                        }
+                        quickConnectJob = resumedJob
+                        supervisorJob = resumedJob
+                        return@launch
+                    }
+                }
+                withTimeoutOrNull(1_000L) {
+                    usbAttachSignalChannel.receive()
+                }
             }
         }
     }
 
-    fun disconnectFullSequence() {
+    private suspend fun stopVpnForSupervisorAndAwaitIdle(reason: String) {
+        if (!Mt7601uVpnController.isActive() && _uiState.value.vpnSnapshot.state == VpnBridgeState.IDLE) {
+            return
+        }
+        Mt7601uVpnController.stopVpn(appContext, reason)
+        val deadline = System.currentTimeMillis() + 6_000L
+        while (System.currentTimeMillis() < deadline) {
+            if (!Mt7601uVpnController.isActive() && _uiState.value.vpnSnapshot.state == VpnBridgeState.IDLE) {
+                break
+            }
+            delay(100L)
+        }
+    }
+
+    private suspend fun stopSessionForSupervisorAndAwaitIdle(reason: String, detached: Boolean) {
+        if (!Mt7601uSessionController.isActive() && _uiState.value.sessionSnapshot.state == SessionConnectionState.IDLE) {
+            return
+        }
+        Mt7601uSessionController.requestDisconnectAndAwaitResult(
+            context = appContext,
+            reason = reason,
+            timeoutMs = 6_000L,
+            detached = detached,
+        )
+    }
+
+    private fun handleExternalManualStop(reason: String) {
+        if (manualDisconnectRequested && activeSupervisorProfile == null && !awaitingUsbReplugResume) {
+            return
+        }
+        appendBothDirect(
+            LogLevel.STEP,
+            "Stopped cleanly ($reason) at ${nowLogTimestamp()}",
+            null,
+        )
+        stopSupervisorOnUserRequest()
+        Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
+        if (Mt7601uVpnController.isActive()) {
+            Mt7601uVpnController.stopVpn(appContext, reason)
+        }
+        if (Mt7601uSessionController.isActive()) {
+            Mt7601uSessionController.requestDisconnect(appContext, reason, detached = false)
+        }
+        _uiState.update {
+            it.copy(
+                isQuickScanOrConnectRunning = false,
+                quickConnectStatus = QuickConnectStatus.Idle,
+            )
+        }
+    }
+
+    private fun setActiveSupervisorProfile(
+        ssid: String,
+        passphraseChars: CharArray,
+        wantVpn: Boolean,
+    ): SupervisorSessionProfile {
+        activeSupervisorProfile?.zero()
+        val created = SupervisorSessionProfile(
+            ssid = ssid.trim(),
+            passphraseChars = passphraseChars,
+            wantVpn = wantVpn,
+        )
+        activeSupervisorProfile = created
+        return created
+    }
+
+    private fun clearActiveSupervisorProfile() {
+        activeSupervisorProfile?.zero()
+        activeSupervisorProfile = null
+    }
+
+    private fun stopSupervisorOnUserRequest() {
+        manualDisconnectRequested = true
+        awaitingUsbReplugResume = false
+        supervisorInReconnectOrTransition = false
+        quickConnectOwnsFlow = false
         quickConnectJob?.cancel()
         quickConnectJob = null
-        quickConnectOwnsFlow = false
+        supervisorJob?.cancel()
+        supervisorJob = null
+        usbReplugWatcherJob?.cancel()
+        usbReplugWatcherJob = null
+        clearActiveSupervisorProfile()
+    }
+
+    private fun nowLogTimestamp(): String = timeFormatter.format(Date())
+
+    fun disconnectFullSequence() {
+        val ts = nowLogTimestamp()
+        if (supervisorJob?.isActive == true || awaitingUsbReplugResume || activeSupervisorProfile != null) {
+            appendBothDirect(LogLevel.STEP, "Disconnect requested by user at $ts", null)
+        }
+        stopSupervisorOnUserRequest()
+        Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         _uiState.update {
             it.copy(
                 isQuickScanOrConnectRunning = false,
@@ -8813,14 +9552,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
         if (Mt7601uVpnController.isActive() || _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE) {
-            stopVpn()
+            Mt7601uVpnController.stopVpn(appContext, "User Stop VPN")
         } else if (Mt7601uSessionController.isActive() || _uiState.value.sessionSnapshot.state != SessionConnectionState.IDLE) {
-            disconnectSession()
+            Mt7601uSessionController.requestDisconnect(appContext, "User Disconnect", detached = false)
         }
     }
 
     private fun syncQuickConnectStatusFromControllers() {
-        if (quickConnectOwnsFlow) return
+        if (quickConnectOwnsFlow || awaitingUsbReplugResume || supervisorInReconnectOrTransition) return
         _uiState.update { st ->
             if (st.isRunningPassiveScan || st.isRunningActiveScan) {
                 return@update st
@@ -9316,6 +10055,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     override fun onCleared() {
         super.onCleared()
         quickConnectJob?.cancel()
+        supervisorJob?.cancel()
+        usbReplugWatcherJob?.cancel()
+        clearActiveSupervisorProfile()
         pendingPermissionDeferred?.cancel()
         pendingPermissionDeferred = null
         reenumerationTimeoutJob?.cancel()

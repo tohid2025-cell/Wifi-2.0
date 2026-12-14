@@ -40,17 +40,33 @@ object Mt7601uSessionController {
         val log: (LogLevel, String, String?) -> Unit,
         val fullLog: (LogLevel, String, String?) -> Unit,
         val onMacRestoreCriticalError: (String) -> Unit,
+        val exitOnDropForSupervisor: Boolean = false,
     ) {
         fun zeroPassphrase() {
             passphraseChars.fill('\u0000')
         }
     }
 
+    data class NotificationStatus(
+        val title: String,
+        val text: String,
+        val ongoing: Boolean = true,
+    )
+
     private val _snapshot = MutableStateFlow(Mt7601uSessionSnapshot())
     val snapshot: StateFlow<Mt7601uSessionSnapshot> = _snapshot.asStateFlow()
 
     private val _lastResult = MutableStateFlow<Mt7601uSessionResult?>(null)
     val lastResult: StateFlow<Mt7601uSessionResult?> = _lastResult.asStateFlow()
+
+    private val _notificationState = MutableStateFlow<NotificationStatus?>(null)
+    val notificationState: StateFlow<NotificationStatus?> = _notificationState.asStateFlow()
+
+    private val _manualStopSignal = MutableStateFlow(0L)
+    val manualStopSignal: StateFlow<Long> = _manualStopSignal.asStateFlow()
+
+    private val _lastDropReason = MutableStateFlow<String?>(null)
+    val lastDropReason: StateFlow<String?> = _lastDropReason.asStateFlow()
 
     @Volatile
     private var pendingConfig: PendingLaunchConfig? = null
@@ -60,11 +76,17 @@ object Mt7601uSessionController {
     private var lastVpnTelemetry: Mt7601uSessionEngine.VpnSessionTelemetry? = null
     @Volatile
     private var pendingResultWaiter: kotlinx.coroutines.CompletableDeferred<Mt7601uSessionResult>? = null
+    @Volatile
+    private var supervisorHoldForeground: Boolean = false
+    @Volatile
+    private var serviceRunning: Boolean = false
 
     fun isActive(): Boolean {
         val st = _snapshot.value.state
         return st != SessionConnectionState.IDLE
     }
+
+    fun hasActiveEngine(): Boolean = activeEngine != null
 
     fun isDataPathReady(): Boolean = activeEngine?.isDataPathReady() == true
 
@@ -88,17 +110,65 @@ object Mt7601uSessionController {
     fun sendVpnArpProbe(targetIpBytes: ByteArray): Boolean =
         activeEngine?.sendVpnArpProbe(targetIpBytes) ?: false
 
+    fun setSupervisorHoldForeground(hold: Boolean) {
+        supervisorHoldForeground = hold
+    }
+
+    fun shouldHoldForeground(): Boolean = supervisorHoldForeground
+
+    fun updateSupervisorNotification(title: String, text: String, ongoing: Boolean = true) {
+        _notificationState.value = NotificationStatus(title = title, text = text, ongoing = ongoing)
+    }
+
+    fun releaseSupervisorForeground(
+        context: Context,
+        removeNotification: Boolean,
+        finalTitle: String? = null,
+        finalText: String? = null,
+    ) {
+        supervisorHoldForeground = false
+        if (removeNotification) {
+            _notificationState.value = null
+        } else if (!finalTitle.isNullOrBlank()) {
+            _notificationState.value = NotificationStatus(
+                title = finalTitle,
+                text = finalText.orEmpty(),
+                ongoing = false,
+            )
+        }
+        if (serviceRunning) {
+            val intent = Intent(context, Mt7601uSessionService::class.java).apply {
+                action = Mt7601uSessionService.ACTION_STOP_SUPERVISOR
+                putExtra(Mt7601uSessionService.EXTRA_REMOVE_NOTIFICATION, removeNotification)
+                putExtra(Mt7601uSessionService.EXTRA_FINAL_TITLE, finalTitle)
+                putExtra(Mt7601uSessionService.EXTRA_FINAL_TEXT, finalText)
+            }
+            runCatching { context.startService(intent) }
+        } else if (!removeNotification && !finalTitle.isNullOrBlank()) {
+            Mt7601uSessionService.postStandaloneFinalNotification(context, finalTitle, finalText.orEmpty())
+        }
+    }
+
+    internal fun setServiceRunning(running: Boolean) {
+        serviceRunning = running
+    }
+
+    internal fun notifyManualDisconnectRequested() {
+        _manualStopSignal.value = _manualStopSignal.value + 1L
+    }
+
     suspend fun requestDisconnectAndAwaitResult(
         context: Context,
         reason: String,
         timeoutMs: Long = 8_000L,
+        detached: Boolean = false,
     ): Mt7601uSessionResult? {
         if (activeEngine == null && _snapshot.value.state == SessionConnectionState.IDLE) {
             return _lastResult.value
         }
         val deferred = kotlinx.coroutines.CompletableDeferred<Mt7601uSessionResult>()
         pendingResultWaiter = deferred
-        requestDisconnect(context, reason, detached = false)
+        requestDisconnect(context, reason, detached = detached)
         val res = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
         if (pendingResultWaiter === deferred) {
             pendingResultWaiter = null
@@ -110,11 +180,20 @@ object Mt7601uSessionController {
         pendingConfig?.zeroPassphrase()
         pendingConfig = config
         lastVpnTelemetry = null
+        _lastDropReason.value = null
+        val cleanSsid = config.targetSsid.trim().ifBlank { "Wi-Fi" }
         _snapshot.value = Mt7601uSessionSnapshot(
             state = SessionConnectionState.CONNECTING,
             statusText = "Starting foreground session...",
-            ssid = config.targetSsid.trim(),
+            ssid = cleanSsid,
         )
+        if (_notificationState.value == null || !supervisorHoldForeground) {
+            _notificationState.value = NotificationStatus(
+                title = "Wi-Fi Connecting ($cleanSsid)",
+                text = "Starting foreground session...",
+                ongoing = true,
+            )
+        }
         val intent = Intent(context, Mt7601uSessionService::class.java).apply {
             action = Mt7601uSessionService.ACTION_START
         }
@@ -136,12 +215,16 @@ object Mt7601uSessionController {
                 state = SessionConnectionState.IDLE,
                 statusText = "Idle",
             )
-            val intent = Intent(context, Mt7601uSessionService::class.java).apply {
-                action = Mt7601uSessionService.ACTION_DISCONNECT
+            if (!supervisorHoldForeground) {
+                val intent = Intent(context, Mt7601uSessionService::class.java).apply {
+                    action = Mt7601uSessionService.ACTION_DISCONNECT
+                }
+                runCatching { context.stopService(intent) }
             }
-            runCatching { context.stopService(intent) }
         }
     }
+
+    internal fun hasPendingConfig(): Boolean = pendingConfig != null
 
     internal fun consumePendingConfig(): PendingLaunchConfig? {
         val cfg = pendingConfig
@@ -164,8 +247,11 @@ object Mt7601uSessionController {
 
     internal fun publishResult(result: Mt7601uSessionResult) {
         activeEngine?.let { lastVpnTelemetry = it.currentVpnTelemetry() }
+        _lastDropReason.value = result.dropReason
         _lastResult.value = result
-        pendingResultWaiter?.complete(result)
+        val waiter = pendingResultWaiter
+        pendingResultWaiter = null
+        waiter?.complete(result)
     }
 
     fun clearResult() {
@@ -178,8 +264,49 @@ class Mt7601uSessionService : Service() {
     companion object {
         const val ACTION_START = "com.example.usb.ACTION_START_MT7601U_SESSION"
         const val ACTION_DISCONNECT = "com.example.usb.ACTION_DISCONNECT_MT7601U_SESSION"
+        const val ACTION_STOP_SUPERVISOR = "com.example.usb.ACTION_STOP_MT7601U_SUPERVISOR"
+        const val EXTRA_REMOVE_NOTIFICATION = "extra_remove_notification"
+        const val EXTRA_FINAL_TITLE = "extra_final_title"
+        const val EXTRA_FINAL_TEXT = "extra_final_text"
         private const val CHANNEL_ID = "mt7601u_session_channel"
         private const val NOTIFICATION_ID = 1701
+
+        internal fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    val ch = NotificationChannel(
+                        CHANNEL_ID,
+                        "MT7601U Persistent Session",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "Keeps the MT7601U USB Wi-Fi connection alive."
+                    }
+                    nm.createNotificationChannel(ch)
+                }
+            }
+        }
+
+        internal fun postStandaloneFinalNotification(context: Context, title: String, text: String) {
+            ensureNotificationChannel(context)
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val openIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setOngoing(false)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openIntent)
+                .build()
+            runCatching { nm.notify(NOTIFICATION_ID, notif) }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -189,17 +316,47 @@ class Mt7601uSessionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureNotificationChannel()
+        Mt7601uSessionController.setServiceRunning(true)
+        ensureNotificationChannel(this)
+        serviceScope.launch {
+            Mt7601uSessionController.notificationState.collect { status ->
+                if (status != null) {
+                    updateNotification(status.title, status.text, status.ongoing)
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
+                Mt7601uSessionController.notifyManualDisconnectRequested()
+                Mt7601uSessionController.setSupervisorHoldForeground(false)
                 Mt7601uSessionController.requestDisconnect(this, "Notification Disconnect")
+                if (!Mt7601uSessionController.hasActiveEngine()) {
+                    stopSelfCleanly(removeNotification = true)
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_SUPERVISOR -> {
+                val remove = intent.getBooleanExtra(EXTRA_REMOVE_NOTIFICATION, true)
+                val finalTitle = intent.getStringExtra(EXTRA_FINAL_TITLE)
+                val finalText = intent.getStringExtra(EXTRA_FINAL_TEXT)
+                if (!Mt7601uSessionController.hasActiveEngine()) {
+                    if (!remove && !finalTitle.isNullOrBlank()) {
+                        updateNotification(finalTitle, finalText.orEmpty(), ongoing = false)
+                    }
+                    stopSelfCleanly(removeNotification = remove)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val notification = buildNotification("Connecting MT7601U session...")
+                val initial = Mt7601uSessionController.notificationState.value
+                val notification = buildNotification(
+                    title = initial?.title ?: "MT7601U Session (Step 17a)",
+                    contentText = initial?.text ?: "Connecting MT7601U session...",
+                    ongoing = initial?.ongoing ?: true,
+                )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -216,14 +373,34 @@ class Mt7601uSessionService : Service() {
     }
 
     private fun launchSessionIfIdle() {
+        val currentJob = sessionJob
+        if (currentJob?.isActive == true) {
+            if (Mt7601uSessionController.hasActiveEngine()) return
+            // Previous session exited engine.run() and is finishing its finally block; join then launch.
+            serviceScope.launch {
+                runCatching { currentJob.join() }
+                if (Mt7601uSessionController.hasPendingConfig()) {
+                    startPendingEngineInternal()
+                }
+            }
+            return
+        }
+        startPendingEngineInternal()
+    }
+
+    private fun startPendingEngineInternal() {
         if (sessionJob?.isActive == true) return
         val cfg = Mt7601uSessionController.consumePendingConfig() ?: run {
-            stopSelfCleanly()
+            if (!Mt7601uSessionController.shouldHoldForeground()) {
+                stopSelfCleanly(removeNotification = true)
+            }
             return
         }
         val usbManager = getSystemService(Context.USB_SERVICE) as? UsbManager ?: run {
             cfg.zeroPassphrase()
-            stopSelfCleanly()
+            if (!Mt7601uSessionController.shouldHoldForeground()) {
+                stopSelfCleanly(removeNotification = true)
+            }
             return
         }
 
@@ -237,80 +414,79 @@ class Mt7601uSessionService : Service() {
             fullLog = cfg.fullLog,
             onSnapshot = { snap ->
                 Mt7601uSessionController.updateSnapshot(snap)
-                updateNotification(snap.statusText)
+                if (!cfg.exitOnDropForSupervisor && !Mt7601uSessionController.shouldHoldForeground()) {
+                    updateNotification("MT7601U Session (Step 17a)", snap.statusText, ongoing = true)
+                }
             },
             onMacRestoreCriticalError = cfg.onMacRestoreCriticalError,
+            exitOnDropForSupervisor = cfg.exitOnDropForSupervisor,
         )
         cfg.zeroPassphrase()
         Mt7601uSessionController.attachEngine(engine)
 
         sessionJob = serviceScope.launch {
+            var result: Mt7601uSessionResult? = null
             try {
-                val result = engine.run()
-                Mt7601uSessionController.publishResult(result)
+                result = engine.run()
             } finally {
                 Mt7601uSessionController.attachEngine(null)
-                stopSelfCleanly()
+                if (result != null) {
+                    Mt7601uSessionController.publishResult(result)
+                }
+                if (!Mt7601uSessionController.shouldHoldForeground() &&
+                    !Mt7601uSessionController.hasPendingConfig()
+                ) {
+                    stopSelfCleanly(removeNotification = true)
+                }
             }
         }
     }
 
-    private fun stopSelfCleanly() {
+    private fun stopSelfCleanly(removeNotification: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopForeground(if (removeNotification) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
         } else {
             @Suppress("DEPRECATION")
-            stopForeground(true)
+            stopForeground(removeNotification)
         }
         stopSelf()
     }
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java) ?: return
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                val ch = NotificationChannel(
-                    CHANNEL_ID,
-                    "MT7601U Persistent Session",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = "Keeps the MT7601U USB Wi-Fi connection alive."
-                }
-                nm.createNotificationChannel(ch)
-            }
-        }
-    }
-
-    private fun updateNotification(contentText: String) {
+    private fun updateNotification(title: String, contentText: String, ongoing: Boolean) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(contentText))
+        runCatching { nm.notify(NOTIFICATION_ID, buildNotification(title, contentText, ongoing)) }
     }
 
-    private fun buildNotification(contentText: String): Notification {
+    private fun buildNotification(title: String, contentText: String, ongoing: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val disconnectIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, Mt7601uSessionService::class.java).apply { action = ACTION_DISCONNECT },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("MT7601U Session (Step 17a)")
+            .setContentTitle(title)
             .setContentText(contentText)
-            .setOngoing(true)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Disconnect", disconnectIntent)
-            .build()
+        if (ongoing) {
+            val disconnectIntent = PendingIntent.getService(
+                this,
+                1,
+                Intent(this, Mt7601uSessionService::class.java).apply { action = ACTION_DISCONNECT },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, "Disconnect", disconnectIntent)
+        }
+        return builder.build()
     }
 
     override fun onDestroy() {
+        Mt7601uSessionController.setServiceRunning(false)
+        Mt7601uSessionController.setSupervisorHoldForeground(false)
         Mt7601uSessionController.requestDisconnect(this, "Service Destroyed")
         serviceScope.cancel()
         super.onDestroy()
