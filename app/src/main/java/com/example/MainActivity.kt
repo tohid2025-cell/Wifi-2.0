@@ -27,6 +27,7 @@ class MainActivity : ComponentActivity() {
                 UsbSwitcherScreen(
                     state = state,
                     onRefreshDevices = { viewModel.refreshDevices(silent = false) },
+                    onRetryDongleLookup = viewModel::retryOnlineUsbLookup,
                     onRunAll = viewModel::runAllSteps,
                     onStartStandardSwitch = viewModel::startStandardSwitch,
                     onInspectMt7601u = viewModel::inspectMt7601uAndReadRegisters,

@@ -59,4 +59,11 @@
     <string name="action_quick_disconnect">Disconnect</string>
     <string name="title_quick_connect">Wi-Fi &amp; VPN Connect</string>
     <string name="label_save_credentials">Save SSID &amp; password locally (encrypted)</string>
+    <string name="nav_switcher_vpn">Wi-Fi &amp; VPN</string>
+    <string name="nav_dongle_info">Dongle Info</string>
+    <string name="title_dongle_info">Dongle Info</string>
+    <string name="action_refresh_short">Refresh</string>
+    <string name="action_copy_usb_id">Copy ID</string>
+    <string name="action_retry_online_lookup">Retry Online</string>
+    <string name="title_known_chips_table">Built-in Known Wi-Fi Chips</string>
 </resources>

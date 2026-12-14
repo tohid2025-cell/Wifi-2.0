@@ -76,14 +76,29 @@ data class UsbDeviceSummary(
     val manufacturerName: String?,
     val hasPermission: Boolean,
     val interfaces: List<UsbInterfaceSummary>,
+    val deviceClass: Int = 0,
+    val deviceSubclass: Int = 0,
+    val deviceProtocol: Int = 0,
+    val usbVersion: String? = null,
 ) {
     fun vidPidHex(): String = "%04X:%04X".format(vendorId, productId)
+    val totalEndpointCount: Int
+        get() = interfaces.sumOf { it.endpoints.size }
     val isMassStorageTarget: Boolean
         get() = vendorId == UsbTargetConstants.TARGET_VID &&
             productId == UsbTargetConstants.TARGET_MASS_STORAGE_PID
     val isWifiTarget: Boolean
         get() = vendorId == UsbTargetConstants.TARGET_VID &&
             productId == UsbTargetConstants.TARGET_WIFI_PID
+
+    fun usbClassDescription(): String =
+        DongleChipCatalog.formatDeviceClass(deviceClass, deviceSubclass, deviceProtocol, interfaces)
+
+    fun usbSpeedDescription(): String =
+        DongleChipCatalog.inferUsbSpeed(usbVersion, interfaces)
+
+    fun isUnknownToBuiltInCatalog(): Boolean =
+        DongleChipCatalog.lookupBuiltInChip(vendorId, productId) == null
 }
 
 data class SwitchMessagePreset(
@@ -1039,5 +1054,6 @@ data class UsbSwitcherUiState(
     val secondaryHexInput: String? = null,
     val firmwareState: FirmwareUiState = FirmwareUiState(),
     val updateState: UpdateUiState = UpdateUiState(),
+    val onlineUsbLookupById: Map<String, OnlineLookupState> = emptyMap(),
     val logs: List<LogEntry> = emptyList(),
 )

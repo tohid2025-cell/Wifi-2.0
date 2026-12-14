@@ -92,6 +92,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     private var supervisorJob: Job? = null
     private var usbReplugWatcherJob: Job? = null
     private val usbAttachSignalChannel = Channel<Unit>(Channel.CONFLATED)
+    private val onlineLookupInFlight = mutableSetOf<String>()
     @Volatile
     private var activeSupervisorProfile: SupervisorSessionProfile? = null
     @Volatile
@@ -739,6 +740,76 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     "USB scan: ${devices.size} device(s) found",
                     summaryLines,
                 )
+            }
+        }
+
+        triggerOnlineLookupsForUnknownDevices(devices, forceRefresh = false)
+    }
+
+    fun retryOnlineUsbLookup(vidPid: String) {
+        val normalized = vidPid.trim().uppercase(Locale.US)
+        val matchingDevice = _uiState.value.connectedDevices.firstOrNull {
+            it.vidPidHex().uppercase(Locale.US) == normalized
+        } ?: return
+        if (DongleChipCatalog.lookupBuiltInChip(matchingDevice.vendorId, matchingDevice.productId) != null) {
+            return
+        }
+        triggerOnlineLookupsForUnknownDevices(listOf(matchingDevice), forceRefresh = true)
+    }
+
+    private fun triggerOnlineLookupsForUnknownDevices(
+        devices: List<UsbDeviceSummary>,
+        forceRefresh: Boolean,
+    ) {
+        for (dev in devices) {
+            if (DongleChipCatalog.lookupBuiltInChip(dev.vendorId, dev.productId) != null) {
+                continue
+            }
+            val vidPid = dev.vidPidHex().uppercase(Locale.US)
+            if (!forceRefresh) {
+                val existingState = _uiState.value.onlineUsbLookupById[vidPid]
+                if (existingState is OnlineLookupState.Found || existingState is OnlineLookupState.Loading) {
+                    continue
+                }
+                val cached = UsbIdsLookupRepository.getCachedEntry(appContext, dev.vendorId, dev.productId)
+                if (cached != null) {
+                    _uiState.update { current ->
+                        current.copy(
+                            onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Found(cached)),
+                        )
+                    }
+                    continue
+                }
+            }
+
+            synchronized(onlineLookupInFlight) {
+                if (!onlineLookupInFlight.add(vidPid)) continue
+            }
+
+            _uiState.update { current ->
+                current.copy(
+                    onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Loading),
+                )
+            }
+
+            viewModelScope.launch {
+                try {
+                    val result = UsbIdsLookupRepository.lookupVendorProduct(
+                        context = appContext,
+                        vendorId = dev.vendorId,
+                        productId = dev.productId,
+                        forceRefresh = forceRefresh,
+                    )
+                    _uiState.update { current ->
+                        current.copy(
+                            onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to result),
+                        )
+                    }
+                } finally {
+                    synchronized(onlineLookupInFlight) {
+                        onlineLookupInFlight.remove(vidPid)
+                    }
+                }
             }
         }
     }
@@ -10047,6 +10118,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             manufacturerName = manufacturerName,
             hasPermission = hasPermission,
             interfaces = ifaces,
+            deviceClass = deviceClass,
+            deviceSubclass = deviceSubclass,
+            deviceProtocol = deviceProtocol,
+            usbVersion = runCatching { version }.getOrNull(),
         )
     }
 

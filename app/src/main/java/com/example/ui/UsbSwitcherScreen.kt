@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -76,6 +77,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -92,8 +98,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -130,11 +139,17 @@ import com.example.usb.VpnBridgeState
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+private enum class AppDestination {
+    SWITCHER,
+    DONGLE_INFO,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
     onRefreshDevices: () -> Unit,
+    onRetryDongleLookup: (String) -> Unit,
     onRunAll: () -> Unit,
     onStartStandardSwitch: () -> Unit,
     onInspectMt7601u: () -> Unit,
@@ -262,6 +277,19 @@ fun UsbSwitcherScreen(
         }
     }
 
+    var activeDestination by rememberSaveable { mutableStateOf(AppDestination.SWITCHER) }
+
+    BackHandler(enabled = activeDestination == AppDestination.DONGLE_INFO) {
+        activeDestination = AppDestination.SWITCHER
+    }
+
+    val copyUsbIdWithNotice: (String) -> Unit = { usbId ->
+        clipboard.setText(AnnotatedString(usbId))
+        scope.launch {
+            snackbarHostState.showSnackbar("Copied USB ID: $usbId")
+        }
+    }
+
     if (state.updateState.showUpdateDialog) {
         GitHubUpdateDialog(
             updateState = state.updateState,
@@ -272,11 +300,59 @@ fun UsbSwitcherScreen(
         )
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 760.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!isWide) {
+                    NavigationBar(
+                        windowInsets = NavigationBarDefaults.windowInsets,
+                    ) {
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.SWITCHER,
+                            onClick = { activeDestination = AppDestination.SWITCHER },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Wifi,
+                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
+                            modifier = Modifier.testTag("nav_switcher_tab"),
+                        )
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.DONGLE_INFO,
+                            onClick = {
+                                activeDestination = AppDestination.DONGLE_INFO
+                                onRefreshDevices()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (state.connectedDevices.isNotEmpty()) {
+                                            Badge {
+                                                Text("${state.connectedDevices.size}")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.nav_dongle_info),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_dongle_info)) },
+                            modifier = Modifier.testTag("nav_dongle_info_tab"),
+                        )
+                    }
+                }
+            },
         topBar = {
             TopAppBar(
                 title = {
@@ -362,20 +438,70 @@ fun UsbSwitcherScreen(
             )
         },
     ) { innerPadding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            val isWide = maxWidth >= 760.dp
-
             if (isWide) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(innerPadding),
                 ) {
+                    NavigationRail {
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.SWITCHER,
+                            onClick = { activeDestination = AppDestination.SWITCHER },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Wifi,
+                                    contentDescription = stringResource(R.string.nav_switcher_vpn),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_switcher_vpn)) },
+                            modifier = Modifier.testTag("rail_switcher_tab"),
+                        )
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.DONGLE_INFO,
+                            onClick = {
+                                activeDestination = AppDestination.DONGLE_INFO
+                                onRefreshDevices()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (state.connectedDevices.isNotEmpty()) {
+                                            Badge {
+                                                Text("${state.connectedDevices.size}")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.nav_dongle_info),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_dongle_info)) },
+                            modifier = Modifier.testTag("rail_dongle_info_tab"),
+                        )
+                    }
+
+                    if (activeDestination == AppDestination.DONGLE_INFO) {
+                        DongleInfoScreen(
+                            state = state,
+                            onRefreshDevices = onRefreshDevices,
+                            onRetryOnlineLookup = onRetryDongleLookup,
+                            onCopyVidPid = copyUsbIdWithNotice,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
                     Column(
                         modifier = Modifier
                             .weight(0.46f)
@@ -464,16 +590,33 @@ fun UsbSwitcherScreen(
                             .weight(0.54f)
                             .fillMaxHeight(),
                     )
+                        }
+                    }
                 }
+            } else if (activeDestination == AppDestination.DONGLE_INFO) {
+                DongleInfoScreen(
+                    state = state,
+                    onRefreshDevices = onRefreshDevices,
+                    onRetryOnlineLookup = onRetryDongleLookup,
+                    onCopyVidPid = copyUsbIdWithNotice,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
             } else {
                 Column(
                     modifier = Modifier
-                        .widthIn(max = 640.dp)
-                        .align(Alignment.TopCenter)
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(innerPadding),
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 640.dp)
+                            .align(Alignment.CenterHorizontally)
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -563,6 +706,7 @@ fun UsbSwitcherScreen(
                             .weight(1f)
                             .heightIn(min = 200.dp),
                     )
+                    }
                 }
             }
         }
