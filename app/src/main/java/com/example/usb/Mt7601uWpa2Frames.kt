@@ -14,6 +14,7 @@ object Mt7601uWpa2Frames {
     const val WLAN_EID_SSID = 0
     const val WLAN_EID_SUPP_RATES = 1
     const val WLAN_EID_DS_PARAMS = 3
+    const val WLAN_EID_ERP = 42
     const val WLAN_EID_HT_CAP = 45
     const val WLAN_EID_RSN = 48
     const val WLAN_EID_EXT_SUPP_RATES = 50
@@ -130,6 +131,8 @@ object Mt7601uWpa2Frames {
         val rsnInfo: RsnInfo?,
         val apSupportsHt: Boolean = false,
         val apHtSummary: String? = null,
+        val erpUseProtection: Boolean = false,
+        val htOpMode: Int? = null,
     ) {
         val privacyEnabled: Boolean get() = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY) != 0
         val shortPreamble: Boolean get() = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_SHORT_PREAMBLE) != 0
@@ -150,7 +153,9 @@ object Mt7601uWpa2Frames {
                 extendedRates.contentEquals(other.extendedRates) &&
                 rsnInfo == other.rsnInfo &&
                 apSupportsHt == other.apSupportsHt &&
-                apHtSummary == other.apHtSummary
+                apHtSummary == other.apHtSummary &&
+                erpUseProtection == other.erpUseProtection &&
+                htOpMode == other.htOpMode
         }
 
         override fun hashCode(): Int {
@@ -167,6 +172,8 @@ object Mt7601uWpa2Frames {
             r = 31 * r + (rsnInfo?.hashCode() ?: 0)
             r = 31 * r + apSupportsHt.hashCode()
             r = 31 * r + (apHtSummary?.hashCode() ?: 0)
+            r = 31 * r + erpUseProtection.hashCode()
+            r = 31 * r + (htOpMode ?: -1)
             return r
         }
     }
@@ -645,11 +652,14 @@ object Mt7601uWpa2Frames {
         val ieEnd = bodyOffset + bodyLen
         var ssidRaw: ByteArray? = null
         var dsChannel: Int? = null
+        var htPrimaryChannel: Int? = null
         var suppRates = byteArrayOf()
         var extRates = byteArrayOf()
         var rsnInfo: RsnInfo? = null
         var hasHtCap = false
         var htSummary: String? = null
+        var erpUseProtection = false
+        var htOpMode: Int? = null
 
         while (iePos + 2 <= ieEnd) {
             val tag = buffer[iePos].toInt() and 0xFF
@@ -683,6 +693,13 @@ object Mt7601uWpa2Frames {
                         if (ch in 1..14) dsChannel = ch
                     }
                 }
+                WLAN_EID_ERP -> {
+                    if (ieLen >= 1) {
+                        val erp = buffer[iePos].toInt() and 0xFF
+                        // IEEE 802.11 ERP bit 1 (0x02) = Use_Protection
+                        if ((erp and 0x02) != 0) erpUseProtection = true
+                    }
+                }
                 WLAN_EID_HT_CAP -> {
                     if (ieLen >= 26) {
                         hasHtCap = true
@@ -707,6 +724,15 @@ object Mt7601uWpa2Frames {
                         htSummary = "$bw $streams $sgiText mcs0=0x%02X".format(mcs0)
                     }
                 }
+                WLAN_EID_HT_OP -> {
+                    if (ieLen >= 1) {
+                        val ch = buffer[iePos].toInt() and 0xFF
+                        if (ch in 1..14) htPrimaryChannel = ch
+                    }
+                    if (ieLen >= 22) {
+                        htOpMode = Mt7601uProtocol.decodeLe16(buffer, iePos + 2)
+                    }
+                }
                 WLAN_EID_RSN -> {
                     if (rsnInfo == null) {
                         rsnInfo = parseRsnIeBody(buffer.copyOfRange(iePos, iePos + ieLen))
@@ -729,7 +755,7 @@ object Mt7601uWpa2Frames {
             ssidRawBytes = resolvedSsidRaw,
             bssidBytes = bssidBytes,
             bssidString = bssidString,
-            channel = dsChannel ?: tunedChannel,
+            channel = dsChannel ?: htPrimaryChannel ?: tunedChannel,
             rssiDbm = rssiDbm,
             capInfo = capInfo,
             beaconInterval = beaconInterval,
@@ -739,6 +765,8 @@ object Mt7601uWpa2Frames {
             rsnInfo = rsnInfo,
             apSupportsHt = hasHtCap,
             apHtSummary = htSummary,
+            erpUseProtection = erpUseProtection,
+            htOpMode = htOpMode,
         )
     }
 

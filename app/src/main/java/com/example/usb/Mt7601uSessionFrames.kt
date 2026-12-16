@@ -205,11 +205,46 @@ object Mt7601uSessionFrames {
     ) {
         companion object {
             val HT_FALLBACK_MCS_STEPS = intArrayOf(7, 5, 3)
-            const val RETRY_FAIL_THRESHOLD = 2
-            const val STEP_UP_SUCCESS_STREAK = 8
+            const val RETRY_FAIL_THRESHOLD = 6
+            const val STEP_UP_SUCCESS_STREAK = 12
             const val HT_RECOVERY_INITIAL_STREAK = 16
-            const val MAX_HT_RECOVERY_PROBES = 6
+            private val CCK_RATES_MBPS = intArrayOf(1, 2, 5, 11)
+
+            /**
+             * Encodes the requested TX rate in the 4-bit TXWI pktId (1..15) so stale
+             * MT_TX_STAT_FIFO entries from earlier rates or handshakes are never misattributed.
+             *   - HT MCS 0..7 -> 1..8 (MCS3=4, MCS5=6, MCS7=8)
+             *   - OFDM 6..54 (idx 0..7) -> 9..15 (OFDM54=15)
+             */
+            fun encodePktIdForRateCtl(rateCtl: Int): Int {
+                val phy = (rateCtl ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+                val idx = rateCtl and 0x07
+                return if (phy == MT_PHY_TYPE_HT || phy == MT_PHY_TYPE_HT_GF) {
+                    (idx + 1).coerceIn(1, 8)
+                } else {
+                    (9 + ((idx * 6) / 7)).coerceIn(9, 15)
+                }
+            }
+
+            fun decodeRateLabel(rateWord: Int): String {
+                val phy = (rateWord ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+                val mcs = rateWord and 0x7F
+                return when (phy) {
+                    MT_PHY_TYPE_HT -> "HT MCS$mcs"
+                    MT_PHY_TYPE_HT_GF -> "HT-GF MCS$mcs"
+                    MT_PHY_TYPE_OFDM -> {
+                        val mbps = OFDM_RATES_MBPS.getOrNull(mcs and 0x07) ?: 0
+                        "OFDM $mbps"
+                    }
+                    else -> {
+                        val mbps = CCK_RATES_MBPS.getOrNull(mcs and 0x03) ?: 1
+                        "CCK $mbps"
+                    }
+                }
+            }
         }
+
+        private class RateStatCounter(var ok: Long = 0L, var fail: Long = 0L)
 
         private val ofdmDelegate = OfdmRateController()
         private var activeHtMode: Boolean = htEnabled
@@ -217,10 +252,12 @@ object Mt7601uSessionFrames {
         private var htStepIdx: Int = resolveInitialStepIdx(initialHtMcs)
         private var htConsecutiveRetries: Int = 0
         private var htConsecutiveSuccesses: Int = 0
+        private var htHoldCleanAcks: Int = 0
         private var ofdmCleanRecoveryStreak: Int = 0
         private var htRecoveryProbeCount: Int = 0
         private var fallbackReason: String = initialFallbackReason
         private val htTransitions = mutableListOf<String>()
+        private val perRateCounts = LinkedHashMap<String, RateStatCounter>()
 
         private fun resolveInitialStepIdx(requestedMcs: Int): Int {
             val exact = HT_FALLBACK_MCS_STEPS.indexOf(requestedMcs)
@@ -243,6 +280,9 @@ object Mt7601uSessionFrames {
         fun currentRateCtl(): Int = if (activeHtMode) HT_RATE_CTLS[currentHtMcs()] else ofdmDelegate.currentRateCtl()
 
         @Synchronized
+        fun currentPktId(): Int = encodePktIdForRateCtl(currentRateCtl())
+
+        @Synchronized
         fun currentRateCtlHex(): String = "0x%04X".format(currentRateCtl() and 0xFFFF)
 
         @Synchronized
@@ -253,6 +293,18 @@ object Mt7601uSessionFrames {
 
         @Synchronized
         fun currentFallbackReason(): String = fallbackReason
+
+        @Synchronized
+        fun perRateStatsSnapshot(): Map<String, Pair<Long, Long>> =
+            perRateCounts.mapValues { (_, v) -> v.ok to v.fail }
+
+        @Synchronized
+        fun formatPerRateStatsSummary(): String {
+            if (perRateCounts.isEmpty()) return "none"
+            return perRateCounts.entries.joinToString(" | ") { (label, c) ->
+                "$label: ${c.ok} ok / ${c.fail} fail"
+            }
+        }
 
         @Synchronized
         fun forceFallbackToOfdm(
@@ -270,6 +322,7 @@ object Mt7601uSessionFrames {
             activeHtMode = false
             htConsecutiveRetries = 0
             htConsecutiveSuccesses = 0
+            htHoldCleanAcks = 0
             ofdmCleanRecoveryStreak = 0
             fallbackReason = reason
             val note = "MCS$prevMcs->OFDM (${ofdmDelegate.currentMbps()} Mbps, $reason)"
@@ -281,6 +334,7 @@ object Mt7601uSessionFrames {
         fun onRetryCount(retries: Int): String? {
             if (!activeHtMode || retries <= 0) return null
             htConsecutiveSuccesses = 0
+            htHoldCleanAcks = 0
             htConsecutiveRetries += retries
             if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
                 htConsecutiveRetries = 0
@@ -293,6 +347,8 @@ object Mt7601uSessionFrames {
             val prevMcs = currentHtMcs()
             return if (htStepIdx < HT_FALLBACK_MCS_STEPS.lastIndex) {
                 htStepIdx++
+                htConsecutiveSuccesses = 0
+                htHoldCleanAcks = 0
                 val nextMcs = currentHtMcs()
                 val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
                 if (htTransitions.size < 40) htTransitions += note
@@ -302,23 +358,39 @@ object Mt7601uSessionFrames {
             }
         }
 
+        private fun recordPerRateStat(stat: Mt7601uTxStatEntry) {
+            val label = decodeRateLabel(stat.rate)
+            val counter = perRateCounts.getOrPut(label) { RateStatCounter() }
+            if (stat.success) counter.ok++ else counter.fail++
+        }
+
         @Synchronized
-        fun onTxStat(stat: Mt7601uTxStatEntry): String? {
+        fun onTxStat(
+            stat: Mt7601uTxStatEntry,
+            strictPktIdMatch: Boolean = false,
+        ): String? {
+            if (!stat.ackReq) return null
+
+            val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+            val statMcs = stat.rate and 0x7F
+
             if (!activeHtMode) {
+                // Ignore stale HT TX_STAT entries left in the FIFO before OFDM fallback
+                if (strictPktIdMatch && stat.pktId in 1..8) return null
+                recordPerRateStat(stat)
                 val ofdmEvent = ofdmDelegate.onTxStat(stat)
-                if (canRecoverToHt && stat.ackReq) {
-                    val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
-                    val statMcs = stat.rate and 0x7F
+                if (canRecoverToHt) {
                     if (stat.success && ofdmDelegate.currentMbps() >= 54 && statPhy == MT_PHY_TYPE_OFDM && statMcs == 7) {
                         ofdmCleanRecoveryStreak++
                         val neededStreak = HT_RECOVERY_INITIAL_STREAK shl htRecoveryProbeCount.coerceAtMost(3)
-                        if (ofdmCleanRecoveryStreak >= neededStreak && htRecoveryProbeCount < MAX_HT_RECOVERY_PROBES) {
+                        if (ofdmCleanRecoveryStreak >= neededStreak) {
                             htRecoveryProbeCount++
                             ofdmCleanRecoveryStreak = 0
                             activeHtMode = true
                             htStepIdx = 1 // Re-enter cleanly at HT MCS5 (52 Mbps)
                             htConsecutiveRetries = 0
                             htConsecutiveSuccesses = 0
+                            htHoldCleanAcks = 0
                             fallbackReason = "recovered to HT (probe #$htRecoveryProbeCount)"
                             val note = "OFDM 54->MCS5 (probe #$htRecoveryProbeCount)"
                             if (htTransitions.size < 40) htTransitions += note
@@ -330,19 +402,22 @@ object Mt7601uSessionFrames {
                 }
                 return ofdmEvent
             }
-            if (!stat.ackReq) return null
-            val curMcs = currentHtMcs()
-            val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
-            val statMcs = stat.rate and 0x7F
-            val hwRateDowngradedHt = stat.success &&
-                (statPhy == MT_PHY_TYPE_HT || statPhy == MT_PHY_TYPE_HT_GF) &&
-                statMcs in 0 until curMcs
-            val hwRateDowngradedLegacy = stat.success &&
-                statPhy != MT_PHY_TYPE_HT &&
-                statPhy != MT_PHY_TYPE_HT_GF
 
-            if (!stat.success || hwRateDowngradedHt || hwRateDowngradedLegacy) {
+            // Ignore stale non-HT / mismatched-MCS TX_STAT entries when strict pktId correlation is enabled
+            if (strictPktIdMatch && stat.pktId in 9..15) return null
+            recordPerRateStat(stat)
+
+            val curMcs = currentHtMcs()
+            val statIsHt = statPhy == MT_PHY_TYPE_HT || statPhy == MT_PHY_TYPE_HT_GF
+            // Minor 1..2 step HW retry inside HT that still ACKed (e.g. MCS7->MCS6 or MCS5->MCS4)
+            // is normal 802.11n rate probing/retry in hardware and must not trigger fallback.
+            val hwMinorHtRetryOk = stat.success && statIsHt && statMcs in (curMcs - 2).coerceAtLeast(0) until curMcs
+            val hwSevereHtDowngrade = stat.success && statIsHt && statMcs < (curMcs - 2)
+            val hwRateDowngradedLegacy = stat.success && !statIsHt
+
+            if (!stat.success || hwSevereHtDowngrade || hwRateDowngradedLegacy) {
                 htConsecutiveSuccesses = 0
+                htHoldCleanAcks = 0
                 htConsecutiveRetries++
                 if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
                     htConsecutiveRetries = 0
@@ -353,9 +428,16 @@ object Mt7601uSessionFrames {
                     }
                     return stepDownHtOrFallbackToOfdm(reason)
                 }
+            } else if (hwMinorHtRetryOk) {
+                // Packet succeeded in HT with minor HW retry; don't advance step-up streak, don't penalize either
+                htConsecutiveRetries = 0
             } else {
                 htConsecutiveRetries = 0
                 htConsecutiveSuccesses++
+                htHoldCleanAcks++
+                if (htHoldCleanAcks >= STEP_UP_SUCCESS_STREAK) {
+                    htRecoveryProbeCount = 0
+                }
                 if (htConsecutiveSuccesses >= STEP_UP_SUCCESS_STREAK && htStepIdx > 0) {
                     val prevMcs = currentHtMcs()
                     htStepIdx--

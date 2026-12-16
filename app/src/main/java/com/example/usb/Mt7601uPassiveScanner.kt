@@ -142,11 +142,11 @@ object Mt7601uPassiveScanner {
     const val MT_RXWI_GAIN_RSSI_LNA_ID_MASK = 0x03 // GENMASK(7, 6)
     const val MT_RXWI_ANT_AUX_LNA = 1 shl 7
 
-    // Scan budget: channels 1, 6, 11 (~300 ms dwell each, total step < 5 s)
-    val SCAN_CHANNELS = listOf(1, 6, 11)
-    const val CHANNEL_DWELL_MS = 300L
+    // Scan budget: channels 1..13 (>= 250 ms dwell each)
+    val SCAN_CHANNELS = (1..13).toList()
+    const val CHANNEL_DWELL_MS = 260L
     const val EP84_READ_TIMEOUT_MS = 80
-    const val MAX_STEP12_BUDGET_MS = 4500L
+    const val MAX_STEP12_BUDGET_MS = 8500L
     const val MCU_DRAIN_TIMEOUT_MS = 10
     const val MAX_EP_DRAIN_READS = 16
 
@@ -415,6 +415,7 @@ object Mt7601uPassiveScanner {
         val ieEnd = bodyOffset + bodyLen
         var ssid: String? = null
         var dsChannel: Int? = null
+        var htPrimaryChannel: Int? = null
 
         while (iePos + 2 <= ieEnd) {
             val tag = buffer[iePos].toInt() and 0xFF
@@ -449,6 +450,14 @@ object Mt7601uPassiveScanner {
                 48 -> { // RSN IE (WPA2)
                     hasSecurity = true
                 }
+                61 -> { // HT Operation IE (byte 0 = primary channel)
+                    if (ieLen >= 1) {
+                        val ch = buffer[iePos].toInt() and 0xFF
+                        if (ch in 1..14) {
+                            htPrimaryChannel = ch
+                        }
+                    }
+                }
                 221 -> { // Vendor Specific (check WPA OUI 00:50:F2:01)
                     if (ieLen >= 4 &&
                         (buffer[iePos].toInt() and 0xFF) == 0x00 &&
@@ -466,7 +475,7 @@ object Mt7601uPassiveScanner {
         return Mt7601uPassiveScanNetwork(
             ssid = ssid ?: "<hidden>",
             bssid = bssid,
-            channel = dsChannel ?: tunedChannel,
+            channel = dsChannel ?: htPrimaryChannel ?: tunedChannel,
             rssiDbm = rssiDbm,
             beaconCount = 1,
             isSecured = hasSecurity,
@@ -604,7 +613,7 @@ object Mt7601uPassiveScanner {
             emitBoth(
                 LogLevel.STEP,
                 "Step 12.1: Open 148F:7601 & verify FW / DMA / BBP R0 (RX-only passive scan, NO TX)",
-                "EP_RX=0x%02X (%dB) | CMD_OUT=0x%02X | CMD_IN=0x%02X | Ch=1,6,11 (~${CHANNEL_DWELL_MS}ms each)".format(
+                "EP_RX=0x%02X (%dB) | CMD_OUT=0x%02X | CMD_IN=0x%02X | Ch=${SCAN_CHANNELS.first()}..${SCAN_CHANNELS.last()} (~${CHANNEL_DWELL_MS}ms each)".format(
                     epRx.address,
                     epRx.maxPacketSize,
                     epCmdOut.address,
@@ -772,12 +781,13 @@ object Mt7601uPassiveScanner {
                         null,
                     )
 
-                    // 4. Dwell ~300ms reading EP 0x84 with timeout
+                    // 4. Dwell >=250ms reading EP 0x84 with timeout
                     currentStage = "rx_dwell_ch_$channel"
                     val chStartMs = System.currentTimeMillis()
                     val chDeadlineMs = minOf(chStartMs + CHANNEL_DWELL_MS, stepDeadlineMs)
                     var chFrames = 0
                     var chBeacons = 0
+                    val chBssids = HashSet<String>()
 
                     while (true) {
                         currentCoroutineContext().ensureActive()
@@ -804,6 +814,7 @@ object Mt7601uPassiveScanner {
                             }
                             if (parsed.beacons.isNotEmpty()) {
                                 allBeacons.addAll(parsed.beacons)
+                                parsed.beacons.forEach { chBssids += it.bssid }
                             }
                             fullLog(
                                 LogLevel.RX,
@@ -825,7 +836,7 @@ object Mt7601uPassiveScanner {
                     )
                     emitBoth(
                         LogLevel.INFO,
-                        "Channel $channel (${actualDwell}ms): frames=$chFrames, beacons=$chBeacons",
+                        "Channel $channel (${actualDwell}ms): frames=$chFrames, beacons=$chBeacons, aps=${chBssids.size}",
                         null,
                     )
                 }
@@ -1018,7 +1029,7 @@ object Mt7601uPassiveScanner {
             } else {
                 emitBoth(
                     LogLevel.INFO,
-                    "Step 12: 0 frames / 0 beacons received on EP 0x84 across ch 1, 6, 11 (${totalElapsedMs}ms)",
+                    "Step 12: 0 frames / 0 beacons received on EP 0x84 across ch ${SCAN_CHANNELS.first()}..${SCAN_CHANNELS.last()} (${totalElapsedMs}ms)",
                     null,
                 )
             }

@@ -445,6 +445,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
         loadCachedFirmwareOnStartup()
         _uiState.update { it.copy(dongleHistory = DongleHistoryRepository.loadAll(appContext)) }
+        BlockedAppsStore.ensureInitialized(appContext)
+        Mt7601uVpnController.refreshAppsSnapshot(appContext)
         refreshDevices(silent = false)
 
         if (_uiState.value.updateState.autoCheckEnabled) {
@@ -544,6 +546,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     syncQuickConnectStatusFromControllers()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            Mt7601uVpnController.appsSnapshot.collect { aSnap ->
+                _uiState.update { current ->
+                    current.copy(appsSnapshot = aSnap)
                 }
             }
         }
@@ -1346,21 +1356,6 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
-        if (currentState.firmwareState.lastComReg0Value != 1) {
-            val curRegHex = currentState.firmwareState.lastComReg0Value?.let {
-                Mt7601uProtocol.formatU32Hex(it)
-            } ?: "unknown (not yet loaded)"
-            val msg = "Firmware is not running (COM_REG0=$curRegHex != 1). Please run Step 3 first."
-            _uiState.update { it.copy(mcuStatusNote = msg) }
-            appendLog(LogLevel.WARN, "Step 5 blocked: COM_REG0 != 1 ($curRegHex)", "Run Step 3 first.")
-            failSwitch(
-                message = "Run Step 3 first (COM_REG0 != 1)",
-                detail = msg,
-            )
-            appendStepSummary(5, false, "Firmware not running (COM_REG0=$curRegHex)", "CMD=CMD_FUN_SET_OP", "Action: Run Step 3", "COM_REG0_NOT_1")
-            return
-        }
-
         if (!manager.hasPermission(device)) {
             appendLog(LogLevel.STEP, "Requesting USB permission for 148F:7601 before Step 5...")
             requestDevicePermission(device) {
@@ -1373,7 +1368,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update {
             it.copy(
                 isTestingMcu = true,
-                mcuStatusNote = "Sending CMD_FUN_SET_OP (Q_SELECT=1) on 0x08...",
+                mcuStatusNote = "Probing MCU & sending CMD_FUN_SET_OP (Q_SELECT=1) on 0x08...",
                 phase = SwitchPhase.TestingMcu(summary),
             )
         }
@@ -1384,15 +1379,45 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
 
         viewModelScope.launch {
+            val probe = Mt7601uUsbRecoveryHelper.probeAdapterState(manager, device, ::appendLog)
+            if (!probe.firmwareRunning) {
+                val curRegHex = probe.comReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                val msg = "Firmware is not running (MT_MCU_COM_REG0=$curRegHex != 1). Please run Step 3 first."
+                _uiState.update {
+                    it.copy(
+                        isTestingMcu = false,
+                        mcuStatusNote = msg,
+                        firmwareState = it.firmwareState.copy(
+                            firmwareRunning = false,
+                            lastComReg0Value = probe.comReg0,
+                        ),
+                    )
+                }
+                failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
+                appendStepSummary(5, false, "COM_REG0=$curRegHex (!= 1)", "CMD=CMD_FUN_SET_OP", "Action: Run Step 3", "COM_REG0=$curRegHex")
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        firmwareRunning = true,
+                        lastComReg0Value = 1,
+                    ),
+                )
+            }
+
+            val cachedFw = _uiState.value.firmwareState.cachedFirmware
+                ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()
             when (
-                val outcome = Mt7601uMcuTester.runMcuCommandTest(
+                val recovery = Mt7601uUsbRecoveryHelper.runMcuTestWithResetRetry(
                     manager = manager,
                     device = device,
+                    cachedFirmware = cachedFw?.image,
                     log = ::appendLog,
                 )
             ) {
-                is Mt7601uMcuTester.McuTestOutcome.Completed -> {
-                    val result = outcome.result
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.Success -> {
+                    val result = recovery.result
                     _uiState.update {
                         it.copy(
                             isTestingMcu = false,
@@ -1401,46 +1426,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             phase = SwitchPhase.McuTested(summary, result),
                         )
                     }
-                    val passed = result.responded
                     appendStepSummary(
                         step = 5,
-                        passed = passed,
+                        passed = true,
                         keyLine2 = "${result.summaryHeadline} | tx_seq=${result.seq} rx_seq=${result.parsedRxSeq ?: "N/A"}",
                         keyLine3 = "rx=${result.rxBytesCount}B ret=${result.rxReturnCode} time=${result.elapsedMs}ms evt=${result.parsedEvtType ?: "N/A"}",
-                        statusLine4 = "Q_SELECT=1 on EP 0x08 -> EP 0x85",
-                        errorCode = if (passed) "NONE" else "NO_MCU_RESPONSE (ret=${result.rxReturnCode})",
+                        statusLine4 = if (recovery.resetPerformed) "Q_SELECT=1 recovered after USB reset" else "Q_SELECT=1 on EP 0x08 -> EP 0x85",
+                        errorCode = "NONE",
                     )
                 }
 
-                is Mt7601uMcuTester.McuTestOutcome.FirmwareNotRunning -> {
-                    val regHex = outcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
-                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1). Run Step 3 first."
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
                     _uiState.update {
                         it.copy(
                             isTestingMcu = false,
-                            mcuStatusNote = msg,
-                            firmwareState = it.firmwareState.copy(
-                                firmwareRunning = false,
-                                lastComReg0Value = outcome.comReg0Value,
-                            ),
-                        )
-                    }
-                    failSwitch("Run Step 3 first (COM_REG0 != 1)", msg)
-                    appendStepSummary(5, false, "COM_REG0=$regHex (!= 1)", "CMD=CMD_FUN_SET_OP", "Action: Run Step 3", "COM_REG0=$regHex")
-                }
-
-                is Mt7601uMcuTester.McuTestOutcome.FailFastError -> {
-                    _uiState.update {
-                        it.copy(
-                            isTestingMcu = false,
-                            mcuStatusNote = outcome.message,
+                            mcuStatusNote = recovery.message,
                         )
                     }
                     failSwitch(
-                        message = outcome.message,
-                        detail = "${outcome.operation}: ${outcome.detail}",
+                        message = recovery.message,
+                        detail = recovery.detail,
                     )
-                    appendStepSummary(5, false, "Failed at ${outcome.operation}", "CMD=CMD_FUN_SET_OP", "Aborted", outcome.detail)
+                    appendStepSummary(5, false, recovery.message, "CMD=CMD_FUN_SET_OP", "Action: ${recovery.message}", recovery.detail)
                 }
             }
         }
@@ -2321,13 +2328,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.copy(
                 isRunningPassiveScan = true,
                 passiveScanRestoreFailed = false,
-                passiveScanStatusNote = "Running Step 12 passive scan (ch 1, 6, 11; listen-only, NO TX)...",
+                passiveScanStatusNote = "Running Step 12 passive scan (ch 1..13; listen-only, NO TX)...",
                 phase = SwitchPhase.ScanningPassive(summary),
             )
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 12: Passive Scan (RX-only ch 1, 6, 11; EP 0x84; NO TX)",
+            "Step 12: Passive Scan (RX-only ch 1..13; EP 0x84; NO TX)",
             null,
         )
 
@@ -2486,13 +2493,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.copy(
                 isRunningActiveScan = true,
                 activeScanRestoreFailed = false,
-                activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                activeScanStatusNote = "Running Step 13 active scan (${Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL} probes/ch on 1..13; ${Mt7601uActiveScanner.MAX_PROBES_TOTAL} probes max)...",
                 phase = SwitchPhase.ScanningActive(summary),
             )
         }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 13: Active Scan (1 Probe Req/ch 1, 6, 11 -> 3 total max; out_eps[4]; EP 0x84 RX)",
+            "Step 13: Active Scan (${Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL} Probe Req/ch 1..13 -> ${Mt7601uActiveScanner.MAX_PROBES_TOTAL} total max; out_eps[4]; EP 0x84 RX)",
             null,
         )
 
@@ -3723,6 +3730,23 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 "Service uses START_NOT_STICKY and clears sticky restore credentials."
             },
         )
+    }
+
+    fun toggleAppBlocked(packageName: String, uid: Int, blocked: Boolean) {
+        Mt7601uVpnController.toggleAppBlocked(
+            context = appContext,
+            packageName = packageName,
+            uid = uid,
+            blocked = blocked,
+        )
+    }
+
+    fun unblockAllApps() {
+        Mt7601uVpnController.unblockAllApps(appContext)
+    }
+
+    fun refreshAppsTraffic() {
+        Mt7601uVpnController.refreshAppsSnapshot(appContext)
     }
 
     // ==================== STEP 17b: ANDROID VPNSERVICE RAW IPV4 BRIDGE ====================
@@ -6549,98 +6573,132 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
 
-            if (cached == null) {
-                val missingMsg =
-                    "Firmware not cached. Disconnect dongle, connect internet, tap Download firmware."
-                failSwitch(missingMsg, "RUN ALL never uses internet; cache mt7601u.bin first.")
+            val step3Probe = Mt7601uUsbRecoveryHelper.probeAdapterState(manager, devStep3, ::appendLog)
+            if (step3Probe.firmwareRunning) {
+                appendLog(
+                    LogLevel.INFO,
+                    "Step 3: Firmware already running (MT_MCU_COM_REG0=0x00000001) — skipping firmware upload",
+                    null,
+                )
+                val fwSummaryDev = devStep3.toSummary(true)
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            isUploading = false,
+                            firmwareRunning = true,
+                            lastComReg0Value = 1,
+                            statusNote = "Firmware already running (COM_REG0=0x00000001)",
+                        ),
+                        phase = SwitchPhase.FirmwareLoaded(
+                            device = fwSummaryDev,
+                            running = true,
+                            comReg0Value = 1,
+                        ),
+                    )
+                }
                 appendStepSummary(
                     step = 3,
-                    passed = false,
-                    keyLine2 = missingMsg,
-                    keyLine3 = "COM_REG0=N/A | chunks=0",
-                    statusLine4 = "Offline cache missing",
-                    errorCode = "FW_NOT_CACHED",
+                    passed = true,
+                    keyLine2 = "COM_REG0=0x00000001 | firmware already running",
+                    keyLine3 = "Skipped re-upload on 148F:7601",
+                    statusLine4 = "Detected via MT_MCU_COM_REG0 probe",
+                    errorCode = "NONE",
                 )
-                failRunAll(3, "Upload Firmware (mt7601u.bin)", missingMsg)
-                return@launch
-            }
-            appendLog(
-                LogLevel.INFO,
-                "Step 3: Using offline cached mt7601u.bin (${cached.image.totalSize} bytes)",
-                formatFirmwareSummary(cached),
-            )
-
-            val fwSummaryDev = devStep3.toSummary(true)
-            val fw = cached.image
-            val chunkBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES
-            val skipReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET
-            val useUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB
-
-            _uiState.update {
-                it.copy(
-                    phase = SwitchPhase.UploadingFirmware(fwSummaryDev),
-                    firmwareState = it.firmwareState.copy(
-                        isUploading = true,
-                        firmwareRunning = null,
-                        lastComReg0Value = null,
-                        statusNote = "Uploading firmware to MT7601U...",
-                    ),
-                )
-            }
-
-            val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
-                manager = manager,
-                device = devStep3,
-                fw = fw,
-                chunkPayloadBytes = chunkBytes,
-                skipVendorReset = skipReset,
-                useUsbRequestUrb = useUrb,
-                log = ::appendLog,
-            )
-            when (fwOutcome) {
-                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Completed -> {
-                    val running = fwOutcome.running
-                    val lastReg0 = fwOutcome.comReg0Value
-                    _uiState.update {
-                        it.copy(
-                            firmwareState = it.firmwareState.copy(
-                                isUploading = false,
-                                firmwareRunning = running,
-                                lastComReg0Value = lastReg0,
-                                statusNote = if (running) {
-                                    "Firmware running (COM_REG0=0x00000001)"
-                                } else {
-                                    "COM_REG0=${lastReg0?.let { v -> Mt7601uProtocol.formatU32Hex(v) } ?: "N/A"} (not running)"
-                                },
-                            ),
-                            phase = SwitchPhase.FirmwareLoaded(
-                                device = fwSummaryDev,
-                                running = running,
-                                comReg0Value = lastReg0,
-                            ),
-                        )
-                    }
-                    val reg0Hex = lastReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                markStepPassed(3)
+            } else {
+                if (cached == null) {
+                    val missingMsg =
+                        "Firmware not cached. Disconnect dongle, connect internet, tap Download firmware."
+                    failSwitch(missingMsg, "RUN ALL never uses internet; cache mt7601u.bin first.")
                     appendStepSummary(
                         step = 3,
-                        passed = running,
-                        keyLine2 = "COM_REG0=$reg0Hex | fw_ver=0x%04X | build=0x%04X".format(fw.fwVer, fw.buildVer),
-                        keyLine3 = "ILM=${fw.ilmBody.size}B + DLM=${fw.dlmBody.size}B + IVB=${fw.ivb.size}B",
-                        statusLine4 = "chunk=${chunkBytes}B skip_reset=$skipReset urb=$useUrb",
-                        errorCode = if (running) "NONE" else "COM_REG0_TIMEOUT ($reg0Hex)",
+                        passed = false,
+                        keyLine2 = missingMsg,
+                        keyLine3 = "COM_REG0=N/A | chunks=0",
+                        statusLine4 = "Offline cache missing",
+                        errorCode = "FW_NOT_CACHED",
                     )
-                    if (!running) {
-                        failSwitch("Firmware did not start (COM_REG0=$reg0Hex)", "Expected MT_MCU_COM_REG0 == 1.")
-                        failRunAll(3, "Upload Firmware (mt7601u.bin)", "COM_REG0_TIMEOUT ($reg0Hex)")
-                        return@launch
-                    }
-                    markStepPassed(3)
+                    failRunAll(3, "Upload Firmware (mt7601u.bin)", missingMsg)
+                    return@launch
+                }
+                appendLog(
+                    LogLevel.INFO,
+                    "Step 3: Using offline cached mt7601u.bin (${cached.image.totalSize} bytes)",
+                    formatFirmwareSummary(cached),
+                )
+
+                val fwSummaryDev = devStep3.toSummary(true)
+                val fw = cached.image
+                val chunkBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES
+                val skipReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET
+                val useUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB
+
+                _uiState.update {
+                    it.copy(
+                        phase = SwitchPhase.UploadingFirmware(fwSummaryDev),
+                        firmwareState = it.firmwareState.copy(
+                            isUploading = true,
+                            firmwareRunning = null,
+                            lastComReg0Value = null,
+                            statusNote = "Uploading firmware to MT7601U...",
+                        ),
+                    )
                 }
 
-                is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
-                    failFirmwareUpload(fwOutcome.message, fwOutcome.detail)
-                    failRunAll(3, "Upload Firmware (mt7601u.bin)", fwOutcome.message)
-                    return@launch
+                val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
+                    manager = manager,
+                    device = devStep3,
+                    fw = fw,
+                    chunkPayloadBytes = chunkBytes,
+                    skipVendorReset = skipReset,
+                    useUsbRequestUrb = useUrb,
+                    log = ::appendLog,
+                )
+                when (fwOutcome) {
+                    is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Completed -> {
+                        val running = fwOutcome.running
+                        val lastReg0 = fwOutcome.comReg0Value
+                        _uiState.update {
+                            it.copy(
+                                firmwareState = it.firmwareState.copy(
+                                    isUploading = false,
+                                    firmwareRunning = running,
+                                    lastComReg0Value = lastReg0,
+                                    statusNote = if (running) {
+                                        "Firmware running (COM_REG0=0x00000001)"
+                                    } else {
+                                        "COM_REG0=${lastReg0?.let { v -> Mt7601uProtocol.formatU32Hex(v) } ?: "N/A"} (not running)"
+                                    },
+                                ),
+                                phase = SwitchPhase.FirmwareLoaded(
+                                    device = fwSummaryDev,
+                                    running = running,
+                                    comReg0Value = lastReg0,
+                                ),
+                            )
+                        }
+                        val reg0Hex = lastReg0?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
+                        appendStepSummary(
+                            step = 3,
+                            passed = running,
+                            keyLine2 = "COM_REG0=$reg0Hex | fw_ver=0x%04X | build=0x%04X".format(fw.fwVer, fw.buildVer),
+                            keyLine3 = "ILM=${fw.ilmBody.size}B + DLM=${fw.dlmBody.size}B + IVB=${fw.ivb.size}B",
+                            statusLine4 = "chunk=${chunkBytes}B skip_reset=$skipReset urb=$useUrb",
+                            errorCode = if (running) "NONE" else "COM_REG0_TIMEOUT ($reg0Hex)",
+                        )
+                        if (!running) {
+                            failSwitch("Firmware did not start (COM_REG0=$reg0Hex)", "Expected MT_MCU_COM_REG0 == 1.")
+                            failRunAll(3, "Upload Firmware (mt7601u.bin)", "COM_REG0_TIMEOUT ($reg0Hex)")
+                            return@launch
+                        }
+                        markStepPassed(3)
+                    }
+
+                    is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
+                        failFirmwareUpload(fwOutcome.message, fwOutcome.detail)
+                        failRunAll(3, "Upload Firmware (mt7601u.bin)", fwOutcome.message)
+                        return@launch
+                    }
                 }
             }
 
@@ -6775,14 +6833,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             appendLog(LogLevel.STEP, "Step 5: MCU command test (following Linux mt7601u mcu.c / dma.h)", null)
             when (
-                val mcuOutcome = Mt7601uMcuTester.runMcuCommandTest(
+                val recovery = Mt7601uUsbRecoveryHelper.runMcuTestWithResetRetry(
                     manager = manager,
                     device = devStep5,
+                    cachedFirmware = cached?.image,
                     log = ::appendLog,
                 )
             ) {
-                is Mt7601uMcuTester.McuTestOutcome.Completed -> {
-                    val result = mcuOutcome.result
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.Success -> {
+                    val result = recovery.result
                     _uiState.update {
                         it.copy(
                             isTestingMcu = false,
@@ -6791,49 +6850,24 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             phase = SwitchPhase.McuTested(summary5, result),
                         )
                     }
-                    val passed = result.responded
                     appendStepSummary(
                         step = 5,
-                        passed = passed,
+                        passed = true,
                         keyLine2 = "${result.summaryHeadline} | tx_seq=${result.seq} rx_seq=${result.parsedRxSeq ?: "N/A"}",
                         keyLine3 = "rx=${result.rxBytesCount}B ret=${result.rxReturnCode} time=${result.elapsedMs}ms evt=${result.parsedEvtType ?: "N/A"}",
-                        statusLine4 = "Q_SELECT=1 on EP 0x08 -> EP 0x85",
-                        errorCode = if (passed) "NONE" else "NO_MCU_RESPONSE (ret=${result.rxReturnCode})",
+                        statusLine4 = if (recovery.resetPerformed) "Q_SELECT=1 recovered after USB reset" else "Q_SELECT=1 on EP 0x08 -> EP 0x85",
+                        errorCode = "NONE",
                     )
-                    if (!passed) {
-                        failSwitch("MCU did not respond on EP 0x85", result.summaryHeadline)
-                        failRunAll(5, "MCU Command Test", "NO_MCU_RESPONSE (ret=${result.rxReturnCode})")
-                        return@launch
-                    }
                     markStepPassed(5)
                 }
 
-                is Mt7601uMcuTester.McuTestOutcome.FirmwareNotRunning -> {
-                    val regHex = mcuOutcome.comReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"
-                    val msg = "Firmware is not running (MT_MCU_COM_REG0=$regHex != 1)."
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
                     _uiState.update {
-                        it.copy(
-                            isTestingMcu = false,
-                            mcuStatusNote = msg,
-                            firmwareState = it.firmwareState.copy(
-                                firmwareRunning = false,
-                                lastComReg0Value = mcuOutcome.comReg0Value,
-                            ),
-                        )
+                        it.copy(isTestingMcu = false, mcuStatusNote = recovery.message)
                     }
-                    failSwitch("COM_REG0 != 1", msg)
-                    appendStepSummary(5, false, "COM_REG0=$regHex (!= 1)", "CMD=CMD_FUN_SET_OP", "Action: Run Step 3", "COM_REG0=$regHex")
-                    failRunAll(5, "MCU Command Test", "COM_REG0=$regHex")
-                    return@launch
-                }
-
-                is Mt7601uMcuTester.McuTestOutcome.FailFastError -> {
-                    _uiState.update {
-                        it.copy(isTestingMcu = false, mcuStatusNote = mcuOutcome.message)
-                    }
-                    failSwitch(mcuOutcome.message, "${mcuOutcome.operation}: ${mcuOutcome.detail}")
-                    appendStepSummary(5, false, "Failed at ${mcuOutcome.operation}", "CMD=CMD_FUN_SET_OP", "Aborted", mcuOutcome.detail)
-                    failRunAll(5, "MCU Command Test", mcuOutcome.detail)
+                    failSwitch(recovery.message, recovery.detail)
+                    appendStepSummary(5, false, recovery.message, "CMD=CMD_FUN_SET_OP", "Action: ${recovery.message}", recovery.detail)
+                    failRunAll(5, "MCU Command Test", recovery.message)
                     return@launch
                 }
             }
@@ -7456,7 +7490,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     it.copy(
                         isRunningPassiveScan = true,
                         passiveScanRestoreFailed = false,
-                        passiveScanStatusNote = "Running Step 12 passive scan (ch 1, 6, 11; listen-only, NO TX)...",
+                        passiveScanStatusNote = "Running Step 12 passive scan (ch 1..13; listen-only, NO TX)...",
                         phase = SwitchPhase.ScanningPassive(summary12),
                     )
                 }
@@ -7571,7 +7605,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     it.copy(
                         isRunningActiveScan = true,
                         activeScanRestoreFailed = false,
-                        activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                        activeScanStatusNote = "Running Step 13 active scan (${Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL} probes/ch on 1..13)...",
                         phase = SwitchPhase.ScanningActive(summary13),
                     )
                 }
@@ -8618,14 +8652,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     st.copy(
                         isRunningPassiveScan = true,
                         passiveScanRestoreFailed = false,
-                        passiveScanStatusNote = "Running Step 12 passive scan (ch 1, 6, 11; listen-only, NO TX)...",
+                        passiveScanStatusNote = "Running Step 12 passive scan (ch 1..13; listen-only, NO TX)...",
                         phase = SwitchPhase.ScanningPassive(summary),
-                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1, 6, 11 (Passive)..."),
+                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1..13 (Passive)..."),
                     )
                 }
                 appendBothDirect(
                     LogLevel.STEP,
-                    "Step 12: Passive Scan (RX-only ch 1, 6, 11; EP 0x84; NO TX)",
+                    "Step 12: Passive Scan (RX-only ch 1..13; EP 0x84; NO TX)",
                     null,
                 )
 
@@ -8701,14 +8735,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     st.copy(
                         isRunningActiveScan = true,
                         activeScanRestoreFailed = false,
-                        activeScanStatusNote = "Running Step 13 active scan (1 probe/ch on 1, 6, 11; 3 frames max)...",
+                        activeScanStatusNote = "Running Step 13 active scan (${Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL} probes/ch on 1..13)...",
                         phase = SwitchPhase.ScanningActive(summary),
-                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1, 6, 11 (Active probes)..."),
+                        quickConnectStatus = QuickConnectStatus.Scanning("Scanning channels 1..13 (Active probes)..."),
                     )
                 }
                 appendBothDirect(
                     LogLevel.STEP,
-                    "Step 13: Active Scan (1 Probe Req/ch 1, 6, 11 -> 3 total max; out_eps[4]; EP 0x84 RX)",
+                    "Step 13: Active Scan (${Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL} Probe Req/ch 1..13 -> ${Mt7601uActiveScanner.MAX_PROBES_TOTAL} total max; out_eps[4]; EP 0x84 RX)",
                     null,
                 )
 
@@ -9832,12 +9866,31 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 }
             }
-            ?: return Result.failure(
-                IllegalStateException("Firmware mt7601u.bin not cached. Download or import firmware first."),
-            )
 
-        // Step 3: Firmware upload if COM_REG0 != 1
-        if (_uiState.value.firmwareState.lastComReg0Value != 1) {
+        onStage("Probing MT7601U MCU state...")
+        val probe = Mt7601uUsbRecoveryHelper.probeAdapterState(manager, wifiDev, ::appendLog)
+        if (probe.firmwareRunning) {
+            appendLog(
+                LogLevel.INFO,
+                "MT_MCU_COM_REG0=0x00000001 — MCU/firmware already running on 148F:7601, skipping firmware upload",
+                null,
+            )
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        isUploading = false,
+                        firmwareRunning = true,
+                        lastComReg0Value = 1,
+                        statusNote = "Firmware already running (COM_REG0=0x00000001)",
+                    ),
+                )
+            }
+        } else {
+            val fwToUpload = cachedFw
+                ?: return Result.failure(
+                    IllegalStateException("Firmware mt7601u.bin not cached. Download or import firmware first."),
+                )
+            // Step 3: Firmware upload if COM_REG0 != 1
             onStage("Uploading firmware (Step 3/11)...")
             val dev3 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update {
@@ -9853,7 +9906,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
                     manager = manager,
                     device = dev3,
-                    fw = cachedFw.image,
+                    fw = fwToUpload.image,
                     chunkPayloadBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
                     skipVendorReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET,
                     useUsbRequestUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
@@ -9916,31 +9969,40 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Step 5: MCU command test
+        // Step 5: MCU command test (reset USB + retry once if EP 0x85 does not respond)
         if (_uiState.value.mt7601uMcuTestResult == null) {
             onStage("Testing MCU command channel (Step 5/11)...")
             val dev5 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isTestingMcu = true) }
-            when (val res5 = Mt7601uMcuTester.runMcuCommandTest(manager, dev5, ::appendLog)) {
-                is Mt7601uMcuTester.McuTestOutcome.Completed -> {
+            when (
+                val res5 = Mt7601uUsbRecoveryHelper.runMcuTestWithResetRetry(
+                    manager = manager,
+                    device = dev5,
+                    cachedFirmware = cachedFw?.image,
+                    log = ::appendLog,
+                )
+            ) {
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.Success -> {
                     _uiState.update {
                         it.copy(
                             isTestingMcu = false,
                             mt7601uMcuTestResult = res5.result,
                             mcuStatusNote = res5.result.summaryHeadline,
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = true,
+                                lastComReg0Value = 1,
+                            ),
                         )
                     }
-                    if (!res5.result.responded) {
-                        return Result.failure(IllegalStateException("MCU did not respond on EP 0x85"))
+                }
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isTestingMcu = false,
+                            mcuStatusNote = res5.message,
+                        )
                     }
-                }
-                is Mt7601uMcuTester.McuTestOutcome.FirmwareNotRunning -> {
-                    _uiState.update { it.copy(isTestingMcu = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during MCU test"))
-                }
-                is Mt7601uMcuTester.McuTestOutcome.FailFastError -> {
-                    _uiState.update { it.copy(isTestingMcu = false) }
-                    return Result.failure(IllegalStateException("${res5.operation}: ${res5.detail}"))
+                    return Result.failure(IllegalStateException(res5.message))
                 }
             }
         }

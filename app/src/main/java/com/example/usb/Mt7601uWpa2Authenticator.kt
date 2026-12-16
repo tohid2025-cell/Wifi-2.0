@@ -61,8 +61,8 @@ object Mt7601uWpa2Authenticator {
     const val RX_FILTER_DISCOVERY = Mt7601uPassiveScanner.RX_FILTER_PASSIVE_SCAN // 0x00017F93
     const val RX_FILTER_STA = RX_FILTER_DISCOVERY or Mt7601uPassiveScanner.MT_RX_FILTR_CFG_PROMISC // 0x00017F97
 
-    val SCAN_CHANNELS = listOf(1, 6, 11)
-    const val DISCOVERY_DWELL_MS = 280L
+    val SCAN_CHANNELS = (1..13).toList()
+    const val DISCOVERY_DWELL_MS = 260L
     const val AUTH_WAIT_MS = 380L
     const val ASSOC_WAIT_MS = 450L
     const val M1_WAIT_MS = 1800L
@@ -73,7 +73,7 @@ object Mt7601uWpa2Authenticator {
     const val MAX_AUTH_TRIES = 3
     const val MAX_ASSOC_TRIES = 3
     const val MAX_M2_TRIES = 3
-    const val MAX_STEP15B_BUDGET_MS = 9500L
+    const val MAX_STEP15B_BUDGET_MS = 12_000L
 
     const val REPLUG_AND_RELOAD_MESSAGE =
         "Unplug and replug the dongle, then run Steps 1..11 again."

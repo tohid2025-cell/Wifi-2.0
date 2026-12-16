@@ -40,9 +40,13 @@ class Mt7601uActiveScannerTest {
         assertEquals(0x00000013, Mt7601uActiveScanner.MT_AUTO_RSP_CFG_DEFAULT)
         assertEquals(0x1718, Mt7601uActiveScanner.MT_TX_STAT_FIFO)
         assertEquals(4, Mt7601uActiveScanner.MT_EP_OUT_AC_VO_IDX)
-        assertEquals(1, Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL)
-        assertEquals(3, Mt7601uActiveScanner.MAX_PROBES_TOTAL)
-        assertEquals(listOf(1, 6, 11), Mt7601uActiveScanner.SCAN_CHANNELS)
+        assertTrue(Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL >= 2)
+        assertEquals(
+            Mt7601uActiveScanner.SCAN_CHANNELS.size * Mt7601uActiveScanner.MAX_PROBES_PER_CHANNEL,
+            Mt7601uActiveScanner.MAX_PROBES_TOTAL,
+        )
+        assertEquals((1..13).toList(), Mt7601uActiveScanner.SCAN_CHANNELS)
+        assertTrue(Mt7601uActiveScanner.CHANNEL_DWELL_MS >= 120L)
     }
 
     @Test
@@ -232,6 +236,32 @@ class Mt7601uActiveScannerTest {
     }
 
     @Test
+    fun `parseProbeResponseBuffer attributes adjacent-channel frame via Tag 61 when Tag 3 is absent`() {
+        val apBssid = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x99.toByte())
+        val resp = buildRxMgmtSegment(
+            frameSubtype = 5,
+            da = chipMac,
+            bssid = apBssid,
+            ssid = "AdjacentProbeResp",
+            dsChannel = null,
+            htOpPrimaryChannel = 4,
+            hasL2Pad = true,
+            gainByte = 20,
+            crcError = false,
+        )
+        val parsed = Mt7601uActiveScanner.parseProbeResponseBuffer(
+            buffer = resp,
+            length = resp.size,
+            chipMac = chipMac,
+            tunedChannel = 3,
+            lnaGain = 10,
+            rssiOffset0 = 0,
+        )
+        assertEquals(1, parsed.probeResponses.size)
+        assertEquals(4, parsed.probeResponses[0].channel)
+    }
+
+    @Test
     fun `deduplicateResponders keeps strongest RSSI and non-hidden SSID`() {
         val deduped = Mt7601uActiveScanner.deduplicateResponders(
             listOf(
@@ -340,6 +370,7 @@ class Mt7601uActiveScannerTest {
         hasL2Pad: Boolean,
         gainByte: Int,
         crcError: Boolean,
+        htOpPrimaryChannel: Int? = null,
     ): ByteArray {
         val body = ByteArrayOutputStream().apply {
             write(ByteArray(12))
@@ -351,6 +382,12 @@ class Mt7601uActiveScannerTest {
                 write(3)
                 write(1)
                 write(dsChannel)
+            }
+            if (htOpPrimaryChannel != null) {
+                write(61)
+                write(22)
+                write(htOpPrimaryChannel)
+                write(ByteArray(21))
             }
         }.toByteArray()
 

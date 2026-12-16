@@ -73,21 +73,18 @@ object Mt7601uRadioBootstrap {
             return Result.failure(IllegalStateException("USB permission missing for 148F:7601"))
         }
 
-        val quickCheck = probeFirmwareAndBbpReady(manager, wifiDev)
-        if (quickCheck.first && quickCheck.second) {
-            return Result.success(ReadyAdapter(device = wifiDev, eepromBytes = null))
-        }
-
+        val probe = Mt7601uUsbRecoveryHelper.probeAdapterState(manager, wifiDev, log)
         val cachedFw = Mt7601uFirmwareStorage.loadCachedFirmware(context)?.getOrNull()
-            ?: return Result.failure(IllegalStateException("Firmware mt7601u.bin not cached"))
 
-        if (!quickCheck.first) {
+        if (!probe.firmwareRunning) {
+            val fw = cachedFw
+                ?: return Result.failure(IllegalStateException("Firmware mt7601u.bin not cached"))
             onStage("Uploading firmware (Step 3/11)...")
             when (
                 val fwOutcome = FirmwareLoaderKnownGood.loadFirmware(
                     manager = manager,
                     device = wifiDev,
-                    fw = cachedFw.image,
+                    fw = fw.image,
                     chunkPayloadBytes = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
                     skipVendorReset = FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET,
                     useUsbRequestUrb = FirmwareLoaderKnownGood.DEFAULT_USE_USB_REQUEST_URB,
@@ -103,50 +100,91 @@ object Mt7601uRadioBootstrap {
                     return Result.failure(IllegalStateException("${fwOutcome.message}: ${fwOutcome.detail}"))
                 }
             }
+        } else {
+            log(
+                LogLevel.SUCCESS,
+                "MCU/firmware already running (MT_MCU_COM_REG0=0x00000001) — skipping firmware load",
+                null,
+            )
         }
 
+        val eepromBytesCached = if (probe.firmwareRunning && probe.bbpReady) {
+            onStage("Verifying MCU command channel (EP 0x85)...")
+            val devForMcu = findTargetWifiDevice(manager) ?: wifiDev
+            when (
+                val mcuRes = Mt7601uUsbRecoveryHelper.runMcuTestWithResetRetry(
+                    manager = manager,
+                    device = devForMcu,
+                    cachedFirmware = cachedFw?.image,
+                    log = log,
+                )
+            ) {
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.Success -> {
+                    val activeDev = findTargetWifiDevice(manager) ?: devForMcu
+                    if (!mcuRes.firmwareReloaded) {
+                        return Result.success(ReadyAdapter(device = activeDev, eepromBytes = null))
+                    }
+                    null
+                }
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
+                    return Result.failure(IllegalStateException(mcuRes.message))
+                }
+            }
+        } else {
+            null
+        }
+        val currentWifiDev = findTargetWifiDevice(manager) ?: wifiDev
+
         onStage("Reading EEPROM (Step 4/11)...")
-        val eepromRes = when (val res4 = Mt7601uEepromReader.readEepromAndMac(manager, wifiDev, log)) {
+        val eepromRes = when (val res4 = Mt7601uEepromReader.readEepromAndMac(manager, currentWifiDev, log)) {
             is Mt7601uEepromReader.EepromReadOutcome.Completed -> res4.result
             else -> return Result.failure(IllegalStateException("EEPROM read failed"))
         }
 
-        onStage("Testing MCU (Step 5/11)...")
-        when (val res5 = Mt7601uMcuTester.runMcuCommandTest(manager, wifiDev, log)) {
-            is Mt7601uMcuTester.McuTestOutcome.Completed -> {
-                if (!res5.result.responded) {
-                    return Result.failure(IllegalStateException("MCU did not respond"))
+        if (eepromBytesCached == null && (!probe.firmwareRunning || !probe.bbpReady)) {
+            onStage("Testing MCU (Step 5/11)...")
+            when (
+                val res5 = Mt7601uUsbRecoveryHelper.runMcuTestWithResetRetry(
+                    manager = manager,
+                    device = currentWifiDev,
+                    cachedFirmware = cachedFw?.image,
+                    log = log,
+                )
+            ) {
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.Success -> Unit
+                is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
+                    return Result.failure(IllegalStateException(res5.message))
                 }
             }
-            else -> return Result.failure(IllegalStateException("MCU command test failed"))
         }
+        val activeWifiDev = findTargetWifiDevice(manager) ?: currentWifiDev
 
         onStage("Initializing MAC (Step 6/11)...")
-        when (Mt7601uMacInitializer.initMac(manager, wifiDev, eepromRes, log)) {
+        when (Mt7601uMacInitializer.initMac(manager, activeWifiDev, eepromRes, log)) {
             is Mt7601uMacInitializer.MacInitOutcome.Completed -> Unit
             else -> return Result.failure(IllegalStateException("MAC init failed"))
         }
 
         onStage("Checking BBP & WCID (Step 7/11)...")
-        when (Mt7601uBbpWcidInitializer.runBbpCheckAndWcidInit(manager, wifiDev, log, log)) {
+        when (Mt7601uBbpWcidInitializer.runBbpCheckAndWcidInit(manager, activeWifiDev, log, log)) {
             is Mt7601uBbpWcidInitializer.BbpWcidOutcome.Completed -> Unit
             else -> return Result.failure(IllegalStateException("BBP/WCID init failed"))
         }
 
         onStage("Initializing BBP (Step 8/11)...")
-        when (Mt7601uBbpInitializer.initBbp(manager, wifiDev, log, log)) {
+        when (Mt7601uBbpInitializer.initBbp(manager, activeWifiDev, log, log)) {
             is Mt7601uBbpInitializer.BbpInitOutcome.Completed -> Unit
             else -> return Result.failure(IllegalStateException("BBP init failed"))
         }
 
         onStage("Initializing RF (Step 9/11)...")
-        when (Mt7601uRfInitializer.initRf(manager, wifiDev, eepromRes.rawBytes, log, log)) {
+        when (Mt7601uRfInitializer.initRf(manager, activeWifiDev, eepromRes.rawBytes, log, log)) {
             is Mt7601uRfInitializer.RfInitOutcome.Completed -> Unit
             else -> return Result.failure(IllegalStateException("RF init failed"))
         }
 
         onStage("Calibrating radio (Step 10/11)...")
-        when (Mt7601uCalibrator.runCalibration(manager, wifiDev, eepromRes.rawBytes, log, log)) {
+        when (Mt7601uCalibrator.runCalibration(manager, activeWifiDev, eepromRes.rawBytes, log, log)) {
             is Mt7601uCalibrator.CalOutcome.Completed -> Unit
             else -> return Result.failure(IllegalStateException("Calibration failed"))
         }
@@ -155,7 +193,7 @@ object Mt7601uRadioBootstrap {
         when (
             Mt7601uRxdcCalibrator.runRxdcCalibration(
                 manager = manager,
-                device = wifiDev,
+                device = activeWifiDev,
                 eepromBytes = eepromRes.rawBytes,
                 log = log,
                 fullLog = log,
@@ -166,93 +204,7 @@ object Mt7601uRadioBootstrap {
             else -> return Result.failure(IllegalStateException("RXDC calibration failed"))
         }
 
-        return Result.success(ReadyAdapter(device = wifiDev, eepromBytes = eepromRes.rawBytes))
-    }
-
-    private suspend fun probeFirmwareAndBbpReady(
-        manager: UsbManager,
-        device: UsbDevice,
-    ): Pair<Boolean, Boolean> = withContext(Dispatchers.IO) {
-        var conn: UsbDeviceConnection? = null
-        var claimed: UsbInterface? = null
-        try {
-            if (device.interfaceCount == 0) return@withContext false to false
-            val intf0 = device.getInterface(0)
-            conn = manager.openDevice(device) ?: return@withContext false to false
-            if (!conn.claimInterface(intf0, true)) return@withContext false to false
-            claimed = intf0
-
-            val comReg0 = readReg32(conn, Mt7601uProtocol.MT_MCU_COM_REG0)
-            if (comReg0 != 1) return@withContext false to false
-
-            val bbpR0 = readBbpSerial(conn, 0)
-            val bbpReady = bbpR0 != null && Mt7601uBbpInitializer.isBbpVersionReady(bbpR0)
-            true to bbpReady
-        } catch (_: Exception) {
-            false to false
-        } finally {
-            if (conn != null && claimed != null) {
-                runCatching { conn.releaseInterface(claimed) }
-            }
-            runCatching { conn?.close() }
-        }
-    }
-
-    private fun readReg32(conn: UsbDeviceConnection, offset: Int): Int? {
-        val buf = ByteArray(Mt7601uProtocol.MT_VEND_BUF_SIZE)
-        val r = conn.controlTransfer(
-            Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_IN,
-            Mt7601uProtocol.MT_VEND_MULTI_READ,
-            0,
-            offset,
-            buf,
-            buf.size,
-            Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-        )
-        return if (r == buf.size) Mt7601uProtocol.decodeLe32(buf) else null
-    }
-
-    private fun writeReg32(conn: UsbDeviceConnection, offset: Int, value: Int) {
-        conn.controlTransfer(
-            Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-            Mt7601uProtocol.MT_VEND_WRITE,
-            value and 0xFFFF,
-            offset,
-            null,
-            0,
-            Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-        )
-        conn.controlTransfer(
-            Mt7601uProtocol.BM_REQUEST_TYPE_VENDOR_OUT,
-            Mt7601uProtocol.MT_VEND_WRITE,
-            (value ushr 16) and 0xFFFF,
-            offset + 2,
-            null,
-            0,
-            Mt7601uProtocol.MT_VEND_REQ_TOUT_MS,
-        )
-    }
-
-    private fun readBbpSerial(conn: UsbDeviceConnection, reg: Int): Int? {
-        for (i in 1..Mt7601uBbpInitializer.BBP_CSR_BUSY_POLL_ATTEMPTS) {
-            val v = readReg32(conn, Mt7601uBbpInitializer.MT_BBP_CSR_CFG) ?: return null
-            if (!Mt7601uBbpInitializer.isBbpBusy(v)) break
-            if (i == Mt7601uBbpInitializer.BBP_CSR_BUSY_POLL_ATTEMPTS) return null
-            Thread.sleep(Mt7601uBbpInitializer.BBP_CSR_BUSY_POLL_DELAY_MS)
-        }
-        writeReg32(
-            conn,
-            Mt7601uBbpInitializer.MT_BBP_CSR_CFG,
-            Mt7601uBbpInitializer.buildBbpSerialReadCommand(reg),
-        )
-        for (i in 1..Mt7601uBbpInitializer.BBP_CSR_BUSY_POLL_ATTEMPTS) {
-            val v = readReg32(conn, Mt7601uBbpInitializer.MT_BBP_CSR_CFG) ?: return null
-            if (!Mt7601uBbpInitializer.isBbpBusy(v)) {
-                return Mt7601uBbpInitializer.extractBbpValue(v)
-            }
-            Thread.sleep(Mt7601uBbpInitializer.BBP_CSR_BUSY_POLL_DELAY_MS)
-        }
-        return null
+        return Result.success(ReadyAdapter(device = activeWifiDev, eepromBytes = eepromRes.rawBytes))
     }
 
     private suspend fun sendScsiSwitch(

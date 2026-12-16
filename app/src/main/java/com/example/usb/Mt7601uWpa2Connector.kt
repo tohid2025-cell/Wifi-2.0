@@ -86,8 +86,8 @@ object Mt7601uWpa2Connector {
         return (skeyModeVal ushr shift) and 0x0F
     }
 
-    val SCAN_CHANNELS = listOf(1, 6, 11)
-    const val DISCOVERY_DWELL_MS = 280L
+    val SCAN_CHANNELS = (1..13).toList()
+    const val DISCOVERY_DWELL_MS = 260L
     const val AUTH_WAIT_MS = 380L
     const val ASSOC_WAIT_MS = 450L
     const val M1_WAIT_MS = 1800L
@@ -103,7 +103,7 @@ object Mt7601uWpa2Connector {
     const val MAX_M2_TRIES = 3
     const val MAX_M4_TRIES = 2
     const val MAX_ARP_TRIES = 3
-    const val MAX_STEP15C_BUDGET_MS = 15_000L
+    const val MAX_STEP15C_BUDGET_MS = 18_000L
     const val MAX_STORED_RX_FLAG_LOGS = 40
 
     const val REPLUG_AND_RELOAD_MESSAGE =

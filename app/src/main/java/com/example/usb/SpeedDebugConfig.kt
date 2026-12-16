@@ -66,6 +66,7 @@ data class SpeedDebugTelemetry(
     val htTag45Sent: Boolean? = null,
     val apHtSummary: String? = null,
     val assocStatusText: String? = null,
+    val perRateTxStats: String = "none",
     val speedTestRunning: Boolean = false,
     val speedTestPhase: String = "Idle",
     val speedTestDownloadMbps: Double = 0.0,
@@ -234,6 +235,9 @@ object SpeedDebugController {
     private var currentAssocStatusText: String? = null
 
     @Volatile
+    private var currentPerRateTxStats: String = "none"
+
+    @Volatile
     private var deauthOrHandshakeFailedFlag: Boolean = false
 
     @Volatile
@@ -396,16 +400,19 @@ object SpeedDebugController {
         rateMbps: Int,
         rateCtlHex: String? = null,
         fallbackReason: String? = null,
+        perRateTxStats: String? = null,
     ) {
         currentPhyLabel = phyLabel
         currentRateMbps = rateMbps
         if (rateCtlHex != null) currentRateCtlHex = rateCtlHex
         if (fallbackReason != null) currentFallbackReason = fallbackReason
+        if (perRateTxStats != null) currentPerRateTxStats = perRateTxStats
         _telemetry.update {
             if (it.activePhyLabel == phyLabel &&
                 it.activeRateMbps == rateMbps &&
                 it.activeRateCtlHex == currentRateCtlHex &&
-                it.rateFallbackReason == currentFallbackReason
+                it.rateFallbackReason == currentFallbackReason &&
+                it.perRateTxStats == currentPerRateTxStats
             ) {
                 it
             } else {
@@ -414,6 +421,7 @@ object SpeedDebugController {
                     activeRateMbps = rateMbps,
                     activeRateCtlHex = currentRateCtlHex,
                     rateFallbackReason = currentFallbackReason,
+                    perRateTxStats = currentPerRateTxStats,
                 )
             }
         }
@@ -454,6 +462,13 @@ object SpeedDebugController {
 
         var updatedSnapshot = _telemetry.value
         _telemetry.update { current ->
+            val effectivePktsPerXfer = if (pktsPerXferAvg > 0.0) {
+                pktsPerXferAvg
+            } else if (cumulativeTxPackets.get() > 0L) {
+                current.txPacketsPerTransferAvg
+            } else {
+                0.0
+            }
             val next = current.copy(
                 txMbps = txMbps,
                 rxMbps = rxMbps,
@@ -482,7 +497,7 @@ object SpeedDebugController {
                 usbWriteMaxMs = usbWriteMax,
                 usbWritePerTransferAvgMs = usbXferAvg,
                 usbWritePerTransferMaxMs = usbXferMax,
-                txPacketsPerTransferAvg = pktsPerXferAvg,
+                txPacketsPerTransferAvg = effectivePktsPerXfer,
                 packetProcAvgMs = pktProcAvg,
                 packetProcMaxMs = pktProcMax,
                 vpnTunAvgMs = vpnTunAvg,
@@ -496,6 +511,7 @@ object SpeedDebugController {
                 htTag45Sent = currentHtTag45Sent,
                 apHtSummary = currentApHtSummary,
                 assocStatusText = currentAssocStatusText,
+                perRateTxStats = currentPerRateTxStats,
                 lastOneSecSummary = summaryNote ?: current.lastOneSecSummary,
             )
             updatedSnapshot = next
@@ -549,6 +565,7 @@ object SpeedDebugController {
         queueDepthStats.reset()
         deauthOrHandshakeFailedFlag = false
         lastAuthFailureDetailText = null
+        currentPerRateTxStats = "none"
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,
@@ -558,6 +575,7 @@ object SpeedDebugController {
                 htTag45Sent = currentHtTag45Sent,
                 apHtSummary = currentApHtSummary,
                 assocStatusText = currentAssocStatusText,
+                perRateTxStats = currentPerRateTxStats,
                 speedTestRunning = it.speedTestRunning,
                 speedTestPhase = it.speedTestPhase,
                 speedTestDownloadMbps = it.speedTestDownloadMbps,

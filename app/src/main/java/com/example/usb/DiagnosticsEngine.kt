@@ -307,10 +307,12 @@ object DiagnosticsAnalyzer {
         val rateCtlText = session.activeRateCtlHex ?: telemetry.activeRateCtlHex
         val fallbackText = session.rateFallbackReason ?: telemetry.rateFallbackReason
         val htEnabledText = (session.htRatesEnabledRuntime ?: settings.htRatesEnabled).toString()
+        val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
         sb.appendLine("Network: $ssid | Signal: $rssi | TX Rate: $txRate | Uptime: ${uptimeSec}s")
         sb.appendLine(
             "Tag 45 sent: $tag45Text | apHtSummary: $apHtText | assoc status: $assocText | rate_ctl: $rateCtlText | fallback reason: $fallbackText | htRatesEnabled: $htEnabledText",
         )
+        sb.appendLine("Per-rate TX stats: $perRateText")
         sb.appendLine()
         sb.appendLine("5. Counters")
         val queueDrops = maxOf(telemetry.txQueueFullDrops, vpn.txDropQueueFull)

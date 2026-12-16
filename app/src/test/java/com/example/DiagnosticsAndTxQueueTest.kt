@@ -582,6 +582,7 @@ class DiagnosticsAndTxQueueTest {
                 activeRateCtlHex = "0x4007",
                 rateFallbackReason = "MCS3 ack fail",
                 htRatesEnabledRuntime = true,
+                perRateTxStats = "HT MCS5: 12 ok / 6 fail | OFDM 54: 20 ok / 0 fail",
             ),
             vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
             telemetry = SpeedDebugTelemetry(activePhyLabel = "OFDM", activeRateMbps = 54),
@@ -594,5 +595,6 @@ class DiagnosticsAndTxQueueTest {
         assertTrue(ofdmReport.contains("rate_ctl: 0x4007"))
         assertTrue(ofdmReport.contains("fallback reason: MCS3 ack fail"))
         assertTrue(ofdmReport.contains("htRatesEnabled: true"))
+        assertTrue(ofdmReport.contains("Per-rate TX stats: HT MCS5: 12 ok / 6 fail | OFDM 54: 20 ok / 0 fail"))
     }
 }

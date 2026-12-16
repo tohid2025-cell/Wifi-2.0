@@ -366,12 +366,14 @@ object Mt7601uMcuTester {
             )
             val neededBulkBits = Mt7601uProtocol.MT_USB_DMA_CFG_RX_BULK_EN or
                 Mt7601uProtocol.MT_USB_DMA_CFG_TX_BULK_EN
-            if ((usbDmaCfg and neededBulkBits) != neededBulkBits) {
+            if ((usbDmaCfg and neededBulkBits) != neededBulkBits ||
+                (usbDmaCfg and Mt7601uProtocol.MT_USB_DMA_CFG_TX_CLR) != 0
+            ) {
                 writeReg32FailFast(
                     connection = connection,
-                    registerName = "MT_USB_DMA_CFG (+RX_BULK_EN|TX_BULK_EN)",
+                    registerName = "MT_USB_DMA_CFG (+RX_BULK_EN|TX_BULK_EN, -TX_CLR)",
                     offset = Mt7601uProtocol.MT_USB_DMA_CFG,
-                    value = usbDmaCfg or neededBulkBits,
+                    value = (usbDmaCfg or neededBulkBits) and Mt7601uProtocol.MT_USB_DMA_CFG_TX_CLR.inv(),
                     log = log,
                 )
             } else {
@@ -394,6 +396,16 @@ object Mt7601uMcuTester {
                 offset = Mt7601uProtocol.MT_PBF_CFG,
                 log = log,
             )
+
+            // Drain any stale buffered events on EP 0x85 from prior sessions before sending CMD_FUN_SET_OP
+            val staleDrained = Mt7601uUsbRecoveryHelper.drainBulkInPipe(connection, epIn)
+            if (staleDrained > 0) {
+                log(
+                    LogLevel.INFO,
+                    "Drained $staleDrained stale response packet(s) from ep 0x%02X before CMD_FUN_SET_OP".format(epIn.address),
+                    null,
+                )
+            }
 
             // Step 5.4: Build and transmit CMD_FUN_SET_OP (cmd=1, Q_SELECT=1, val=1)
             val seq = nextSeqNumber()
@@ -437,32 +449,75 @@ object Mt7601uMcuTester {
             )
 
             val startNs = System.nanoTime()
-            val inRet = connection.bulkTransfer(epIn, rxBuffer, rxBuffer.size, MCU_CMD_TIMEOUT_MS)
-            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
-
-            if (inRet < 0) {
-                val isLikelyTimeout = elapsedMs >= 850L
+            val deadlineNs = startNs + MCU_CMD_TIMEOUT_MS * 1_000_000L
+            var finalInRet = -1
+            var finalRxSlice: ByteArray? = null
+            var finalHeader: ParsedMcuResponseHeader? = null
+            var reads = 0
+            while (reads < 8) {
+                reads++
+                val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                if (remMs <= 0) break
+                val callStartNs = System.nanoTime()
+                val inRet = connection.bulkTransfer(epIn, rxBuffer, rxBuffer.size, remMs)
+                val callElapsedMs = ((System.nanoTime() - callStartNs) / 1_000_000L).coerceAtLeast(0L)
+                finalInRet = inRet
+                if (inRet < 0) {
+                    val totalElapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                    val isLikelyTimeout = callElapsedMs >= (remMs * 3L / 4L).coerceAtLeast(100L) || totalElapsedMs >= 850L
+                    if (!isLikelyTimeout) {
+                        log(
+                            LogLevel.ERROR,
+                            "No MCU response — bulkTransfer IN ep 0x%02X returned $inRet after ${totalElapsedMs}ms".format(
+                                epIn.address,
+                            ),
+                            "Command sent (seq=$seq): $txHex\nResponse (0 B): <usb error ret=$inRet>",
+                        )
+                        throw UsbFailFastException(
+                            "bulkTransfer IN ep 0x%02X".format(epIn.address),
+                            "Returned $inRet immediately after ${totalElapsedMs}ms",
+                        )
+                    }
+                    break
+                }
+                if (inRet == 0) {
+                    continue
+                }
+                val slice = rxBuffer.copyOfRange(0, inRet.coerceAtMost(rxBuffer.size))
+                val header = parseResponseHeader(slice)
+                finalRxSlice = slice
+                finalHeader = header
+                if (header != null && header.seq == seq) {
+                    break
+                }
+                // Discard stale packet with mismatched seq if substantial time remains
+                val leftMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (leftMs < 50L) break
                 log(
-                    if (isLikelyTimeout) LogLevel.WARN else LogLevel.ERROR,
-                    "No MCU response — bulkTransfer IN ep 0x%02X returned $inRet after ${elapsedMs}ms".format(
+                    LogLevel.INFO,
+                    "Ignoring stale EP 0x%02X packet (rx_seq=${header?.seq}, expected=$seq); continuing wait...".format(epIn.address),
+                    null,
+                )
+            }
+
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            val rxSlice = finalRxSlice
+            if (rxSlice == null) {
+                log(
+                    LogLevel.WARN,
+                    "No MCU response — bulkTransfer IN ep 0x%02X returned $finalInRet after ${elapsedMs}ms".format(
                         epIn.address,
                     ),
                     "Command sent (seq=$seq): $txHex\nResponse (0 B): <timeout / none>",
                 )
-                if (!isLikelyTimeout) {
-                    throw UsbFailFastException(
-                        "bulkTransfer IN ep 0x%02X".format(epIn.address),
-                        "Returned $inRet immediately after ${elapsedMs}ms",
-                    )
-                }
                 return@withContext McuTestOutcome.Completed(
                     Mt7601uMcuTestResult(
                         responded = false,
                         seq = seq,
                         txHex = txHex,
-                        rxHex = null,
+                        rxHex = if (finalInRet == 0) "" else null,
                         rxBytesCount = 0,
-                        rxReturnCode = inRet,
+                        rxReturnCode = finalInRet,
                         elapsedMs = elapsedMs,
                         parsedRxSeq = null,
                         parsedEvtType = null,
@@ -472,34 +527,8 @@ object Mt7601uMcuTester {
                 )
             }
 
-            if (inRet == 0) {
-                log(
-                    LogLevel.WARN,
-                    "No MCU response — bulkTransfer IN ep 0x%02X returned 0 bytes (${elapsedMs}ms)".format(
-                        epIn.address,
-                    ),
-                    "TX Raw: $txHex\nRX Raw (0 B): <empty>",
-                )
-                return@withContext McuTestOutcome.Completed(
-                    Mt7601uMcuTestResult(
-                        responded = false,
-                        seq = seq,
-                        txHex = txHex,
-                        rxHex = "",
-                        rxBytesCount = 0,
-                        rxReturnCode = 0,
-                        elapsedMs = elapsedMs,
-                        parsedRxSeq = null,
-                        parsedEvtType = null,
-                        seqAndCmdDoneMatch = false,
-                        summaryHeadline = "No MCU response",
-                    ),
-                )
-            }
-
-            val rxSlice = rxBuffer.copyOfRange(0, inRet.coerceAtMost(rxBuffer.size))
             val rxHex = ScsiBotProtocol.formatHex(rxSlice)
-            val header = parseResponseHeader(rxSlice)
+            val header = finalHeader
             val matched = header != null && header.seq == seq && header.isCmdDone
             val headline = if (matched) {
                 "MCU responded (CMD_DONE, seq=$seq matched)"
@@ -509,7 +538,7 @@ object Mt7601uMcuTester {
 
             val detail = buildString {
                 appendLine("TX Raw (${txPacket.size} B): $txHex")
-                append("RX Raw ($inRet B in ${elapsedMs}ms): $rxHex")
+                append("RX Raw (${rxSlice.size} B in ${elapsedMs}ms): $rxHex")
                 if (header != null) {
                     appendLine()
                     append(
@@ -520,7 +549,7 @@ object Mt7601uMcuTester {
 
             log(
                 LogLevel.SUCCESS,
-                "$headline ($inRet B on ep 0x%02X in ${elapsedMs}ms)".format(epIn.address),
+                "$headline (${rxSlice.size} B on ep 0x%02X in ${elapsedMs}ms)".format(epIn.address),
                 detail,
             )
 
@@ -530,8 +559,8 @@ object Mt7601uMcuTester {
                     seq = seq,
                     txHex = txHex,
                     rxHex = rxHex,
-                    rxBytesCount = inRet,
-                    rxReturnCode = inRet,
+                    rxBytesCount = rxSlice.size,
+                    rxReturnCode = rxSlice.size,
                     elapsedMs = elapsedMs,
                     parsedRxSeq = header?.seq,
                     parsedEvtType = header?.evtType,

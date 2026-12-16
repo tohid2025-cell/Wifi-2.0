@@ -52,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -74,6 +75,7 @@ import com.example.usb.DiagnosticsUiState
 import com.example.usb.Mt7601uSessionSnapshot
 import com.example.usb.Mt7601uVpnSnapshot
 import com.example.usb.PingTargetStatus
+import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugTelemetry
 import java.util.Locale
@@ -94,6 +96,7 @@ fun DiagnosticsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val latestSession by rememberUpdatedState(sessionSnapshot)
 
     BackHandler(onBack = onClose)
 
@@ -107,7 +110,9 @@ fun DiagnosticsScreen(
         DiagnosticsRunner.start()
         while (true) {
             delay(1000L)
-            SpeedDebugController.tickMbpsWindow()
+            if (latestSession.state != SessionConnectionState.CONNECTED) {
+                SpeedDebugController.tickMbpsWindow()
+            }
             DiagnosticsRunner.refreshLiveTelemetry()
         }
     }
@@ -748,6 +753,7 @@ private fun DiagnosticsLinkInfoCard(
     val rateCtlText = session.activeRateCtlHex ?: telemetry.activeRateCtlHex
     val fallbackReasonText = session.rateFallbackReason ?: telemetry.rateFallbackReason
     val htEnabledRuntimeText = (session.htRatesEnabledRuntime ?: htRatesEnabledSetting).toString()
+    val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
 
     Card(
         modifier = Modifier
@@ -777,6 +783,7 @@ private fun DiagnosticsLinkInfoCard(
             KeyValueLine("rate_ctl", rateCtlText)
             KeyValueLine("Fallback reason", fallbackReasonText)
             KeyValueLine("htRatesEnabled", htEnabledRuntimeText)
+            KeyValueLine("Per-rate TX stats", perRateText)
         }
     }
 }

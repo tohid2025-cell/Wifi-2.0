@@ -531,6 +531,7 @@ object Mt7601uMgmtFrames {
         val ieEnd = bodyOffset + bodyLen
         var ssid: String? = null
         var dsChannel: Int? = null
+        var htPrimaryChannel: Int? = null
         var suppRates = byteArrayOf()
         var extRates = byteArrayOf()
 
@@ -568,6 +569,12 @@ object Mt7601uMgmtFrames {
                         extRates = buffer.copyOfRange(iePos, iePos + ieLen)
                     }
                 }
+                61 -> {
+                    if (ieLen >= 1) {
+                        val ch = buffer[iePos].toInt() and 0xFF
+                        if (ch in 1..14) htPrimaryChannel = ch
+                    }
+                }
             }
             iePos += ieLen
         }
@@ -579,7 +586,7 @@ object Mt7601uMgmtFrames {
             ssid = resolvedSsid,
             bssidBytes = bssidBytes,
             bssidString = bssidString,
-            channel = dsChannel ?: tunedChannel,
+            channel = dsChannel ?: htPrimaryChannel ?: tunedChannel,
             rssiDbm = rssiDbm,
             capInfo = capInfo,
             beaconInterval = beaconInterval,

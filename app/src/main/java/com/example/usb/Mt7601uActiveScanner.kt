@@ -113,14 +113,14 @@ object Mt7601uActiveScanner {
     const val MT_RX_FILTR_CFG = Mt7601uPassiveScanner.MT_RX_FILTR_CFG
     const val RX_FILTER_ACTIVE_SCAN = Mt7601uPassiveScanner.RX_FILTER_PASSIVE_SCAN // 0x00017F93
 
-    // Scan budget & hard TX caps
-    val SCAN_CHANNELS = listOf(1, 6, 11)
-    const val MAX_PROBES_PER_CHANNEL = 1
-    const val MAX_PROBES_TOTAL = 3
-    const val CHANNEL_DWELL_MS = 300L
-    const val EP84_READ_TIMEOUT_MS = 80
+    // Scan budget & hard TX caps: channels 1..13, 2 probes/ch, >= 120 ms dwell
+    val SCAN_CHANNELS = (1..13).toList()
+    const val MAX_PROBES_PER_CHANNEL = 2
+    val MAX_PROBES_TOTAL = SCAN_CHANNELS.size * MAX_PROBES_PER_CHANNEL // 26
+    const val CHANNEL_DWELL_MS = 140L
+    const val EP84_READ_TIMEOUT_MS = 60
     const val TX_BULK_TIMEOUT_MS = 500
-    const val MAX_STEP13_BUDGET_MS = 6000L
+    const val MAX_STEP13_BUDGET_MS = 8500L
     const val MCU_DRAIN_TIMEOUT_MS = 10
     const val MAX_EP_DRAIN_READS = 16
 
@@ -255,7 +255,7 @@ object Mt7601uActiveScanner {
                     errorReason = "EEPROM channel TX power table (0x52..0x5F) is all 0xFF",
                 )
             }
-            for (ch in SCAN_CHANNELS) {
+            for (ch in listOf(1, 6, 11)) {
                 if (rawSlice[ch - 1] == 0xFF) {
                     return TxPowerValidationOutcome(
                         errorReason = "EEPROM TX power for scan ch$ch (0x%02X) is 0xFF".format(MT_EE_TX_POWER_OFFSET + ch - 1),
@@ -574,6 +574,7 @@ object Mt7601uActiveScanner {
         val ieEnd = bodyOffset + bodyLen
         var ssid: String? = null
         var dsChannel: Int? = null
+        var htPrimaryChannel: Int? = null
 
         while (iePos + 2 <= ieEnd) {
             val tag = buffer[iePos].toInt() and 0xFF
@@ -605,6 +606,12 @@ object Mt7601uActiveScanner {
                 48 -> { // RSN IE (WPA2)
                     hasSecurity = true
                 }
+                61 -> { // HT Operation IE (byte 0 = primary channel)
+                    if (ieLen >= 1) {
+                        val ch = buffer[iePos].toInt() and 0xFF
+                        if (ch in 1..14) htPrimaryChannel = ch
+                    }
+                }
                 221 -> { // Vendor Specific (check WPA OUI 00:50:F2:01)
                     if (ieLen >= 4 &&
                         (buffer[iePos].toInt() and 0xFF) == 0x00 &&
@@ -622,7 +629,7 @@ object Mt7601uActiveScanner {
         return Mt7601uActiveScanResponder(
             ssid = ssid ?: "<hidden>",
             bssid = bssid,
-            channel = dsChannel ?: tunedChannel,
+            channel = dsChannel ?: htPrimaryChannel ?: tunedChannel,
             rssiDbm = rssiDbm,
             responseCount = 1,
             isSecured = hasSecurity,
@@ -788,7 +795,7 @@ object Mt7601uActiveScanner {
 
             emitBoth(
                 LogLevel.STEP,
-                "Step 13.1: Open 148F:7601 & verify FW / BBP R0 / EEPROM TX power (1 probe/ch: 1,6,11)",
+                "Step 13.1: Open 148F:7601 & verify FW / BBP R0 / EEPROM TX power ($MAX_PROBES_PER_CHANNEL probes/ch: ${SCAN_CHANNELS.first()}..${SCAN_CHANNELS.last()})",
                 "EP_TX_VO=0x%02X (out_eps[4]) | EP_RX=0x%02X | CMD_OUT=0x%02X | CMD_IN=0x%02X".format(
                     epTxMgmt.address,
                     epRx.address,
@@ -972,7 +979,7 @@ object Mt7601uActiveScanner {
 
                 val stepDeadlineMs = System.currentTimeMillis() + MAX_STEP13_BUDGET_MS
 
-                // 8. Scan channels 1, 6, 11: 1 probe request per channel, 3 total hard cap
+                // 8. Scan channels 1..13: >= 2 probe requests per channel, >= 120 ms dwell
                 for ((idx, channel) in SCAN_CHANNELS.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     if (idx > 0 && System.currentTimeMillis() >= stepDeadlineMs) {
@@ -1011,40 +1018,49 @@ object Mt7601uActiveScanner {
                     writeReg32FailFast(stepConn, "MT_MAC_SYS_CTRL (ENABLE_TX|RX ch$channel)", MT_MAC_SYS_CTRL, MT_MAC_SYS_CTRL_ENABLE_TX_RX, fullLog)
                     waitWpdmaIdle(stepConn, "post-enable-txrx-ch$channel", 50, fullLog)
 
-                    // Send STRICTLY ONE probe request on EP out_eps[4] (MT_EP_OUT_AC_VO). NEVER retry/loop TX!
-                    currentStage = "tx_probe_ch_$channel"
-                    if (probesSentTotal >= MAX_PROBES_TOTAL) {
-                        throw Step13FailFastException("TX_CAP", "Probe cap $MAX_PROBES_TOTAL exceeded", "TX_CAP_EXCEEDED")
-                    }
-                    val txRet = stepConn.bulkTransfer(epTxMgmt, probePacket, probePacket.size, TX_BULK_TIMEOUT_MS)
-                    if (txRet != probePacket.size) {
-                        throw Step13FailFastException(
-                            "TX_PROBE(ch$channel)",
-                            "bulkTransfer OUT ep 0x%02X returned $txRet (expected ${probePacket.size})".format(epTxMgmt.address),
-                            "TX_BULK_ERR",
+                    var chProbesSent = 0
+                    fun sendChannelProbe() {
+                        if (probesSentTotal >= MAX_PROBES_TOTAL) {
+                            throw Step13FailFastException("TX_CAP", "Probe cap $MAX_PROBES_TOTAL exceeded", "TX_CAP_EXCEEDED")
+                        }
+                        val txRet = stepConn.bulkTransfer(epTxMgmt, probePacket, probePacket.size, TX_BULK_TIMEOUT_MS)
+                        if (txRet != probePacket.size) {
+                            throw Step13FailFastException(
+                                "TX_PROBE(ch$channel)",
+                                "bulkTransfer OUT ep 0x%02X returned $txRet (expected ${probePacket.size})".format(epTxMgmt.address),
+                                "TX_BULK_ERR",
+                            )
+                        }
+                        chProbesSent++
+                        probesSentTotal++
+                        val txStat = readRegisterSafe(stepConn, MT_TX_STAT_FIFO)
+                        fullLog(
+                            LogLevel.TX,
+                            "ch$channel PROBE #${chProbesSent}/$MAX_PROBES_PER_CHANNEL (total ${probesSentTotal}/$MAX_PROBES_TOTAL) sent ($txRet/${probePacket.size}B EP 0x%02X, pwr=$chPwr) | seqs=[$seqTrace] | TX_STAT=${txStat?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"}".format(epTxMgmt.address),
+                            null,
                         )
                     }
-                    var chProbesSent = 0
-                    chProbesSent++
-                    probesSentTotal++
 
-                    // Read MT_TX_STAT_FIFO once (non-blocking diagnostic) while starting RX dwell
-                    val txStat = readRegisterSafe(stepConn, MT_TX_STAT_FIFO)
-                    emitBoth(
-                        LogLevel.TX,
-                        "ch$channel PROBE #${probesSentTotal}/$MAX_PROBES_TOTAL sent ($txRet/${probePacket.size}B EP 0x%02X, pwr=$chPwr) | seqs=[$seqTrace] | TX_STAT=${txStat?.let { Mt7601uProtocol.formatU32Hex(it) } ?: "N/A"}".format(epTxMgmt.address),
-                        null,
-                    )
+                    // Send Probe #1, dwell half window, send Probe #2 (spaced >= 35 ms), then dwell rest of >= 120 ms window
+                    currentStage = "tx_probe_ch_$channel"
+                    sendChannelProbe()
 
-                    // RX Dwell ~300ms for Probe Responses (CRCERR==0, type==0, subtype==5, DA==chipMac)
                     currentStage = "rx_dwell_ch_$channel"
                     val chStartMs = System.currentTimeMillis()
                     val chDeadlineMs = minOf(chStartMs + CHANNEL_DWELL_MS, stepDeadlineMs)
+                    val nextProbeTriggerMs = chStartMs + (CHANNEL_DWELL_MS / MAX_PROBES_PER_CHANNEL)
                     var chFrames = 0
                     var chResponses = 0
+                    val chBssids = HashSet<String>()
 
                     while (true) {
                         currentCoroutineContext().ensureActive()
+                        val nowMs = System.currentTimeMillis()
+                        if (chProbesSent < MAX_PROBES_PER_CHANNEL && nowMs >= nextProbeTriggerMs && nowMs < chDeadlineMs - 20L) {
+                            currentStage = "tx_probe_ch_${channel}_${chProbesSent + 1}"
+                            sendChannelProbe()
+                            currentStage = "rx_dwell_ch_$channel"
+                        }
                         val remainingMs = chDeadlineMs - System.currentTimeMillis()
                         if (remainingMs <= 0L) break
 
@@ -1068,6 +1084,7 @@ object Mt7601uActiveScanner {
                             }
                             if (parsed.probeResponses.isNotEmpty()) {
                                 allResponses.addAll(parsed.probeResponses)
+                                parsed.probeResponses.forEach { chBssids += it.bssid }
                             }
                             fullLog(
                                 LogLevel.RX,
@@ -1089,7 +1106,7 @@ object Mt7601uActiveScanner {
                     )
                     emitBoth(
                         LogLevel.INFO,
-                        "Channel $channel (${actualDwell}ms): probes=$chProbesSent, probe_resp=$chResponses, total_frames=$chFrames",
+                        "Channel $channel (${actualDwell}ms): probes=$chProbesSent, probe_resp=$chResponses, aps=${chBssids.size}, total_frames=$chFrames",
                         null,
                     )
                 }
@@ -1299,7 +1316,7 @@ object Mt7601uActiveScanner {
             } else {
                 emitBoth(
                     LogLevel.INFO,
-                    "Step 13: Sent $probesSentTotal probes across ch 1, 6, 11; 0 frames received (${totalElapsedMs}ms)",
+                    "Step 13: Sent $probesSentTotal probes across ch ${SCAN_CHANNELS.first()}..${SCAN_CHANNELS.last()}; 0 frames received (${totalElapsedMs}ms)",
                     null,
                 )
             }

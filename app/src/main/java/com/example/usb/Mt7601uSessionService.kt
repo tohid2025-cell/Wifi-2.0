@@ -917,8 +917,11 @@ class Mt7601uSessionService : Service() {
     override fun onDestroy() {
         Mt7601uSessionController.setServiceRunning(false)
         Mt7601uSessionController.setSupervisorHoldForeground(false)
+        Mt7601uSessionController.consumePendingConfig()?.zeroPassphrase()
         releaseConnectionLocks()
         runCatching { unregisterReceiver(usbDetachReceiver) }
+        stickyRestoreJob?.cancel()
+        stickyRestoreJob = null
         Mt7601uSessionController.requestDisconnect(this, "Service Destroyed")
         serviceScope.cancel()
         super.onDestroy()

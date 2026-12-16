@@ -102,4 +102,12 @@
     <string name="body_notification_permission_granted">Notification permission granted. Ongoing Wi-Fi status and Stop controls will stay visible in the status bar.</string>
     <string name="body_notification_permission_denied">Grant notification permission so Android shows your live USB Wi-Fi status, TX/RX rate, and Stop button while running in the background.</string>
     <string name="action_grant_notification_permission">Allow Notifications</string>
+    <string name="nav_apps">Apps</string>
+    <string name="title_apps_traffic">App Traffic &amp; Firewall</string>
+    <string name="action_unblock_all">Unblock all</string>
+    <string name="label_block_app">Block</string>
+    <string name="badge_blocked">Blocked</string>
+    <string name="badge_self_app">This app</string>
+    <string name="empty_apps_traffic_title">No app traffic yet</string>
+    <string name="empty_apps_traffic_body">Connect Wi-Fi &amp; VPN to monitor live per-app upload/download speeds, top domains, and block specific apps from sending or receiving packets.</string>
 </resources>

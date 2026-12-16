@@ -47,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -150,6 +151,7 @@ import kotlinx.coroutines.launch
 
 private enum class AppDestination {
     SWITCHER,
+    APPS,
     DONGLE_INFO,
     SETTINGS,
 }
@@ -227,6 +229,9 @@ fun UsbSwitcherScreen(
     onSetAutoUpdate: (Boolean) -> Unit,
     onMarkUpdateDownloadOpened: () -> Unit,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
+    onToggleAppBlocked: (String, Int, Boolean) -> Unit,
+    onUnblockAllApps: () -> Unit,
+    onRefreshAppsTraffic: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -375,6 +380,32 @@ fun UsbSwitcherScreen(
                             },
                             label = { Text(stringResource(R.string.nav_switcher_vpn)) },
                             modifier = Modifier.testTag("nav_switcher_tab"),
+                        )
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.APPS,
+                            onClick = {
+                                activeDestination = AppDestination.APPS
+                                onRefreshAppsTraffic()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        val blockedCount = state.appsSnapshot.blockedPackages.size
+                                        if (blockedCount > 0) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                Text("$blockedCount")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = stringResource(R.string.nav_apps),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_apps)) },
+                            modifier = Modifier.testTag("nav_apps_tab"),
                         )
                         NavigationBarItem(
                             selected = activeDestination == AppDestination.DONGLE_INFO,
@@ -546,6 +577,32 @@ fun UsbSwitcherScreen(
                             modifier = Modifier.testTag("rail_switcher_tab"),
                         )
                         NavigationRailItem(
+                            selected = activeDestination == AppDestination.APPS,
+                            onClick = {
+                                activeDestination = AppDestination.APPS
+                                onRefreshAppsTraffic()
+                            },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        val blockedCount = state.appsSnapshot.blockedPackages.size
+                                        if (blockedCount > 0) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                Text("$blockedCount")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = stringResource(R.string.nav_apps),
+                                    )
+                                }
+                            },
+                            label = { Text(stringResource(R.string.nav_apps)) },
+                            modifier = Modifier.testTag("rail_apps_tab"),
+                        )
+                        NavigationRailItem(
                             selected = activeDestination == AppDestination.DONGLE_INFO,
                             onClick = {
                                 activeDestination = AppDestination.DONGLE_INFO
@@ -584,7 +641,16 @@ fun UsbSwitcherScreen(
                         )
                     }
 
-                    if (activeDestination == AppDestination.DONGLE_INFO) {
+                    if (activeDestination == AppDestination.APPS) {
+                        Mt7601uAppsTab(
+                            snapshot = state.appsSnapshot,
+                            onToggleBlockApp = onToggleAppBlocked,
+                            onUnblockAll = onUnblockAllApps,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else if (activeDestination == AppDestination.DONGLE_INFO) {
                         DongleInfoScreen(
                             state = state,
                             onRefreshDevices = onRefreshDevices,
@@ -705,6 +771,15 @@ fun UsbSwitcherScreen(
                         }
                     }
                 }
+            } else if (activeDestination == AppDestination.APPS) {
+                Mt7601uAppsTab(
+                    snapshot = state.appsSnapshot,
+                    onToggleBlockApp = onToggleAppBlocked,
+                    onUnblockAll = onUnblockAllApps,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
             } else if (activeDestination == AppDestination.DONGLE_INFO) {
                 DongleInfoScreen(
                     state = state,

@@ -32,7 +32,11 @@ class Mt7601uPassiveScannerTest {
         assertEquals(40, Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN)
         assertEquals(12, Mt7601uPassiveScanner.CMD_RANDOM_WRITE)
         assertEquals(0x80000000.toInt(), Mt7601uPassiveScanner.MT_MCU_MEMMAP_RF)
-        assertEquals(listOf(1, 6, 11), Mt7601uPassiveScanner.SCAN_CHANNELS)
+        assertEquals((1..13).toList(), Mt7601uPassiveScanner.SCAN_CHANNELS)
+        assertTrue(Mt7601uPassiveScanner.CHANNEL_DWELL_MS >= 250L)
+        assertEquals((1..13).toList(), com.example.usb.Mt7601uOpenAuthenticator.SCAN_CHANNELS)
+        assertEquals((1..13).toList(), com.example.usb.Mt7601uWpa2Authenticator.SCAN_CHANNELS)
+        assertEquals((1..13).toList(), com.example.usb.Mt7601uWpa2Connector.SCAN_CHANNELS)
     }
 
     @Test
@@ -316,6 +320,53 @@ class Mt7601uPassiveScannerTest {
         assertTrue(runAllFailSummary.contains("HomeWifi | AA:BB:CC:11:22:33 | ch 1 | -44 dBm"))
     }
 
+    @Test
+    fun `parseBeaconFrame attributes adjacent-channel beacon using Tag 3 or Tag 61 primary channel`() {
+        // Beacon carrying HT Operation Tag 61 (primary channel 9) without Tag 3 DS Params,
+        // heard while radio was tuned to adjacent channel 8 -> must attribute to channel 9.
+        val htOnlySeg = buildBeaconRxSegment(
+            ssid = "HtPrimaryCh9",
+            bssid = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55),
+            dsChannel = null,
+            htOpPrimaryChannel = 9,
+            hasL2Pad = true,
+            gainByte = 20,
+            crcError = false,
+            frameSubtype = 8,
+        )
+        val parsedHt = Mt7601uPassiveScanner.parseRxBuffer(
+            buffer = htOnlySeg,
+            length = htOnlySeg.size,
+            tunedChannel = 8,
+            lnaGain = 10,
+            rssiOffset0 = 0,
+        )
+        assertEquals(1, parsedHt.beacons.size)
+        assertEquals(9, parsedHt.beacons[0].channel)
+
+        // Same check in Mt7601uWpa2Frames discovery parser (Tag 61 ch 13 while tuned to ch 12)
+        val wpa2HtSeg = buildBeaconRxSegment(
+            ssid = "Wpa2Ch13",
+            bssid = byteArrayOf(0x02, 0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte(), 0x13),
+            dsChannel = null,
+            htOpPrimaryChannel = 13,
+            hasL2Pad = true,
+            gainByte = 20,
+            crcError = false,
+            frameSubtype = 8,
+        )
+        val parsedWpa2 = com.example.usb.Mt7601uWpa2Frames.parseBeaconOrProbeBufferForWpa2Target(
+            buffer = wpa2HtSeg,
+            length = wpa2HtSeg.size,
+            targetSsid = "Wpa2Ch13",
+            tunedChannel = 12,
+            lnaGain = 10,
+            rssiOffset0 = 0,
+        )
+        assertEquals(1, parsedWpa2.candidates.size)
+        assertEquals(13, parsedWpa2.candidates[0].channel)
+    }
+
     private fun buildBeaconRxSegment(
         ssid: String,
         bssid: ByteArray,
@@ -324,6 +375,7 @@ class Mt7601uPassiveScannerTest {
         gainByte: Int,
         crcError: Boolean,
         frameSubtype: Int,
+        htOpPrimaryChannel: Int? = null,
     ): ByteArray {
         val body = ByteArrayOutputStream().apply {
             // Fixed 12B beacon header (timestamp, interval, capability)
@@ -338,6 +390,13 @@ class Mt7601uPassiveScannerTest {
                 write(3)
                 write(1)
                 write(dsChannel)
+            }
+            // HT Operation IE (tag 61, 22 bytes; byte 0 = primary channel) if requested
+            if (htOpPrimaryChannel != null) {
+                write(61)
+                write(22)
+                write(htOpPrimaryChannel)
+                write(ByteArray(21))
             }
         }.toByteArray()
 
