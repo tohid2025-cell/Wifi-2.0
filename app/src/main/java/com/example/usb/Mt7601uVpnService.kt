@@ -20,8 +20,6 @@ import com.example.MainActivity
 import com.example.R
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
@@ -131,7 +129,7 @@ class Mt7601uVpnService : VpnService() {
         const val ACTION_START_VPN = "com.example.usb.ACTION_START_MT7601U_VPN"
         const val ACTION_STOP_VPN = "com.example.usb.ACTION_STOP_MT7601U_VPN"
         const val VPN_HARD_CAP_MS = 600_000L // 10-minute hard cap
-        private const val TX_QUEUE_CAPACITY = 256
+        private const val TX_QUEUE_CAPACITY = 512
         private const val CHANNEL_ID = "mt7601u_vpn_channel"
         private const val NOTIFICATION_ID = 1702
     }
@@ -149,8 +147,20 @@ class Mt7601uVpnService : VpnService() {
     private var tunOutStream: FileOutputStream? = null
     private val tunWriteLock = Any()
 
-    private val txQueue = ArrayBlockingQueue<ByteArray>(TX_QUEUE_CAPACITY)
+    private data class PooledTunPacket(
+        val buf: ByteArray,
+        val len: Int,
+    )
+
+    private val txQueue = Mt7601uVpnPackets.PrioritizedTxQueue<ByteArray>(capacity = TX_QUEUE_CAPACITY)
+    private val fastTxQueue = Mt7601uVpnPackets.PrioritizedTxQueue<PooledTunPacket>(
+        capacity = TX_QUEUE_CAPACITY,
+        onEvict = { evicted -> bufferPool.release(evicted.buf) },
+    )
+    private val bufferPool = Mt7601uVpnPackets.PacketBufferPool(capacity = 128, bufferSize = 2048)
     private val arpCache = Mt7601uVpnPackets.ArpResolutionCache()
+    @Volatile
+    private var activeMtu: Int = Mt7601uVpnPackets.TUN_MTU
 
     private val txPackets = AtomicLong(0L)
     private val txBytes = AtomicLong(0L)
@@ -197,6 +207,8 @@ class Mt7601uVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_VPN -> {
+                BackgroundPersistencePrefs.clearActiveSessionState(this)
+                PassphraseKeystore.clearStickyRestorePassphrase(this)
                 Mt7601uVpnController.notifyManualStopRequested()
                 requestStop("Notification Stop VPN")
                 return START_NOT_STICKY
@@ -218,7 +230,14 @@ class Mt7601uVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Never stop active VPN bridge when user swipes app from Recents.
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onRevoke() {
+        BackgroundPersistencePrefs.clearActiveSessionState(this)
+        PassphraseKeystore.clearStickyRestorePassphrase(this)
         Mt7601uVpnController.notifyManualStopRequested()
         requestStop("VPN permission revoked")
         super.onRevoke()
@@ -247,7 +266,8 @@ class Mt7601uVpnService : VpnService() {
             var tunClosedFirst = false
             var sessionResult: Mt7601uSessionResult? = null
             vpnStartMs = System.currentTimeMillis()
-            val hardDeadlineMs = vpnStartMs + VPN_HARD_CAP_MS
+            val keepInBg = BackgroundPersistencePrefs.isKeepRunningInBackground(this@Mt7601uVpnService)
+            val hardDeadlineMs = if (keepInBg) Long.MAX_VALUE else (vpnStartMs + VPN_HARD_CAP_MS)
 
             try {
                 val link = Mt7601uSessionController.currentVpnLinkInfo()
@@ -257,8 +277,9 @@ class Mt7601uVpnService : VpnService() {
                     return@launch
                 }
 
-                // Extend 17a hard deadline to Step 17b's 10-minute cap
-                Mt7601uSessionController.setVpnHardCapDeadline(hardDeadlineMs)
+                // Extend 17a hard deadline to Step 17b's cap (unlimited if Keep running in background is ON)
+                Mt7601uSessionController.setVpnHardCapDeadline(if (keepInBg) null else hardDeadlineMs)
+                activeMtu = SpeedDebugController.currentSettings().activeMtu
 
                 val pfd = establishTunInterface(link)
                 if (pfd == null) {
@@ -284,16 +305,18 @@ class Mt7601uVpnService : VpnService() {
                 attachSessionBridgeListener()
                 startTunWorkerThreads(pfd)
 
+                val fastLoopOn = SpeedDebugController.currentSettings().vpnFastLoop
+                val capLabel = if (keepInBg) "background unlimited" else "10-min cap"
                 emitBoth(
                     LogLevel.STEP,
-                    "Step 17b: VPN TUN started (${tunAddress}/${tunPrefixLength}, MTU=${Mt7601uVpnPackets.TUN_MTU}, 10-min cap)",
+                    "Step 17b: VPN TUN started (${tunAddress}/${tunPrefixLength}, MTU=$activeMtu, fastLoop=${if (fastLoopOn) "ON" else "OFF"}, $capLabel)",
                     "IPv4-only route=0.0.0.0/0 | Privacy: counters-only logging",
                 )
                 publishLiveSnapshot()
 
                 while (isActive && !stopRequested.get()) {
                     val now = System.currentTimeMillis()
-                    if (now >= hardDeadlineMs) {
+                    if (!keepInBg && now >= hardDeadlineMs) {
                         requestStop("10-minute hard cap reached")
                         break
                     }
@@ -331,7 +354,10 @@ class Mt7601uVpnService : VpnService() {
                 }
 
                 arpCache.clear()
-                txQueue.clear()
+                txQueue.clearAndCollect()
+                for (item in fastTxQueue.clearAndCollect()) {
+                    bufferPool.release(item.buf)
+                }
 
                 val finalResult = buildFinalResult(
                     failureMessage = failureMessage,
@@ -358,7 +384,7 @@ class Mt7601uVpnService : VpnService() {
             .setSession("USB Switcher MT7601U (${link.ssid})")
             .addAddress(link.leasedIpStr, prefix)
             .addRoute("0.0.0.0", 0)
-            .setMtu(Mt7601uVpnPackets.TUN_MTU)
+            .setMtu(activeMtu)
             .setBlocking(true)
             .setUnderlyingNetworks(null)
 
@@ -382,7 +408,9 @@ class Mt7601uVpnService : VpnService() {
                     synchronized(tunWriteLock) {
                         if (stopRequested.get()) return
                         try {
+                            val t0Ns = System.nanoTime()
                             out.write(rawIpv4Packet)
+                            SpeedDebugController.recordVpnTunLatencyNs(System.nanoTime() - t0Ns)
                             rxPackets.incrementAndGet()
                             rxBytes.addAndGet(rawIpv4Packet.size.toLong())
                         } catch (_: Exception) {
@@ -395,9 +423,34 @@ class Mt7601uVpnService : VpnService() {
 
                 override fun onArpLearned(ipBytes: ByteArray, macBytes: ByteArray) {
                     val waiting = arpCache.put(ipBytes, macBytes, System.currentTimeMillis())
+                    val fastLoopOn = SpeedDebugController.currentSettings().vpnFastLoop
                     for (pkt in waiting) {
-                        if (!txQueue.offer(pkt)) {
-                            txDropQueueFull.incrementAndGet()
+                        val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(pkt)
+                        if (fastLoopOn) {
+                            val pooled = bufferPool.acquire(pkt.size)
+                            System.arraycopy(pkt, 0, pooled, 0, pkt.size)
+                            val outcome = fastTxQueue.offer(PooledTunPacket(pooled, pkt.size), priority)
+                            SpeedDebugController.recordQueueDepth(outcome.newDepth)
+                            if (outcome.evictedOldest) {
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
+                            if (!outcome.accepted) {
+                                bufferPool.release(pooled)
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
+                        } else {
+                            val outcome = txQueue.offer(pkt, priority)
+                            SpeedDebugController.recordQueueDepth(outcome.newDepth)
+                            if (outcome.evictedOldest) {
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
+                            if (!outcome.accepted) {
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
                         }
                     }
                 }
@@ -416,10 +469,16 @@ class Mt7601uVpnService : VpnService() {
     }
 
     private fun startTunWorkerThreads(pfd: ParcelFileDescriptor) {
+        if (SpeedDebugController.currentSettings().vpnFastLoop) {
+            startFastTunWorkerThreads(pfd)
+            return
+        }
         val reader = Thread({
             val inStream = FileInputStream(pfd.fileDescriptor)
             val buf = ByteArray(2048)
+            var prevReadAtNs = 0L
             while (!stopRequested.get()) {
+                val readStartNs = System.nanoTime()
                 val readLen = try {
                     inStream.read(buf)
                 } catch (_: Exception) {
@@ -428,10 +487,17 @@ class Mt7601uVpnService : VpnService() {
                     Thread.sleep(20L)
                     continue
                 }
+                val readEndNs = System.nanoTime()
                 if (readLen < 0) {
                     break
                 }
                 if (readLen == 0) continue
+
+                val readDurNs = readEndNs - readStartNs
+                if (readEndNs - prevReadAtNs < 50_000_000L || readDurNs < 10_000_000L) {
+                    SpeedDebugController.recordVpnTunLatencyNs(readDurNs)
+                }
+                prevReadAtNs = readEndNs
 
                 when (val inspection = Mt7601uVpnPackets.inspectTunPacket(buf, readLen)) {
                     is Mt7601uVpnPackets.TunPacketInspection.DropIpv6 -> {
@@ -445,8 +511,18 @@ class Mt7601uVpnService : VpnService() {
                         if (failClosed || !Mt7601uSessionController.isDataPathReady()) {
                             failClosed = true
                             txDropSessionDown.incrementAndGet()
-                        } else if (!txQueue.offer(inspection.rawPacket)) {
-                            txDropQueueFull.incrementAndGet()
+                        } else {
+                            val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(inspection.rawPacket)
+                            val outcome = txQueue.offer(inspection.rawPacket, priority)
+                            SpeedDebugController.recordQueueDepth(outcome.newDepth)
+                            if (outcome.evictedOldest) {
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
+                            if (!outcome.accepted) {
+                                txDropQueueFull.incrementAndGet()
+                                SpeedDebugController.recordTxQueueFullDrops(1)
+                            }
                         }
                     }
                 }
@@ -457,9 +533,10 @@ class Mt7601uVpnService : VpnService() {
 
         val sender = Thread({
             var lastExpireCheckMs = System.currentTimeMillis()
+            val batch = ArrayList<ByteArray>(16)
             while (!stopRequested.get()) {
-                val pkt = try {
-                    txQueue.poll(200L, TimeUnit.MILLISECONDS)
+                val first = try {
+                    txQueue.poll(100L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -469,71 +546,245 @@ class Mt7601uVpnService : VpnService() {
                     if (expired > 0) txDropArpTimeout.addAndGet(expired.toLong())
                     lastExpireCheckMs = now
                 }
-                if (pkt == null) continue
-                if (stopRequested.get()) break
+                if (first == null) continue
+                batch.clear()
+                batch.add(first)
+                txQueue.drainUpTo(15, batch)
 
-                val link = Mt7601uSessionController.currentVpnLinkInfo()
-                if (link == null || !link.connected) {
-                    failClosed = true
-                    txDropSessionDown.incrementAndGet()
-                    continue
-                }
+                for (i in 0 until batch.size) {
+                    if (stopRequested.get()) break
+                    val pkt = batch[i]
+                    val procStartNs = System.nanoTime()
 
-                val dstIp = pkt.copyOfRange(16, 20)
-                when (
-                    val res = Mt7601uVpnPackets.resolveIpv4DestMac(
-                        dstIpBytes = dstIp,
-                        ourIpBytes = link.leasedIpBytes,
-                        subnetMaskBytes = link.subnetMaskBytes,
-                        routerIpBytes = link.routerIpBytes,
-                        routerMacBytes = link.routerMacBytes,
-                        arpCacheLookup = { key -> arpCache.get(key, now) },
-                    )
-                ) {
-                    Mt7601uVpnPackets.DestMacResolution.Drop -> {
-                        txDropOther.incrementAndGet()
+                    val link = Mt7601uSessionController.currentVpnLinkInfo()
+                    if (link == null || !link.connected) {
+                        failClosed = true
+                        txDropSessionDown.incrementAndGet()
+                        SpeedDebugController.recordPacketProcessingLatencyNs(System.nanoTime() - procStartNs)
+                        continue
                     }
-                    is Mt7601uVpnPackets.DestMacResolution.NeedArp -> {
-                        val (shouldProbe, overflowDrops) = arpCache.enqueueAndShouldSendProbe(
-                            ipKey = res.targetIpKey,
-                            packet = pkt,
-                            nowMs = now,
+
+                    val dstIp = pkt.copyOfRange(16, 20)
+                    when (
+                        val res = Mt7601uVpnPackets.resolveIpv4DestMac(
+                            dstIpBytes = dstIp,
+                            ourIpBytes = link.leasedIpBytes,
+                            subnetMaskBytes = link.subnetMaskBytes,
+                            routerIpBytes = link.routerIpBytes,
+                            routerMacBytes = link.routerMacBytes,
+                            arpCacheLookup = { key -> arpCache.get(key, now) },
                         )
-                        if (overflowDrops > 0) {
-                            txDropQueueFull.addAndGet(overflowDrops.toLong())
+                    ) {
+                        Mt7601uVpnPackets.DestMacResolution.Drop -> {
+                            txDropOther.incrementAndGet()
                         }
-                        if (shouldProbe) {
-                            if (Mt7601uSessionController.sendVpnArpProbe(res.targetIpBytes)) {
-                                arpRequestsSent.incrementAndGet()
+                        is Mt7601uVpnPackets.DestMacResolution.NeedArp -> {
+                            val (shouldProbe, overflowDrops) = arpCache.enqueueAndShouldSendProbe(
+                                ipKey = res.targetIpKey,
+                                packet = pkt,
+                                nowMs = now,
+                            )
+                            if (overflowDrops > 0) {
+                                txDropQueueFull.addAndGet(overflowDrops.toLong())
+                                SpeedDebugController.recordTxQueueFullDrops(overflowDrops.toLong())
+                            }
+                            if (shouldProbe) {
+                                if (Mt7601uSessionController.sendVpnArpProbe(res.targetIpBytes)) {
+                                    arpRequestsSent.incrementAndGet()
+                                } else {
+                                    txErrors.incrementAndGet()
+                                }
+                            }
+                        }
+                        is Mt7601uVpnPackets.DestMacResolution.Resolved -> {
+                            val mpdu = Mt7601uVpnPackets.buildProtectedIpv4DataMpdu(
+                                apBssid = link.apBssidBytes,
+                                chipMac = link.chipMacBytes,
+                                dstMac = res.macBytes,
+                                rawIpv4Packet = pkt,
+                            )
+                            if (Mt7601uSessionController.transmitProtectedVpnMpdu(mpdu)) {
+                                txPackets.incrementAndGet()
+                                txBytes.addAndGet(pkt.size.toLong())
                             } else {
-                                txErrors.incrementAndGet()
+                                if (!Mt7601uSessionController.isDataPathReady()) {
+                                    failClosed = true
+                                    txDropSessionDown.incrementAndGet()
+                                } else {
+                                    txErrors.incrementAndGet()
+                                }
                             }
                         }
                     }
-                    is Mt7601uVpnPackets.DestMacResolution.Resolved -> {
-                        val mpdu = Mt7601uVpnPackets.buildProtectedIpv4DataMpdu(
-                            apBssid = link.apBssidBytes,
-                            chipMac = link.chipMacBytes,
-                            dstMac = res.macBytes,
-                            rawIpv4Packet = pkt,
-                        )
-                        if (Mt7601uSessionController.transmitProtectedVpnMpdu(mpdu)) {
-                            txPackets.incrementAndGet()
-                            txBytes.addAndGet(pkt.size.toLong())
-                        } else {
-                            if (!Mt7601uSessionController.isDataPathReady()) {
-                                failClosed = true
-                                txDropSessionDown.incrementAndGet()
-                            } else {
-                                txErrors.incrementAndGet()
-                            }
-                        }
-                    }
+                    SpeedDebugController.recordPacketProcessingLatencyNs(System.nanoTime() - procStartNs)
                 }
             }
         }, "mt7601u-vpn-tx").apply {
             isDaemon = true
         }
+
+        tunReaderThread = reader
+        tunTxThread = sender
+        reader.start()
+        sender.start()
+    }
+
+    private fun startFastTunWorkerThreads(pfd: ParcelFileDescriptor) {
+        val reader = Thread({
+            val inStream = FileInputStream(pfd.fileDescriptor)
+            val readBuf = ByteArray(Mt7601uVpnPackets.FAST_LOOP_READ_BUFFER_BYTES)
+            var prevReadAtNs = 0L
+            while (!stopRequested.get()) {
+                val readStartNs = System.nanoTime()
+                val readLen = try {
+                    inStream.read(readBuf)
+                } catch (_: Exception) {
+                    if (stopRequested.get()) break
+                    txErrors.incrementAndGet()
+                    Thread.sleep(5L)
+                    continue
+                }
+                val readEndNs = System.nanoTime()
+                if (readLen < 0) break
+                if (readLen == 0) continue
+
+                val readDurNs = readEndNs - readStartNs
+                if (readEndNs - prevReadAtNs < 50_000_000L || readDurNs < 10_000_000L) {
+                    SpeedDebugController.recordVpnTunLatencyNs(readDurNs)
+                }
+                prevReadAtNs = readEndNs
+
+                val ipLen = Mt7601uVpnPackets.inspectTunPacketMeta(readBuf, readLen)
+                if (ipLen < 0) {
+                    when (ipLen) {
+                        Mt7601uVpnPackets.META_DROP_IPV6 -> txDropIpv6.incrementAndGet()
+                        else -> txDropOther.incrementAndGet()
+                    }
+                    SpeedDebugController.recordDrops(1)
+                    continue
+                }
+                if (failClosed || !Mt7601uSessionController.isDataPathReady()) {
+                    failClosed = true
+                    txDropSessionDown.incrementAndGet()
+                    SpeedDebugController.recordDrops(1)
+                    continue
+                }
+                val priority = Mt7601uVpnPackets.classifyIpv4PacketPriority(readBuf, offset = 0, len = ipLen)
+                val pooled = bufferPool.acquire(ipLen)
+                System.arraycopy(readBuf, 0, pooled, 0, ipLen)
+                val outcome = fastTxQueue.offer(PooledTunPacket(pooled, ipLen), priority)
+                SpeedDebugController.recordQueueDepth(outcome.newDepth)
+                if (outcome.evictedOldest) {
+                    txDropQueueFull.incrementAndGet()
+                    SpeedDebugController.recordTxQueueFullDrops(1)
+                }
+                if (!outcome.accepted) {
+                    bufferPool.release(pooled)
+                    txDropQueueFull.incrementAndGet()
+                    SpeedDebugController.recordTxQueueFullDrops(1)
+                }
+            }
+        }, "mt7601u-tun-rx-fast").apply { isDaemon = true }
+
+        val sender = Thread({
+            var lastExpireCheckMs = System.currentTimeMillis()
+            val batch = ArrayList<PooledTunPacket>(16)
+            while (!stopRequested.get()) {
+                val first = try {
+                    fastTxQueue.poll(100L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastExpireCheckMs >= 500L) {
+                    val expired = arpCache.expirePending(now)
+                    if (expired > 0) {
+                        txDropArpTimeout.addAndGet(expired.toLong())
+                        SpeedDebugController.recordDrops(expired.toLong())
+                    }
+                    lastExpireCheckMs = now
+                }
+                if (first == null) continue
+                batch.clear()
+                batch.add(first)
+                fastTxQueue.drainUpTo(15, batch)
+
+                for (i in 0 until batch.size) {
+                    val item = batch[i]
+                    val procStartNs = System.nanoTime()
+                    try {
+                        if (stopRequested.get()) break
+                        val link = Mt7601uSessionController.currentVpnLinkInfo()
+                        if (link == null || !link.connected) {
+                            failClosed = true
+                            txDropSessionDown.incrementAndGet()
+                            SpeedDebugController.recordDrops(1)
+                            continue
+                        }
+
+                        when (
+                            val res = Mt7601uVpnPackets.resolveIpv4DestMacFromPacket(
+                                packet = item.buf,
+                                dstIpOffset = 16,
+                                ourIpBytes = link.leasedIpBytes,
+                                subnetMaskBytes = link.subnetMaskBytes,
+                                routerIpBytes = link.routerIpBytes,
+                                routerMacBytes = link.routerMacBytes,
+                                arpCacheLookup = { key -> arpCache.get(key, now) },
+                            )
+                        ) {
+                            Mt7601uVpnPackets.DestMacResolution.Drop -> {
+                                txDropOther.incrementAndGet()
+                                SpeedDebugController.recordDrops(1)
+                            }
+                            is Mt7601uVpnPackets.DestMacResolution.NeedArp -> {
+                                val packetCopy = item.buf.copyOfRange(0, item.len)
+                                val (shouldProbe, overflowDrops) = arpCache.enqueueAndShouldSendProbe(
+                                    ipKey = res.targetIpKey,
+                                    packet = packetCopy,
+                                    nowMs = now,
+                                )
+                                if (overflowDrops > 0) {
+                                    txDropQueueFull.addAndGet(overflowDrops.toLong())
+                                    SpeedDebugController.recordTxQueueFullDrops(overflowDrops.toLong())
+                                }
+                                if (shouldProbe) {
+                                    if (Mt7601uSessionController.sendVpnArpProbe(res.targetIpBytes)) {
+                                        arpRequestsSent.incrementAndGet()
+                                    } else {
+                                        txErrors.incrementAndGet()
+                                    }
+                                }
+                            }
+                            is Mt7601uVpnPackets.DestMacResolution.Resolved -> {
+                                val mpdu = Mt7601uVpnPackets.buildProtectedIpv4DataMpdu(
+                                    apBssid = link.apBssidBytes,
+                                    chipMac = link.chipMacBytes,
+                                    dstMac = res.macBytes,
+                                    rawIpv4Packet = item.buf,
+                                    packetLen = item.len,
+                                )
+                                if (Mt7601uSessionController.transmitProtectedVpnMpdu(mpdu)) {
+                                    txPackets.incrementAndGet()
+                                    txBytes.addAndGet(item.len.toLong())
+                                } else {
+                                    if (!Mt7601uSessionController.isDataPathReady()) {
+                                        failClosed = true
+                                        txDropSessionDown.incrementAndGet()
+                                    } else {
+                                        txErrors.incrementAndGet()
+                                    }
+                                    SpeedDebugController.recordDrops(1)
+                                }
+                            }
+                        }
+                    } finally {
+                        SpeedDebugController.recordPacketProcessingLatencyNs(System.nanoTime() - procStartNs)
+                        bufferPool.release(item.buf)
+                    }
+                }
+            }
+        }, "mt7601u-vpn-tx-fast").apply { isDaemon = true }
 
         tunReaderThread = reader
         tunTxThread = sender
@@ -646,7 +897,7 @@ class Mt7601uVpnService : VpnService() {
             statusText = statusText,
             tunAddress = tunAddress,
             prefixLength = tunPrefixLength,
-            mtu = Mt7601uVpnPackets.TUN_MTU,
+            mtu = activeMtu,
             txPackets = txPackets.get(),
             txBytes = txBytes.get(),
             rxPackets = rxPackets.get(),
@@ -654,7 +905,7 @@ class Mt7601uVpnService : VpnService() {
             txDropSessionDown = txDropSessionDown.get(),
             txDropIpv6 = txDropIpv6.get(),
             txDropOther = txDropOther.get(),
-            txDropQueueFull = txDropQueueFull.get(),
+            txDropQueueFull = txDropQueueFull.get() + (telemetry?.txQueueFullDrops ?: 0L),
             txDropArpTimeout = txDropArpTimeout.get(),
             txErrors = txErrors.get() + (telemetry?.txUsbErrors ?: 0L),
             rxDropAmsdu = telemetry?.rxDropAmsdu ?: 0L,
@@ -707,7 +958,7 @@ class Mt7601uVpnService : VpnService() {
             summaryHeadline = headline,
             tunAddress = tunAddress,
             prefixLength = tunPrefixLength,
-            mtu = Mt7601uVpnPackets.TUN_MTU,
+            mtu = activeMtu,
             txPackets = txPackets.get(),
             txBytes = txBytes.get(),
             rxPackets = rxPackets.get(),
@@ -715,7 +966,7 @@ class Mt7601uVpnService : VpnService() {
             txDropSessionDown = txDropSessionDown.get(),
             txDropIpv6 = txDropIpv6.get(),
             txDropOther = txDropOther.get(),
-            txDropQueueFull = txDropQueueFull.get(),
+            txDropQueueFull = txDropQueueFull.get() + (telemetry?.txQueueFullDrops ?: 0L),
             txDropArpTimeout = txDropArpTimeout.get(),
             txErrors = totalTxErr,
             rxDropAmsdu = telemetry?.rxDropAmsdu ?: 0L,

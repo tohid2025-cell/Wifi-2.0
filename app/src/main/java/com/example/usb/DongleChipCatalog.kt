@@ -82,6 +82,16 @@ object DongleChipCatalog {
         KnownWifiChipEntry("045E:02E6", "MediaTek MT7612U (Xbox Wireless Adapter)", "mt76x2u", "mediatek/mt7662.bin + mediatek/mt7662_rom_patch.bin", false),
         KnownWifiChipEntry("0846:9053", "MediaTek MT7612U (Netgear A6210)", "mt76x2u", "mediatek/mt7662.bin + mediatek/mt7662_rom_patch.bin", false),
 
+        // Realtek RTL8188FTV / RTL8188FU
+        KnownWifiChipEntry(
+            vidPid = "0BDA:F179",
+            chipName = "Realtek RTL8188FTV / RTL8188FU",
+            driverFamily = "rtl8xxxu / rtl8188fu",
+            requiredFirmware = "rtl8188fufw.bin",
+            isSupportedByApp = false,
+            note = "Not yet supported (linux-firmware: rtlwifi/rtl8188fufw.bin)",
+        ),
+
         // Realtek RTL8188EU
         KnownWifiChipEntry("0BDA:8179", "Realtek RTL8188EU", "r8188eu / rtl8xxxu", "rtlwifi/rtl8188eufw.bin", false),
         KnownWifiChipEntry("0BDA:0179", "Realtek RTL8188EU (RTL8188ETV)", "r8188eu / rtl8xxxu", "rtlwifi/rtl8188eufw.bin", false),
@@ -154,6 +164,7 @@ object DongleChipCatalog {
         byVidPid.getValue("148F:2878"),
         byVidPid.getValue("0E8D:7610"),
         byVidPid.getValue("0E8D:7612"),
+        byVidPid.getValue("0BDA:F179"),
         byVidPid.getValue("0BDA:8179"),
         byVidPid.getValue("0BDA:8176"),
         byVidPid.getValue("0BDA:8178"),
@@ -245,5 +256,115 @@ object DongleChipCatalog {
         } else {
             speedTier
         }
+    }
+
+    data class UnsupportedChipGuidance(
+        val chipAndDriverFamily: String,
+        val firmwareFileAndSource: String,
+        val referenceLinuxDriver: String,
+        val missingInThisApp: String,
+    )
+
+    fun buildUnsupportedGuidance(
+        vidPid: String,
+        builtInChip: KnownWifiChipEntry?,
+        onlineState: OnlineLookupState?,
+        productName: String?,
+        manufacturerName: String?,
+    ): UnsupportedChipGuidance {
+        val normVidPid = vidPid.trim().uppercase(Locale.US)
+        val vidHex = normVidPid.substringBefore(':').uppercase(Locale.US)
+        val onlineMatch = (onlineState as? OnlineLookupState.Found)?.match
+
+        if (builtInChip != null) {
+            val driverPort = when {
+                builtInChip.driverFamily.contains("rtl8188fu") ->
+                    "rtl8xxxu (Linux mainline drivers/net/wireless/realtek/rtl8xxxu) or rtl8188fu out-of-tree driver"
+                builtInChip.driverFamily.contains("rtl8xxxu") || builtInChip.driverFamily.contains("r8188eu") || builtInChip.driverFamily.contains("rtl8192cu") ->
+                    "rtl8xxxu (Linux mainline drivers/net/wireless/realtek/rtl8xxxu)"
+                builtInChip.driverFamily == "mt7601u" ->
+                    "mt76 / mt7601u (Linux drivers/net/wireless/mediatek/mt7601u)"
+                builtInChip.driverFamily.startsWith("mt76") ->
+                    "mt76 (${builtInChip.driverFamily}, Linux drivers/net/wireless/mediatek/mt76)"
+                builtInChip.driverFamily.contains("rt2800usb") ->
+                    "rt2800usb (Linux drivers/net/wireless/ralink/rt2x00/rt2800usb.c)"
+                else -> "Linux wireless USB driver (${builtInChip.driverFamily})"
+            }
+            val fwRepoNote = if (builtInChip.vidPid == "0BDA:F179") {
+                "${builtInChip.requiredFirmware} — Download from the linux-firmware repository (rtlwifi/rtl8188fufw.bin at git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)"
+            } else {
+                "${builtInChip.requiredFirmware} — Download from the linux-firmware repository (git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)"
+            }
+            val missing = if (builtInChip.driverFamily == "mt7601u") {
+                "VID:PID $normVidPid is not allowlisted in this app's 148F:7601 / 148F:2878 pipeline, and any OEM ZeroCD/EEPROM/RF quirks must be verified."
+            } else {
+                "Chip-specific firmware uploader for ${builtInChip.requiredFirmware}, USB control/bulk register & RF/BBP init, TX/RX descriptor framing, and key-table engine (currently only MediaTek MT7601U 148F:7601 is implemented)."
+            }
+            return UnsupportedChipGuidance(
+                chipAndDriverFamily = "${builtInChip.chipName} · Driver family: ${builtInChip.driverFamily} (Not yet supported)",
+                firmwareFileAndSource = fwRepoNote,
+                referenceLinuxDriver = driverPort,
+                missingInThisApp = missing,
+            )
+        }
+
+        val vendorHint = onlineMatch?.vendorName
+            ?: manufacturerName?.takeIf { it.isNotBlank() }
+            ?: "Unknown vendor ($vidHex)"
+        val productHint = onlineMatch?.productName
+            ?: productName?.takeIf { it.isNotBlank() }
+            ?: "Unknown USB device ($normVidPid)"
+        val guessedFamily = when (vidHex) {
+            "0BDA" -> Pair("Realtek USB Wi-Fi (family inferred from VID 0BDA)", "rtl8xxxu (drivers/net/wireless/realtek/rtl8xxxu)")
+            "0E8D", "148F" -> Pair("MediaTek / Ralink USB Wi-Fi (family inferred from VID $vidHex)", "mt76 or rt2800usb (drivers/net/wireless/mediatek/mt76)")
+            "0CF3" -> Pair("Qualcomm Atheros USB Wi-Fi (family inferred from VID 0CF3)", "ath9k_htc / ath10k (drivers/net/wireless/ath/)")
+            "0A5C" -> Pair("Broadcom USB Wi-Fi (family inferred from VID 0A5C)", "brcmfmac (drivers/net/wireless/broadcom/brcm80211/brcmfmac)")
+            else -> Pair("Unidentified chip / driver family for $normVidPid", "Identify chipset from usb.ids / lsusb, then port matching Linux driver (e.g. rtl8xxxu for Realtek, mt76 for MediaTek, rt2800usb for Ralink)")
+        }
+
+        return UnsupportedChipGuidance(
+            chipAndDriverFamily = "$vendorHint — $productHint · ${guessedFamily.first}",
+            firmwareFileAndSource = "Chip-specific firmware .bin required after chipset identification — fetch from the linux-firmware repository (git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)",
+            referenceLinuxDriver = guessedFamily.second,
+            missingInThisApp = "Catalog entry for $normVidPid, chip firmware downloader/loader, register/EEPROM/PHY initialization, and userspace TX/RX USB protocol (only MediaTek MT7601U 148F:7601 is implemented).",
+        )
+    }
+
+    fun formatGuidanceCopyReport(
+        vidPid: String,
+        manufacturerName: String?,
+        productName: String?,
+        deviceClass: String,
+        endpointsSummary: String,
+        usbSpeed: String,
+        builtInChip: KnownWifiChipEntry?,
+        onlineState: OnlineLookupState?,
+        firstSeenText: String? = null,
+        lastSeenText: String? = null,
+    ): String {
+        val guidance = buildUnsupportedGuidance(
+            vidPid = vidPid,
+            builtInChip = builtInChip,
+            onlineState = onlineState,
+            productName = productName,
+            manufacturerName = manufacturerName,
+        )
+        return buildString {
+            appendLine("=== USB Dongle Report: $vidPid ===")
+            appendLine("Status: ${if (builtInChip?.isSupportedByApp == true) "Supported" else "Not yet supported"}")
+            appendLine("Manufacturer: ${manufacturerName?.takeIf { it.isNotBlank() } ?: "Not reported"}")
+            appendLine("Product: ${productName?.takeIf { it.isNotBlank() } ?: "Not reported"}")
+            appendLine("Device class: $deviceClass")
+            appendLine("Endpoints: $endpointsSummary")
+            appendLine("USB speed: $usbSpeed")
+            if (!firstSeenText.isNullOrBlank()) appendLine("First seen: $firstSeenText")
+            if (!lastSeenText.isNullOrBlank()) appendLine("Last seen: $lastSeenText")
+            appendLine()
+            appendLine("What you need:")
+            appendLine("1. Chip & driver family: ${guidance.chipAndDriverFamily}")
+            appendLine("2. Firmware file & source: ${guidance.firmwareFileAndSource}")
+            appendLine("3. Reference Linux driver to port: ${guidance.referenceLinuxDriver}")
+            appendLine("4. Missing in this app: ${guidance.missingInThisApp}")
+        }.trimEnd()
     }
 }

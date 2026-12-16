@@ -141,6 +141,9 @@ object Mt7601uMgmtFrames {
         val rawAid: Int,
         val aid: Int,
         val rawHex64: String,
+        val hasHtCapIe: Boolean = false,
+        val hasHtOpIe: Boolean = false,
+        val htOpMode: Int? = null,
     )
 
     data class AssocParseOutcome(
@@ -783,6 +786,25 @@ object Mt7601uMgmtFrames {
                             val cap = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 0)
                             val status = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 2)
                             val rawAid = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 4)
+                            var hasHtCap = false
+                            var hasHtOp = false
+                            var htOpMode: Int? = null
+                            var iePos = bodyOffset + 6
+                            val ieEnd = (bodyOffset + bodyLen).coerceAtMost(buffer.size)
+                            while (iePos + 2 <= ieEnd) {
+                                val tag = buffer[iePos].toInt() and 0xFF
+                                val ieLen = buffer[iePos + 1].toInt() and 0xFF
+                                iePos += 2
+                                if (iePos + ieLen > ieEnd) break
+                                when (tag) {
+                                    Mt7601uWpa2Frames.WLAN_EID_HT_CAP -> if (ieLen >= 26) hasHtCap = true
+                                    Mt7601uWpa2Frames.WLAN_EID_HT_OP -> if (ieLen >= 22) {
+                                        hasHtOp = true
+                                        htOpMode = Mt7601uProtocol.decodeLe16(buffer, iePos + 2)
+                                    }
+                                }
+                                iePos += ieLen
+                            }
                             return AssocParseOutcome(
                                 framesInUrb = frames,
                                 assocResponse = AssocResponseMatch(
@@ -791,6 +813,9 @@ object Mt7601uMgmtFrames {
                                     rawAid = rawAid,
                                     aid = rawAid and 0x3FFF,
                                     rawHex64 = mpduHex64,
+                                    hasHtCapIe = hasHtCap,
+                                    hasHtOpIe = hasHtOp,
+                                    htOpMode = htOpMode,
                                 ),
                             )
                         } else if (fSubtype != IEEE80211_STYPE_BEACON && unexpectedHex64 == null) {

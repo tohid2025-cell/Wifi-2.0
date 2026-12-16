@@ -23,12 +23,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
@@ -46,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -63,10 +68,13 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.DongleChipCatalog
+import com.example.usb.DongleHistoryEntry
 import com.example.usb.KnownWifiChipEntry
 import com.example.usb.OnlineLookupState
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbSwitcherUiState
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -75,6 +83,9 @@ fun DongleInfoScreen(
     onRefreshDevices: () -> Unit,
     onRetryOnlineLookup: (String) -> Unit,
     onCopyVidPid: (String) -> Unit,
+    onCopyReport: (String, String) -> Unit = { label, _ -> onCopyVidPid(label) },
+    onDeleteHistoryItem: (String) -> Unit = {},
+    onClearHistory: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showCatalogTable by rememberSaveable { mutableStateOf(false) }
@@ -117,6 +128,40 @@ fun DongleInfoScreen(
                         onlineState = onlineState,
                         onRetryOnlineLookup = { onRetryOnlineLookup(vidPid) },
                         onCopyVidPid = { onCopyVidPid(vidPid) },
+                        onCopyReport = { report -> onCopyReport("$vidPid report", report) },
+                    )
+                }
+            }
+
+            item(key = "dongle_history_header") {
+                DongleHistoryHeaderCard(
+                    historyCount = state.dongleHistory.size,
+                    onClearHistory = onClearHistory,
+                )
+            }
+
+            if (state.dongleHistory.isEmpty()) {
+                item(key = "dongle_history_empty") {
+                    EmptyDongleHistoryCard()
+                }
+            } else {
+                items(
+                    items = state.dongleHistory,
+                    key = { entry -> "history_${entry.vidPid}" },
+                ) { entry ->
+                    val builtInChip = DongleChipCatalog.lookupBuiltInChip(entry.vendorId, entry.productId)
+                    val onlineState = if (builtInChip == null) state.onlineUsbLookupById[entry.vidPid.uppercase(Locale.US)] else null
+                    val isCurrentlyConnected = state.connectedDevices.any {
+                        it.vidPidHex().uppercase(Locale.US) == entry.vidPid.uppercase(Locale.US)
+                    }
+                    DongleHistoryEntryCard(
+                        entry = entry,
+                        builtInChip = builtInChip,
+                        onlineState = onlineState,
+                        isCurrentlyConnected = isCurrentlyConnected,
+                        onRetryOnlineLookup = { onRetryOnlineLookup(entry.vidPid) },
+                        onCopyReport = { report -> onCopyReport("${entry.vidPid} report", report) },
+                        onDeleteEntry = { onDeleteHistoryItem(entry.vidPid) },
                     )
                 }
             }
@@ -317,6 +362,7 @@ private fun UsbDongleDetailCard(
     onlineState: OnlineLookupState?,
     onRetryOnlineLookup: () -> Unit,
     onCopyVidPid: () -> Unit,
+    onCopyReport: (String) -> Unit,
 ) {
     val vidPid = device.vidPidHex().uppercase(Locale.US)
     var showInterfaceDetails by rememberSaveable(device.deviceName, vidPid) {
@@ -415,6 +461,35 @@ private fun UsbDongleDetailCard(
                         onRetryOnlineLookup = onRetryOnlineLookup,
                     )
                 }
+            }
+
+            if (builtInChip?.isSupportedByApp != true) {
+                val guidance = DongleChipCatalog.buildUnsupportedGuidance(
+                    vidPid = vidPid,
+                    builtInChip = builtInChip,
+                    onlineState = onlineState,
+                    productName = device.productName,
+                    manufacturerName = device.manufacturerName,
+                )
+                val endpointsDesc = "${device.totalEndpointCount} endpoint(s) across ${device.interfaces.size} interface(s)"
+                WhatYouNeedCard(
+                    vidPid = vidPid,
+                    guidance = guidance,
+                    onCopyReport = {
+                        onCopyReport(
+                            DongleChipCatalog.formatGuidanceCopyReport(
+                                vidPid = vidPid,
+                                manufacturerName = device.manufacturerName,
+                                productName = device.productName,
+                                deviceClass = device.usbClassDescription(),
+                                endpointsSummary = endpointsDesc,
+                                usbSpeed = device.usbSpeedDescription(),
+                                builtInChip = builtInChip,
+                                onlineState = onlineState,
+                            ),
+                        )
+                    },
+                )
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -879,7 +954,7 @@ private fun BuiltInCatalogReferenceCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${DongleChipCatalog.chipFamilySummaries.size} built-in chip targets (MT7601U/7610U/7612U, RTL8188EU/CUS/92CU, RT5370/3070)",
+                        text = "${DongleChipCatalog.chipFamilySummaries.size} built-in chip targets (MT7601U/7610U/7612U, RTL8188FTV/FU/EU/CUS/92CU, RT5370/3070)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1016,4 +1091,405 @@ private fun StatusPillChip(
             )
         }
     }
+}
+
+@Composable
+private fun WhatYouNeedCard(
+    vidPid: String,
+    guidance: DongleChipCatalog.UnsupportedChipGuidance,
+    onCopyReport: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("what_you_need_card_$vidPid"),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Build,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.title_what_you_need),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onCopyReport,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_report_button_$vidPid"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_copy_report))
+                }
+            }
+
+            GuidanceStepRow(
+                step = "1",
+                title = "Chip & driver family",
+                detail = guidance.chipAndDriverFamily,
+            )
+            GuidanceStepRow(
+                step = "2",
+                title = "Firmware file & source",
+                detail = guidance.firmwareFileAndSource,
+            )
+            GuidanceStepRow(
+                step = "3",
+                title = "Reference Linux driver to port",
+                detail = guidance.referenceLinuxDriver,
+            )
+            GuidanceStepRow(
+                step = "4",
+                title = "Missing in this app",
+                detail = guidance.missingInThisApp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GuidanceStepRow(
+    step: String,
+    title: String,
+    detail: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+        ) {
+            Text(
+                text = step,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DongleHistoryHeaderCard(
+    historyCount: Int,
+    onClearHistory: () -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dongle_history_header_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .size(20.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = stringResource(R.string.title_dongle_history),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "$historyCount saved dongle(s) (persists after unplugging)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (historyCount > 0) {
+                TextButton(
+                    onClick = onClearHistory,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dongle_history_delete_all_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteSweep,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_delete_all))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyDongleHistoryCard() {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dongle_history_empty_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
+    ) {
+        Text(
+            text = "No USB dongles saved yet. Any plugged-in dongle is recorded automatically.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DongleHistoryEntryCard(
+    entry: DongleHistoryEntry,
+    builtInChip: KnownWifiChipEntry?,
+    onlineState: OnlineLookupState?,
+    isCurrentlyConnected: Boolean,
+    onRetryOnlineLookup: () -> Unit,
+    onCopyReport: (String) -> Unit,
+    onDeleteEntry: () -> Unit,
+) {
+    val firstSeenText = formatHistoryTimestamp(entry.firstSeenMs)
+    val lastSeenText = formatHistoryTimestamp(entry.lastSeenMs)
+    val vidPid = entry.vidPid.uppercase(Locale.US)
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dongle_history_card_$vidPid"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = vidPid,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        StatusPillChip(
+                            label = if (isCurrentlyConnected) "Plugged in" else "Unplugged",
+                            containerColor = if (isCurrentlyConnected) {
+                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.18f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            contentColor = if (isCurrentlyConnected) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        StatusPillChip(
+                            label = if (builtInChip?.isSupportedByApp == true) "Supported" else "Not yet supported",
+                            containerColor = if (builtInChip?.isSupportedByApp == true) {
+                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                            },
+                            contentColor = if (builtInChip?.isSupportedByApp == true) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            },
+                        )
+                    }
+                    Text(
+                        text = builtInChip?.chipName
+                            ?: (onlineState as? OnlineLookupState.Found)?.match?.productName
+                            ?: entry.productName
+                            ?: entry.manufacturerName
+                            ?: "USB Device",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(
+                    onClick = onDeleteEntry,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dongle_history_delete_$vidPid"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = stringResource(R.string.action_delete),
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                DescriptorRow(
+                    label = "Manufacturer",
+                    value = entry.manufacturerName ?: "Not reported",
+                )
+                DescriptorRow(
+                    label = "Product",
+                    value = entry.productName ?: "Not reported",
+                )
+                DescriptorRow(
+                    label = "Device class",
+                    value = entry.deviceClassDescription,
+                )
+                DescriptorRow(
+                    label = "Endpoints",
+                    value = entry.endpointsSummary,
+                )
+                DescriptorRow(
+                    label = "USB speed",
+                    value = entry.usbSpeedDescription,
+                )
+                DescriptorRow(
+                    label = stringResource(R.string.label_first_seen),
+                    value = firstSeenText,
+                    monospaced = true,
+                )
+                DescriptorRow(
+                    label = stringResource(R.string.label_last_seen),
+                    value = lastSeenText,
+                    monospaced = true,
+                )
+            }
+
+            if (builtInChip == null && onlineState !is OnlineLookupState.Found) {
+                OutlinedButton(
+                    onClick = onRetryOnlineLookup,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("history_retry_lookup_$vidPid"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_retry_online_lookup))
+                }
+            }
+
+            if (builtInChip?.isSupportedByApp != true) {
+                val guidance = DongleChipCatalog.buildUnsupportedGuidance(
+                    vidPid = vidPid,
+                    builtInChip = builtInChip,
+                    onlineState = onlineState,
+                    productName = entry.productName,
+                    manufacturerName = entry.manufacturerName,
+                )
+                WhatYouNeedCard(
+                    vidPid = "history_$vidPid",
+                    guidance = guidance,
+                    onCopyReport = {
+                        onCopyReport(
+                            DongleChipCatalog.formatGuidanceCopyReport(
+                                vidPid = vidPid,
+                                manufacturerName = entry.manufacturerName,
+                                productName = entry.productName,
+                                deviceClass = entry.deviceClassDescription,
+                                endpointsSummary = entry.endpointsSummary,
+                                usbSpeed = entry.usbSpeedDescription,
+                                builtInChip = builtInChip,
+                                onlineState = onlineState,
+                                firstSeenText = firstSeenText,
+                                lastSeenText = lastSeenText,
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun formatHistoryTimestamp(epochMs: Long): String {
+    if (epochMs <= 0L) return "Unknown"
+    val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    return fmt.format(Date(epochMs))
 }

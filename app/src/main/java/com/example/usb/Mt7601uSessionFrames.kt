@@ -13,11 +13,19 @@ object Mt7601uSessionFrames {
 
     // reference/linux-mt7601u/mac.h:97-102, 138-142 & init.c:496-515
     const val MT_PHY_TYPE_OFDM = 1
+    const val MT_PHY_TYPE_HT = 2
+    const val MT_PHY_TYPE_HT_GF = 3
     const val MT_TXWI_RATE_PHY_SHIFT = 14
 
     val OFDM_RATES_MBPS = intArrayOf(6, 9, 12, 18, 24, 36, 48, 54)
     val OFDM_RATE_CTLS = IntArray(OFDM_RATES_MBPS.size) { idx ->
         (MT_PHY_TYPE_OFDM shl MT_TXWI_RATE_PHY_SHIFT) or idx // 0x4000..0x4007
+    }
+
+    // 802.11n 20 MHz 1x1 LGI MCS 0..7 rates rounded to integer Mbps (6.5..65 Mbps)
+    val HT_RATES_MBPS = intArrayOf(7, 13, 20, 26, 39, 52, 59, 65)
+    val HT_RATE_CTLS = IntArray(HT_RATES_MBPS.size) { mcs ->
+        (MT_PHY_TYPE_HT shl MT_TXWI_RATE_PHY_SHIFT) or mcs // 0x8000..0x8007 (BW=0 -> 20 MHz)
     }
 
     // Standard IEEE 802.11 rate units (500 kbps) for OFDM 6..54 Mbps
@@ -44,8 +52,64 @@ object Mt7601uSessionFrames {
     const val DNS_CLASS_IN = 1
     const val DEFAULT_DNS_QUERY_DOMAIN = "example.com"
 
-    // reference/linux-mt7601u/mac.h:57
+    // reference/linux-mt7601u/mac.h:57 & dma.h:39
     const val MT_RXINFO_AMSDU = 1 shl 11
+    const val MT_TXD_PKT_INFO_NEXT_VLD = 1 shl 16
+    const val DEFAULT_TX_AGGR_MAX_BYTES = 16384
+
+    data class PackedTxBatch(
+        val transferBytes: ByteArray,
+        val packetCount: Int,
+    )
+
+    /**
+     * Packs 1 or more already-framed TX packets ([4B TXINFO][TXWI+pad+MPDU+pad][4B zero])
+     * into a single USB bulk-OUT transfer up to [maxTransferBytes] using MT_TXD_PKT_INFO_NEXT_VLD
+     * (reference/linux-mt7601u/dma.h:39), terminated by a single 4-byte 0x00000000 trailer.
+     */
+    fun packAggregatedTxBatch(
+        packets: List<ByteArray>,
+        maxTransferBytes: Int = DEFAULT_TX_AGGR_MAX_BYTES,
+    ): PackedTxBatch {
+        require(packets.isNotEmpty()) { "packets must not be empty" }
+        val first = packets[0]
+        if (packets.size == 1 || first.size < 28 || (first.size and 0x03) != 0 || first.size >= maxTransferBytes) {
+            return PackedTxBatch(transferBytes = first, packetCount = 1)
+        }
+
+        var segBytesTotal = first.size - 4
+        var count = 1
+        for (i in 1 until packets.size) {
+            val pkt = packets[i]
+            if (pkt.size < 28 || (pkt.size and 0x03) != 0) break
+            val segLen = pkt.size - 4
+            if (segBytesTotal + segLen + 4 > maxTransferBytes) break
+            segBytesTotal += segLen
+            count++
+        }
+
+        if (count == 1) {
+            return PackedTxBatch(transferBytes = first, packetCount = 1)
+        }
+
+        val out = ByteArray(segBytesTotal + 4)
+        var outPos = 0
+        for (i in 0 until count) {
+            val pkt = packets[i]
+            val segLen = pkt.size - 4
+            pkt.copyInto(out, destinationOffset = outPos, startIndex = 0, endIndex = segLen)
+            val txInfo = Mt7601uProtocol.decodeLe32(out, outPos)
+            val updatedTxInfo = if (i < count - 1) {
+                txInfo or MT_TXD_PKT_INFO_NEXT_VLD
+            } else {
+                txInfo and MT_TXD_PKT_INFO_NEXT_VLD.inv()
+            }
+            Mt7601uProtocol.writeLe32(out, outPos, updatedTxInfo)
+            outPos += segLen
+        }
+        // Final 4 bytes remain 0x00000000 (DMA end-of-chain sentinel)
+        return PackedTxBatch(transferBytes = out, packetCount = count)
+    }
     val LLC_SNAP_IPV6 = byteArrayOf(
         0xAA.toByte(),
         0xAA.toByte(),
@@ -126,6 +190,258 @@ object Mt7601uSessionFrames {
                 "$cur Mbps (start=$initialMbps Mbps, transitions=${transitions.joinToString(", ")})"
             }
         }
+    }
+
+    /**
+     * Session TX rate controller supporting 802.11n HT 20 MHz (HT mixed mode, LGI, MCS 0..7)
+     * with retry-based fallback ladder:
+     *   MCS7 (65 Mbps, 0x8007) -> MCS5 (52 Mbps, 0x8005) -> MCS3 (26 Mbps, 0x8003) -> OFDM 54 (0x4007)
+     * and automatic delegation to [OfdmRateController] once in legacy OFDM mode.
+     */
+    class AdaptiveSessionRateController(
+        private val htEnabled: Boolean = false,
+        initialHtMcs: Int = HT_FALLBACK_MCS_STEPS.first(),
+        initialFallbackReason: String = if (htEnabled) "none" else "HT disabled at assoc",
+    ) {
+        companion object {
+            val HT_FALLBACK_MCS_STEPS = intArrayOf(7, 5, 3)
+            const val RETRY_FAIL_THRESHOLD = 2
+            const val STEP_UP_SUCCESS_STREAK = 8
+            const val HT_RECOVERY_INITIAL_STREAK = 16
+            const val MAX_HT_RECOVERY_PROBES = 6
+        }
+
+        private val ofdmDelegate = OfdmRateController()
+        private var activeHtMode: Boolean = htEnabled
+        private var canRecoverToHt: Boolean = htEnabled
+        private var htStepIdx: Int = resolveInitialStepIdx(initialHtMcs)
+        private var htConsecutiveRetries: Int = 0
+        private var htConsecutiveSuccesses: Int = 0
+        private var ofdmCleanRecoveryStreak: Int = 0
+        private var htRecoveryProbeCount: Int = 0
+        private var fallbackReason: String = initialFallbackReason
+        private val htTransitions = mutableListOf<String>()
+
+        private fun resolveInitialStepIdx(requestedMcs: Int): Int {
+            val exact = HT_FALLBACK_MCS_STEPS.indexOf(requestedMcs)
+            if (exact >= 0) return exact
+            for (i in HT_FALLBACK_MCS_STEPS.indices) {
+                if (HT_FALLBACK_MCS_STEPS[i] <= requestedMcs) return i
+            }
+            return HT_FALLBACK_MCS_STEPS.lastIndex
+        }
+
+        private fun currentHtMcs(): Int = HT_FALLBACK_MCS_STEPS[htStepIdx]
+
+        @Synchronized
+        fun isUsingHt(): Boolean = activeHtMode
+
+        @Synchronized
+        fun currentHtMcsIndex(): Int? = if (activeHtMode) currentHtMcs() else null
+
+        @Synchronized
+        fun currentRateCtl(): Int = if (activeHtMode) HT_RATE_CTLS[currentHtMcs()] else ofdmDelegate.currentRateCtl()
+
+        @Synchronized
+        fun currentRateCtlHex(): String = "0x%04X".format(currentRateCtl() and 0xFFFF)
+
+        @Synchronized
+        fun currentMbps(): Int = if (activeHtMode) HT_RATES_MBPS[currentHtMcs()] else ofdmDelegate.currentMbps()
+
+        @Synchronized
+        fun currentPhyLabel(): String = if (activeHtMode) "HT MCS${currentHtMcs()}" else "OFDM"
+
+        @Synchronized
+        fun currentFallbackReason(): String = fallbackReason
+
+        @Synchronized
+        fun forceFallbackToOfdm(
+            reason: String = "AP/PHY fallback",
+            permanent: Boolean = false,
+        ): String? {
+            if (permanent) {
+                canRecoverToHt = false
+            }
+            if (!activeHtMode) {
+                if (reason.isNotBlank()) fallbackReason = reason
+                return null
+            }
+            val prevMcs = currentHtMcs()
+            activeHtMode = false
+            htConsecutiveRetries = 0
+            htConsecutiveSuccesses = 0
+            ofdmCleanRecoveryStreak = 0
+            fallbackReason = reason
+            val note = "MCS$prevMcs->OFDM (${ofdmDelegate.currentMbps()} Mbps, $reason)"
+            if (htTransitions.size < 40) htTransitions += note
+            return "HT fallback to OFDM: $note"
+        }
+
+        @Synchronized
+        fun onRetryCount(retries: Int): String? {
+            if (!activeHtMode || retries <= 0) return null
+            htConsecutiveSuccesses = 0
+            htConsecutiveRetries += retries
+            if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
+                htConsecutiveRetries = 0
+                return stepDownHtOrFallbackToOfdm("retries")
+            }
+            return null
+        }
+
+        private fun stepDownHtOrFallbackToOfdm(reason: String): String? {
+            val prevMcs = currentHtMcs()
+            return if (htStepIdx < HT_FALLBACK_MCS_STEPS.lastIndex) {
+                htStepIdx++
+                val nextMcs = currentHtMcs()
+                val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
+                if (htTransitions.size < 40) htTransitions += note
+                "HT rate fallback $note"
+            } else {
+                forceFallbackToOfdm("MCS$prevMcs $reason", permanent = false)
+            }
+        }
+
+        @Synchronized
+        fun onTxStat(stat: Mt7601uTxStatEntry): String? {
+            if (!activeHtMode) {
+                val ofdmEvent = ofdmDelegate.onTxStat(stat)
+                if (canRecoverToHt && stat.ackReq) {
+                    val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+                    val statMcs = stat.rate and 0x7F
+                    if (stat.success && ofdmDelegate.currentMbps() >= 54 && statPhy == MT_PHY_TYPE_OFDM && statMcs == 7) {
+                        ofdmCleanRecoveryStreak++
+                        val neededStreak = HT_RECOVERY_INITIAL_STREAK shl htRecoveryProbeCount.coerceAtMost(3)
+                        if (ofdmCleanRecoveryStreak >= neededStreak && htRecoveryProbeCount < MAX_HT_RECOVERY_PROBES) {
+                            htRecoveryProbeCount++
+                            ofdmCleanRecoveryStreak = 0
+                            activeHtMode = true
+                            htStepIdx = 1 // Re-enter cleanly at HT MCS5 (52 Mbps)
+                            htConsecutiveRetries = 0
+                            htConsecutiveSuccesses = 0
+                            fallbackReason = "recovered to HT (probe #$htRecoveryProbeCount)"
+                            val note = "OFDM 54->MCS5 (probe #$htRecoveryProbeCount)"
+                            if (htTransitions.size < 40) htTransitions += note
+                            return "HT recovery $note"
+                        }
+                    } else if (!stat.success) {
+                        ofdmCleanRecoveryStreak = 0
+                    }
+                }
+                return ofdmEvent
+            }
+            if (!stat.ackReq) return null
+            val curMcs = currentHtMcs()
+            val statPhy = (stat.rate ushr MT_TXWI_RATE_PHY_SHIFT) and 0x03
+            val statMcs = stat.rate and 0x7F
+            val hwRateDowngradedHt = stat.success &&
+                (statPhy == MT_PHY_TYPE_HT || statPhy == MT_PHY_TYPE_HT_GF) &&
+                statMcs in 0 until curMcs
+            val hwRateDowngradedLegacy = stat.success &&
+                statPhy != MT_PHY_TYPE_HT &&
+                statPhy != MT_PHY_TYPE_HT_GF
+
+            if (!stat.success || hwRateDowngradedHt || hwRateDowngradedLegacy) {
+                htConsecutiveSuccesses = 0
+                htConsecutiveRetries++
+                if (htConsecutiveRetries >= RETRY_FAIL_THRESHOLD) {
+                    htConsecutiveRetries = 0
+                    val reason = when {
+                        !stat.success -> "ack fail"
+                        hwRateDowngradedLegacy -> "hw rate fell back to legacy"
+                        else -> "hw rate retry"
+                    }
+                    return stepDownHtOrFallbackToOfdm(reason)
+                }
+            } else {
+                htConsecutiveRetries = 0
+                htConsecutiveSuccesses++
+                if (htConsecutiveSuccesses >= STEP_UP_SUCCESS_STREAK && htStepIdx > 0) {
+                    val prevMcs = currentHtMcs()
+                    htStepIdx--
+                    val nextMcs = currentHtMcs()
+                    htConsecutiveSuccesses = 0
+                    val note = "MCS$prevMcs->MCS$nextMcs (${HT_RATES_MBPS[nextMcs]} Mbps)"
+                    if (htTransitions.size < 40) htTransitions += note
+                    return "HT rate step-up $note"
+                }
+            }
+            return null
+        }
+
+        @Synchronized
+        fun formatSummary(): String {
+            return if (activeHtMode) {
+                val curMcs = currentHtMcs()
+                val cur = HT_RATES_MBPS[curMcs]
+                if (htTransitions.isEmpty()) {
+                    "HT MCS$curMcs ($cur Mbps, 0 transitions)"
+                } else {
+                    "HT MCS$curMcs ($cur Mbps, transitions=${htTransitions.joinToString(", ")})"
+                }
+            } else if (htTransitions.isNotEmpty()) {
+                "${ofdmDelegate.formatSummary()} [HT transitions: ${htTransitions.joinToString(", ")}]"
+            } else {
+                ofdmDelegate.formatSummary()
+            }
+        }
+    }
+
+    /**
+     * Computes MT_CCK_PROT_CFG..MT_GF40_PROT_CFG (0x1364..0x1378, 6 words) per
+     * reference/linux-mt7601u/mac.c:mt7601u_mac_set_protection.
+     */
+    fun computeHtProtectionRegisters(
+        legacyProt: Boolean,
+        htOpMode: Int,
+    ): IntArray {
+        val protNavShort = 1 shl 18
+        val protRtsThrEn = 1 shl 26
+        val protCtrlRtsCts = 1 shl 16
+        val protCtrlCts2Self = 1 shl 17
+        val protTxopAllowAll = 0x3F shl 20
+        val protTxopAllowBw20 = protTxopAllowAll and ((1 shl 23) or (1 shl 25)).inv()
+        val rateCck11 = 0x0003
+        val rateOfdm24 = 0x4004
+        val rateDupOfdm24 = 0x4084
+
+        val prot = IntArray(6)
+        prot[0] = protNavShort or protTxopAllowAll or protRtsThrEn
+        prot[1] = prot[0] or (if (legacyProt) protCtrlCts2Self else 0)
+        prot[2] = protNavShort or protTxopAllowBw20
+        prot[4] = prot[2]
+        prot[3] = protNavShort or protTxopAllowAll
+        prot[5] = prot[3]
+
+        if (legacyProt) {
+            for (i in 2..5) prot[i] = prot[i] or rateCck11
+        } else {
+            prot[2] = prot[2] or rateOfdm24
+            prot[3] = prot[3] or rateDupOfdm24
+            prot[4] = prot[4] or rateOfdm24
+            prot[5] = prot[5] or rateDupOfdm24
+        }
+
+        val mode = htOpMode and 0x03
+        val nonGf = (htOpMode and 0x04) != 0
+        val htRts = BooleanArray(4)
+        when (mode) {
+            1, 3 -> { // NONMEMBER, NONHT_MIXED
+                htRts[0] = true; htRts[1] = true; htRts[2] = true; htRts[3] = true
+            }
+            2 -> { // 20MHZ
+                htRts[1] = true; htRts[3] = true
+            }
+        }
+        if (nonGf) {
+            htRts[2] = true; htRts[3] = true
+        }
+        for (i in 0 until 4) {
+            if (htRts[i]) {
+                prot[i + 2] = prot[i + 2] or protCtrlRtsCts
+            }
+        }
+        return prot
     }
 
     /**
@@ -586,6 +902,9 @@ object Mt7601uSessionFrames {
 
         while (remaining >= Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
             val dmaLen = Mt7601uProtocol.decodeLe16(buffer, offset)
+            if (dmaLen == 0 && frames > 0 && isAllZeroSlice(buffer, offset, totalLen)) {
+                break
+            }
             if (dmaLen == 0 ||
                 (dmaLen and 0x03) != 0 ||
                 dmaLen < Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN ||
@@ -1144,6 +1463,13 @@ object Mt7601uSessionFrames {
                 answersIpv4 = answers,
             ),
         )
+    }
+
+    private fun isAllZeroSlice(buf: ByteArray, start: Int, endExclusive: Int): Boolean {
+        for (i in start until endExclusive) {
+            if (buf[i] != 0.toByte()) return false
+        }
+        return true
     }
 
     private fun isZeroIpv4At(buf: ByteArray, offset: Int): Boolean =

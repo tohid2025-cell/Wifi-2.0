@@ -135,6 +135,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             savePassphraseEncrypted = initialRememberPassphrase,
             hasSavedEncryptedPassphrase = initialHasSavedPassphrase,
             savedSsids = initialSavedSsids,
+            quickConnectStatus = QuickConnectStatus.Idle,
+            keepRunningInBackground = BackgroundPersistencePrefs.isKeepRunningInBackground(appContext),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
             firmwareState = FirmwareUiState(
@@ -427,6 +429,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     init {
+        Mt7601uSessionController.setUiSupervisorAlive(true)
         registerUsbReceiver()
         appendLog(
             LogLevel.INFO,
@@ -441,11 +444,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
         loadCachedFirmwareOnStartup()
+        _uiState.update { it.copy(dongleHistory = DongleHistoryRepository.loadAll(appContext)) }
         refreshDevices(silent = false)
 
         if (_uiState.value.updateState.autoCheckEnabled) {
             checkForAppUpdates(manual = false)
         }
+        syncQuickConnectStatusFromControllers()
 
         viewModelScope.launch {
             Mt7601uSessionController.snapshot.collect { snap ->
@@ -619,6 +624,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val massStorageTarget = devices.firstOrNull { it.isMassStorageTarget }
         val wifiTarget = devices.firstOrNull { it.isWifiTarget }
 
+        val updatedHistory = if (devices.isNotEmpty()) {
+            DongleHistoryRepository.recordConnectedDevices(appContext, devices)
+        } else {
+            DongleHistoryRepository.loadAll(appContext)
+        }
+
         _uiState.update { current ->
             val updatedPhase = when {
                 wifiTarget != null && (
@@ -687,6 +698,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             current.copy(
                 connectedDevices = devices,
+                dongleHistory = updatedHistory,
                 targetMassStorageDevice = massStorageTarget,
                 targetWifiDevice = wifiTarget,
                 mt7601uProbeResult = if (wifiTarget == null) null else current.mt7601uProbeResult,
@@ -744,17 +756,40 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         triggerOnlineLookupsForUnknownDevices(devices, forceRefresh = false)
+        triggerOnlineLookupsForHistory(updatedHistory)
+    }
+
+    fun deleteDongleHistoryItem(vidPid: String) {
+        val remaining = DongleHistoryRepository.deleteEntry(appContext, vidPid)
+        _uiState.update { it.copy(dongleHistory = remaining) }
+    }
+
+    fun clearDongleHistory() {
+        val remaining = DongleHistoryRepository.clearAll(appContext)
+        _uiState.update { it.copy(dongleHistory = remaining) }
     }
 
     fun retryOnlineUsbLookup(vidPid: String) {
         val normalized = vidPid.trim().uppercase(Locale.US)
         val matchingDevice = _uiState.value.connectedDevices.firstOrNull {
             it.vidPidHex().uppercase(Locale.US) == normalized
-        } ?: return
-        if (DongleChipCatalog.lookupBuiltInChip(matchingDevice.vendorId, matchingDevice.productId) != null) {
+        }
+        val historyEntry = _uiState.value.dongleHistory.firstOrNull {
+            it.vidPid.uppercase(Locale.US) == normalized
+        }
+        val vendorId = matchingDevice?.vendorId ?: historyEntry?.vendorId ?: return
+        val productId = matchingDevice?.productId ?: historyEntry?.productId ?: return
+        if (DongleChipCatalog.lookupBuiltInChip(vendorId, productId) != null) {
             return
         }
-        triggerOnlineLookupsForUnknownDevices(listOf(matchingDevice), forceRefresh = true)
+        triggerOnlineLookupForId(vendorId = vendorId, productId = productId, forceRefresh = true)
+    }
+
+    private fun triggerOnlineLookupsForHistory(history: List<DongleHistoryEntry>) {
+        for (entry in history) {
+            if (DongleChipCatalog.lookupBuiltInChip(entry.vendorId, entry.productId) != null) continue
+            triggerOnlineLookupForId(entry.vendorId, entry.productId, forceRefresh = false)
+        }
     }
 
     private fun triggerOnlineLookupsForUnknownDevices(
@@ -765,50 +800,58 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             if (DongleChipCatalog.lookupBuiltInChip(dev.vendorId, dev.productId) != null) {
                 continue
             }
-            val vidPid = dev.vidPidHex().uppercase(Locale.US)
-            if (!forceRefresh) {
-                val existingState = _uiState.value.onlineUsbLookupById[vidPid]
-                if (existingState is OnlineLookupState.Found || existingState is OnlineLookupState.Loading) {
-                    continue
-                }
-                val cached = UsbIdsLookupRepository.getCachedEntry(appContext, dev.vendorId, dev.productId)
-                if (cached != null) {
-                    _uiState.update { current ->
-                        current.copy(
-                            onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Found(cached)),
-                        )
-                    }
-                    continue
-                }
-            }
+            triggerOnlineLookupForId(dev.vendorId, dev.productId, forceRefresh = forceRefresh)
+        }
+    }
 
-            synchronized(onlineLookupInFlight) {
-                if (!onlineLookupInFlight.add(vidPid)) continue
+    private fun triggerOnlineLookupForId(
+        vendorId: Int,
+        productId: Int,
+        forceRefresh: Boolean,
+    ) {
+        val vidPid = formatVidPid(vendorId, productId).uppercase(Locale.US)
+        if (!forceRefresh) {
+            val existingState = _uiState.value.onlineUsbLookupById[vidPid]
+            if (existingState is OnlineLookupState.Found || existingState is OnlineLookupState.Loading) {
+                return
             }
-
-            _uiState.update { current ->
-                current.copy(
-                    onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Loading),
-                )
-            }
-
-            viewModelScope.launch {
-                try {
-                    val result = UsbIdsLookupRepository.lookupVendorProduct(
-                        context = appContext,
-                        vendorId = dev.vendorId,
-                        productId = dev.productId,
-                        forceRefresh = forceRefresh,
+            val cached = UsbIdsLookupRepository.getCachedEntry(appContext, vendorId, productId)
+            if (cached != null) {
+                _uiState.update { current ->
+                    current.copy(
+                        onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Found(cached)),
                     )
-                    _uiState.update { current ->
-                        current.copy(
-                            onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to result),
-                        )
-                    }
-                } finally {
-                    synchronized(onlineLookupInFlight) {
-                        onlineLookupInFlight.remove(vidPid)
-                    }
+                }
+                return
+            }
+        }
+
+        synchronized(onlineLookupInFlight) {
+            if (!onlineLookupInFlight.add(vidPid)) return
+        }
+
+        _uiState.update { current ->
+            current.copy(
+                onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to OnlineLookupState.Loading),
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val result = UsbIdsLookupRepository.lookupVendorProduct(
+                    context = appContext,
+                    vendorId = vendorId,
+                    productId = productId,
+                    forceRefresh = forceRefresh,
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        onlineUsbLookupById = current.onlineUsbLookupById + (vidPid to result),
+                    )
+                }
+            } finally {
+                synchronized(onlineLookupInFlight) {
+                    onlineLookupInFlight.remove(vidPid)
                 }
             }
         }
@@ -3635,12 +3678,50 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             "Step 17a: Disconnect requested by user (${nowLogTimestamp()})",
             null,
         )
+        Mt7601uSessionController.markManualStopOrUnplug()
+        BackgroundPersistencePrefs.clearActiveSessionState(appContext)
+        PassphraseKeystore.clearStickyRestorePassphrase(appContext)
         stopSupervisorOnUserRequest()
         Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         Mt7601uSessionController.requestDisconnect(
             context = appContext,
             reason = "User Disconnect",
             detached = false,
+        )
+    }
+
+    fun setKeepRunningInBackground(enabled: Boolean) {
+        BackgroundPersistencePrefs.setKeepRunningInBackground(appContext, enabled)
+        _uiState.update { it.copy(keepRunningInBackground = enabled) }
+        if (!enabled) {
+            BackgroundPersistencePrefs.clearActiveSessionState(appContext)
+            PassphraseKeystore.clearStickyRestorePassphrase(appContext)
+        } else {
+            val sSnap = Mt7601uSessionController.snapshot.value
+            val activeSsid = sSnap.ssid ?: activeSupervisorProfile?.ssid
+            if (sSnap.state != SessionConnectionState.IDLE && !activeSsid.isNullOrBlank()) {
+                val vpnActive = Mt7601uVpnController.isActive() || (activeSupervisorProfile?.wantVpn == true)
+                BackgroundPersistencePrefs.saveActiveSessionState(
+                    context = appContext,
+                    ssid = activeSsid,
+                    vpnWasActive = vpnActive,
+                )
+                val profile = activeSupervisorProfile
+                if (profile != null) {
+                    val passCopy = profile.copyPassphrase()
+                    PassphraseKeystore.saveStickyRestorePassphrase(appContext, activeSsid, passCopy)
+                    passCopy.fill('\u0000')
+                }
+            }
+        }
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Keep running in background ${if (enabled) "ENABLED" else "DISABLED"}",
+            if (enabled) {
+                "Service uses START_STICKY, holds WakeLock/WifiLock only while connected, and survives Recents swipe."
+            } else {
+                "Service uses START_NOT_STICKY and clears sticky restore credentials."
+            },
         )
     }
 
@@ -3664,9 +3745,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         activeSupervisorProfile?.wantVpn = true
+        val keepInBg = BackgroundPersistencePrefs.isKeepRunningInBackground(appContext)
+        if (keepInBg) {
+            BackgroundPersistencePrefs.setActiveVpnFlag(appContext, true)
+        }
         appendBothDirect(
             LogLevel.STEP,
-            "Step 17b: Starting VPN raw IPv4 bridge (MTU=${Mt7601uVpnPackets.TUN_MTU}, 10-min cap)",
+            "Step 17b: Starting VPN raw IPv4 bridge (MTU=${Mt7601uVpnPackets.TUN_MTU}, ${if (keepInBg) "background persistent" else "10-min cap"})",
             null,
         )
         Mt7601uVpnController.startVpn(
@@ -3691,6 +3776,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             "Step 17b: Stop VPN requested by user (${nowLogTimestamp()})",
             null,
         )
+        if (Mt7601uSessionController.isActive()) {
+            BackgroundPersistencePrefs.setActiveVpnFlag(appContext, false)
+        } else {
+            BackgroundPersistencePrefs.clearActiveSessionState(appContext)
+            PassphraseKeystore.clearStickyRestorePassphrase(appContext)
+        }
         stopSupervisorOnUserRequest()
         Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         Mt7601uVpnController.stopVpn(appContext, "User Stop VPN")
@@ -9053,6 +9144,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     failSwitch("CRITICAL: MAC_SYS_CTRL != 0x00000000", critMsg)
                 },
                 exitOnDropForSupervisor = true,
+                wantVpnOnRestore = profile.wantVpn,
             ),
         )
 
@@ -9557,6 +9649,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             "Stopped cleanly ($reason) at ${nowLogTimestamp()}",
             null,
         )
+        Mt7601uSessionController.markManualStopOrUnplug()
+        BackgroundPersistencePrefs.clearActiveSessionState(appContext)
+        PassphraseKeystore.clearStickyRestorePassphrase(appContext)
         stopSupervisorOnUserRequest()
         Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         if (Mt7601uVpnController.isActive()) {
@@ -9614,6 +9709,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         if (supervisorJob?.isActive == true || awaitingUsbReplugResume || activeSupervisorProfile != null) {
             appendBothDirect(LogLevel.STEP, "Disconnect requested by user at $ts", null)
         }
+        Mt7601uSessionController.markManualStopOrUnplug()
+        BackgroundPersistencePrefs.clearActiveSessionState(appContext)
+        PassphraseKeystore.clearStickyRestorePassphrase(appContext)
         stopSupervisorOnUserRequest()
         Mt7601uSessionController.releaseSupervisorForeground(appContext, removeNotification = true)
         _uiState.update {
@@ -10129,6 +10227,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        Mt7601uSessionController.setUiSupervisorAlive(false)
         quickConnectJob?.cancel()
         supervisorJob?.cancel()
         usbReplugWatcherJob?.cancel()

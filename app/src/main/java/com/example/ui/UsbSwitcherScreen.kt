@@ -1,11 +1,15 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -14,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,6 +63,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Upload
@@ -98,6 +105,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,6 +151,7 @@ import kotlinx.coroutines.launch
 private enum class AppDestination {
     SWITCHER,
     DONGLE_INFO,
+    SETTINGS,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,6 +160,8 @@ fun UsbSwitcherScreen(
     state: UsbSwitcherUiState,
     onRefreshDevices: () -> Unit,
     onRetryDongleLookup: (String) -> Unit,
+    onDeleteHistoryItem: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onRunAll: () -> Unit,
     onStartStandardSwitch: () -> Unit,
     onInspectMt7601u: () -> Unit,
@@ -214,11 +226,34 @@ fun UsbSwitcherScreen(
     onCheckUpdatesNow: () -> Unit,
     onSetAutoUpdate: (Boolean) -> Unit,
     onMarkUpdateDownloadOpened: () -> Unit,
+    onSetKeepRunningInBackground: (Boolean) -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Notification permission denied — enable it in Settings to view live background Wi-Fi status.")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val status = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+            if (status != PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val firmwarePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -278,8 +313,13 @@ fun UsbSwitcherScreen(
     }
 
     var activeDestination by rememberSaveable { mutableStateOf(AppDestination.SWITCHER) }
+    var showHiddenDebugSpeed by rememberSaveable { mutableStateOf(false) }
+    var showDiagnosticsScreen by rememberSaveable { mutableStateOf(false) }
+    var titleTapCount by remember { mutableIntStateOf(0) }
+    var lastTitleTapMs by remember { mutableLongStateOf(0L) }
+    val titleTapInteraction = remember { MutableInteractionSource() }
 
-    BackHandler(enabled = activeDestination == AppDestination.DONGLE_INFO) {
+    BackHandler(enabled = !showHiddenDebugSpeed && !showDiagnosticsScreen && activeDestination != AppDestination.SWITCHER) {
         activeDestination = AppDestination.SWITCHER
     }
 
@@ -290,6 +330,17 @@ fun UsbSwitcherScreen(
         }
     }
 
+    if (showDiagnosticsScreen) {
+        DiagnosticsScreen(
+            sessionSnapshot = state.sessionSnapshot,
+            vpnSnapshot = state.vpnSnapshot,
+            onClose = { showDiagnosticsScreen = false },
+        )
+    } else if (showHiddenDebugSpeed) {
+        DebugSpeedScreen(
+            onClose = { showHiddenDebugSpeed = false },
+        )
+    } else {
     if (state.updateState.showUpdateDialog) {
         GitHubUpdateDialog(
             updateState = state.updateState,
@@ -350,6 +401,18 @@ fun UsbSwitcherScreen(
                             label = { Text(stringResource(R.string.nav_dongle_info)) },
                             modifier = Modifier.testTag("nav_dongle_info_tab"),
                         )
+                        NavigationBarItem(
+                            selected = activeDestination == AppDestination.SETTINGS,
+                            onClick = { activeDestination = AppDestination.SETTINGS },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("nav_settings_tab"),
+                        )
                     }
                 }
             },
@@ -359,6 +422,20 @@ fun UsbSwitcherScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .clickable(
+                                interactionSource = titleTapInteraction,
+                                indication = null,
+                            ) {
+                                val now = System.currentTimeMillis()
+                                titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
+                                lastTitleTapMs = now
+                                if (titleTapCount >= 5) {
+                                    titleTapCount = 0
+                                    showHiddenDebugSpeed = true
+                                }
+                            }
+                            .testTag("top_bar_title_area"),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -389,6 +466,17 @@ fun UsbSwitcherScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showDiagnosticsScreen = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("speed_diagnosis_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = stringResource(R.string.action_speed_diagnosis),
+                        )
+                    }
                     IconButton(
                         onClick = { onOpenUpdateDialog(true) },
                         modifier = Modifier
@@ -482,6 +570,18 @@ fun UsbSwitcherScreen(
                             label = { Text(stringResource(R.string.nav_dongle_info)) },
                             modifier = Modifier.testTag("rail_dongle_info_tab"),
                         )
+                        NavigationRailItem(
+                            selected = activeDestination == AppDestination.SETTINGS,
+                            onClick = { activeDestination = AppDestination.SETTINGS },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("rail_settings_tab"),
+                        )
                     }
 
                     if (activeDestination == AppDestination.DONGLE_INFO) {
@@ -490,6 +590,18 @@ fun UsbSwitcherScreen(
                             onRefreshDevices = onRefreshDevices,
                             onRetryOnlineLookup = onRetryDongleLookup,
                             onCopyVidPid = copyUsbIdWithNotice,
+                            onCopyReport = copyToClipboardWithNotice,
+                            onDeleteHistoryItem = onDeleteHistoryItem,
+                            onClearHistory = onClearHistory,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else if (activeDestination == AppDestination.SETTINGS) {
+                        SettingsScreen(
+                            keepRunningInBackground = state.keepRunningInBackground,
+                            onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
@@ -599,6 +711,18 @@ fun UsbSwitcherScreen(
                     onRefreshDevices = onRefreshDevices,
                     onRetryOnlineLookup = onRetryDongleLookup,
                     onCopyVidPid = copyUsbIdWithNotice,
+                    onCopyReport = copyToClipboardWithNotice,
+                    onDeleteHistoryItem = onDeleteHistoryItem,
+                    onClearHistory = onClearHistory,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
+            } else if (activeDestination == AppDestination.SETTINGS) {
+                SettingsScreen(
+                    keepRunningInBackground = state.keepRunningInBackground,
+                    onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding),
@@ -710,6 +834,7 @@ fun UsbSwitcherScreen(
                 }
             }
         }
+    }
     }
 }
 

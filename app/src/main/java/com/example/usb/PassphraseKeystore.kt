@@ -24,8 +24,11 @@ object PassphraseKeystore {
     private const val PREF_REMEMBER_ENABLED = "remember_passphrase_enabled"
     private const val PREF_CIPHERTEXT_B64 = "wpa2_passphrase_enc_v1"
     private const val PREF_VAULT_CIPHERTEXT_B64 = "wpa2_vault_enc_v2"
+    private const val PREF_STICKY_RESTORE_CIPHERTEXT_B64 = "wpa2_sticky_restore_enc_v1"
     private const val JSON_KEY_LAST_SSID = "lastSsid"
     private const val JSON_KEY_NETWORKS = "networks"
+    private const val JSON_KEY_STICKY_SSID = "ssid"
+    private const val JSON_KEY_STICKY_PASS = "pass"
     private const val GCM_IV_LEN = 12
     private const val GCM_TAG_BITS = 128
 
@@ -122,11 +125,50 @@ object PassphraseKeystore {
         return loadSavedVaultInternal(context)
     }
 
+    fun saveStickyRestorePassphrase(context: Context, ssid: String, passphraseChars: CharArray): Boolean {
+        val cleanSsid = ssid.trim()
+        if (cleanSsid.isEmpty() || passphraseChars.isEmpty()) return false
+        val root = JSONObject().apply {
+            put(JSON_KEY_STICKY_SSID, cleanSsid)
+            put(JSON_KEY_STICKY_PASS, String(passphraseChars))
+        }
+        return encryptStringToPref(context, PREF_STICKY_RESTORE_CIPHERTEXT_B64, root.toString())
+    }
+
+    fun loadStickyRestorePassphrase(context: Context, expectedSsid: String): CharArray? {
+        val cleanSsid = expectedSsid.trim()
+        if (cleanSsid.isEmpty()) return null
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val b64 = prefs.getString(PREF_STICKY_RESTORE_CIPHERTEXT_B64, null)
+        if (!b64.isNullOrBlank()) {
+            val jsonStr = decryptPrefString(b64)
+            if (!jsonStr.isNullOrBlank()) {
+                val parsed = runCatching {
+                    val root = JSONObject(jsonStr)
+                    val s = root.optString(JSON_KEY_STICKY_SSID, "")
+                    val p = root.optString(JSON_KEY_STICKY_PASS, "")
+                    if (s == cleanSsid && p.length in 8..63) p.toCharArray() else null
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+        }
+        val fromVault = getSavedPassphrase(context, cleanSsid) ?: loadDecrypted(context)
+        return fromVault?.takeIf { it.length in 8..63 }?.toCharArray()
+    }
+
+    fun clearStickyRestorePassphrase(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(PREF_STICKY_RESTORE_CIPHERTEXT_B64)
+            .apply()
+    }
+
     fun clearStored(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(PREF_CIPHERTEXT_B64)
             .remove(PREF_VAULT_CIPHERTEXT_B64)
+            .remove(PREF_STICKY_RESTORE_CIPHERTEXT_B64)
             .putBoolean(PREF_REMEMBER_ENABLED, false)
             .apply()
     }

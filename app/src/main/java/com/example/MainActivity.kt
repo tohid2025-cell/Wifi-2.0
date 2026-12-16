@@ -28,6 +28,8 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     onRefreshDevices = { viewModel.refreshDevices(silent = false) },
                     onRetryDongleLookup = viewModel::retryOnlineUsbLookup,
+                    onDeleteHistoryItem = viewModel::deleteDongleHistoryItem,
+                    onClearHistory = viewModel::clearDongleHistory,
                     onRunAll = viewModel::runAllSteps,
                     onStartStandardSwitch = viewModel::startStandardSwitch,
                     onInspectMt7601u = viewModel::inspectMt7601uAndReadRegisters,
@@ -92,6 +94,7 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdatesNow = { viewModel.checkForAppUpdates(manual = true) },
                     onSetAutoUpdate = viewModel::setAutoUpdateEnabled,
                     onMarkUpdateDownloadOpened = viewModel::markUpdateDownloadOpened,
+                    onSetKeepRunningInBackground = viewModel::setKeepRunningInBackground,
                 )
             }
         }

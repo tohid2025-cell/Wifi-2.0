@@ -136,4 +136,52 @@ class DongleChipCatalogTest {
         )
         assertNull(unknown)
     }
+
+    @Test
+    fun builtInCatalog_recognizesRtl8188ftvAndBuildsGuidanceAndCopyReport() {
+        val rtl8188fu = DongleChipCatalog.lookupBuiltInChip(0x0BDA, 0xF179)
+        assertNotNull(rtl8188fu)
+        assertFalse(rtl8188fu!!.isSupportedByApp)
+        assertEquals("Realtek RTL8188FTV / RTL8188FU", rtl8188fu.chipName)
+        assertEquals("rtl8188fufw.bin", rtl8188fu.requiredFirmware)
+
+        val guidance = DongleChipCatalog.buildUnsupportedGuidance(
+            vidPid = "0BDA:F179",
+            builtInChip = rtl8188fu,
+            onlineState = null,
+            productName = "802.11n NIC",
+            manufacturerName = "Realtek",
+        )
+        assertTrue(guidance.chipAndDriverFamily.contains("RTL8188FTV"))
+        assertTrue(guidance.firmwareFileAndSource.contains("rtl8188fufw.bin"))
+        assertTrue(guidance.firmwareFileAndSource.contains("linux-firmware"))
+        assertTrue(guidance.referenceLinuxDriver.contains("rtl8xxxu"))
+        assertTrue(guidance.missingInThisApp.contains("rtl8188fufw.bin"))
+
+        val report = DongleChipCatalog.formatGuidanceCopyReport(
+            vidPid = "0BDA:F179",
+            manufacturerName = "Realtek",
+            productName = "802.11n NIC",
+            deviceClass = "0x00 (Per-Interface)",
+            endpointsSummary = "3 endpoint(s) across 1 interface(s)",
+            usbSpeed = "High-Speed (480 Mbps)",
+            builtInChip = rtl8188fu,
+            onlineState = null,
+        )
+        assertTrue(report.contains("0BDA:F179"))
+        assertTrue(report.contains("Not yet supported"))
+        assertTrue(report.contains("rtl8188fufw.bin"))
+        assertTrue(report.contains("rtl8xxxu"))
+
+        val unknownGuidance = DongleChipCatalog.buildUnsupportedGuidance(
+            vidPid = "DEAD:BEEF",
+            builtInChip = null,
+            onlineState = null,
+            productName = "Mystery Stick",
+            manufacturerName = "Mystery Corp",
+        )
+        assertTrue(unknownGuidance.firmwareFileAndSource.contains("linux-firmware"))
+        assertTrue(unknownGuidance.referenceLinuxDriver.contains("rtl8xxxu"))
+        assertTrue(unknownGuidance.missingInThisApp.contains("DEAD:BEEF"))
+    }
 }
