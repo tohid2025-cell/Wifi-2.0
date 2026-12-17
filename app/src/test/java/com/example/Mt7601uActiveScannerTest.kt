@@ -46,6 +46,9 @@ class Mt7601uActiveScannerTest {
             Mt7601uActiveScanner.MAX_PROBES_TOTAL,
         )
         assertEquals((1..13).toList(), Mt7601uActiveScanner.SCAN_CHANNELS)
+        assertEquals((1..13).toList(), Mt7601uPassiveScanner.SCAN_CHANNELS)
+        assertTrue(Mt7601uActiveScanner.MAX_STEP13_BUDGET_MS >= 15_000L)
+        assertTrue(Mt7601uPassiveScanner.MAX_STEP12_BUDGET_MS >= 15_000L)
         assertTrue(Mt7601uActiveScanner.CHANNEL_DWELL_MS >= 120L)
     }
 

@@ -109,7 +109,7 @@ fun Mt7601uOpenAuthAssocCard(
             }
 
             Text(
-                text = "Scans ch 1, 6, 11 for Target SSID (trimmed match, strongest RSSI), configures BSSID + WCID 1 + STA timing/rates, sends Open Auth (<=3 tries) and Assoc Req (no HT Caps IE, <=3 tries), sends 1 Deauth (reason 3) on success, and restores all registers + MAC_SYS_CTRL=0 in finally.",
+                text = "Scans ch 1..13 for Target SSID (trimmed match, strongest RSSI), configures BSSID + WCID 1 + STA timing/rates, sends Open Auth (<=3 tries) and Assoc Req (no HT Caps IE, <=3 tries), sends 1 Deauth (reason 3) on success, and restores all registers + MAC_SYS_CTRL=0 in finally.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

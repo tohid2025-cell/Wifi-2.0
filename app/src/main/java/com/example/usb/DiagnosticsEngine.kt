@@ -117,12 +117,27 @@ object DiagnosticsAnalyzer {
         }
 
         val totalRxErrors = maxOf(telemetry.rxErrors, vpn.rxErrors, session.rxErrorCount.toLong())
-        if (telemetry.rxErrors > 0L || session.rxErrorCount > 0 || vpn.rxErrors > 0L || vpn.txErrors > 0L) {
+        val usbFailTotal = telemetry.usbRxFailuresTotal +
+            telemetry.usbTxFailuresTotal +
+            telemetry.usbShortReadsTotal +
+            telemetry.usbUnexpectedResets
+        val usbFailPerSec = telemetry.usbRxFailuresPerSec +
+            telemetry.usbTxFailuresPerSec +
+            telemetry.usbShortReadsPerSec
+        val usbFailSpike = usbFailPerSec >= 2.0
+        val usbDowngradedFs = (telemetry.usbRxMaxPacketSize in 1 until 512) ||
+            (telemetry.usbTxMaxPacketSize in 1 until 512)
+        if (usbFailTotal > 0L || usbFailSpike || usbDowngradedFs || vpn.txErrors > 0L || totalRxErrors > 0L) {
+            val detail = if (usbFailTotal > 0L || usbFailSpike || usbDowngradedFs || vpn.txErrors > 0L) {
+                "USB failures RX=${telemetry.usbRxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbRxFailuresPerSec)}/s), TX=${telemetry.usbTxFailuresTotal} (${"%.1f".format(Locale.US, telemetry.usbTxFailuresPerSec)}/s), short=${telemetry.usbShortReadsTotal}, resets=${telemetry.usbUnexpectedResets}, mode=${telemetry.usbSpeedModeLabel}, vpnTxErr=${vpn.txErrors}. Try another OTG adapter, shorter cable, or better power."
+            } else {
+                "USB failures=0 (${telemetry.usbSpeedModeLabel}); dongle reported RF frame errors (CRC/ICV/MIC)=$totalRxErrors. Check signal noise or USB power."
+            }
             detected += CandidateIssue(
                 priority = 2,
                 id = "usb_errors",
-                headline = "USB read errors, cable or power issue.",
-                explanation = "The dongle reported RX=$totalRxErrors / TX=${vpn.txErrors} errors. Try another OTG adapter, shorter cable, or better power.",
+                headline = "Possible USB cable or power issue.",
+                explanation = detail,
                 severity = DiagnosisSeverity.CRITICAL,
             )
         }
@@ -308,10 +323,12 @@ object DiagnosticsAnalyzer {
         val fallbackText = session.rateFallbackReason ?: telemetry.rateFallbackReason
         val htEnabledText = (session.htRatesEnabledRuntime ?: settings.htRatesEnabled).toString()
         val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
+        val ampduText = "tx=${if (telemetry.ampduTxActive) "active(win=${telemetry.ampduTxWindow})" else "off"} | rx=${if (telemetry.ampduRxActive) "active" else "off"} | enabled=${settings.ampduAggregationEnabled}"
         sb.appendLine("Network: $ssid | Signal: $rssi | TX Rate: $txRate | Uptime: ${uptimeSec}s")
         sb.appendLine(
             "Tag 45 sent: $tag45Text | apHtSummary: $apHtText | assoc status: $assocText | rate_ctl: $rateCtlText | fallback reason: $fallbackText | htRatesEnabled: $htEnabledText",
         )
+        sb.appendLine("A-MPDU / Block Ack: $ampduText")
         sb.appendLine("Per-rate TX stats: $perRateText")
         sb.appendLine()
         sb.appendLine("5. Counters")
@@ -332,6 +349,25 @@ object DiagnosticsAnalyzer {
         sb.appendLine(
             "RX drops breakdown: broadcast/other-network=$rxBcastOther | IPv6=$rxIpv6 | decrypt=$rxDecrypt | queue=$rxQueue (TX queue=$queueDrops) | malformed=$rxMalformed",
         )
+        sb.appendLine(
+            "USB Health: mode=${telemetry.usbSpeedModeLabel} | RX fail=${telemetry.usbRxFailuresTotal} (${formatDecimal(telemetry.usbRxFailuresPerSec)}/s) | TX fail=${telemetry.usbTxFailuresTotal} (${formatDecimal(telemetry.usbTxFailuresPerSec)}/s) | short=${telemetry.usbShortReadsTotal} | resets=${telemetry.usbUnexpectedResets} | peakFail/s=${formatDecimal(telemetry.usbPeakFailuresPerSec)}",
+        )
+        sb.appendLine(
+            "Sustained ${telemetry.sustainedWindowSec}s window: qDepthAvg=${formatDecimal(telemetry.sustainedQueueDepthAvg)} max=${telemetry.sustainedQueueDepthMax} | qDrops=${telemetry.sustainedTxQueueDrops} | ack/dnsDrops=${telemetry.sustainedTxCriticalDrops} | pkts/xfer=${formatDecimal(telemetry.sustainedTxPacketsPerTransferAvg)} | usbFail=${telemetry.sustainedUsbFailures}",
+        )
+        val txIpv6Drop = maxOf(telemetry.txDropIpv6, vpn.txDropIpv6)
+        sb.appendLine(
+            "Connection failures: DNS fail=${telemetry.dnsFailCount} | TCP reset/timeout=${telemetry.tcpResetOrTimeoutCount} | IPv6 rejected=${telemetry.ipv6RejectedCount}",
+        )
+        sb.appendLine(
+            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX csum (hwFlag/falsePos/swDrop)=${telemetry.rxChecksumHwFlagged}/${telemetry.rxChecksumHwFalsePositives}/${telemetry.rxChecksumSwCorruptDrops} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
+        )
+        if (telemetry.rxChecksumSamples.isNotEmpty()) {
+            sb.appendLine("RX checksum samples:")
+            telemetry.rxChecksumSamples.forEach { sample ->
+                sb.appendLine("  $sample")
+            }
+        }
         sb.appendLine()
         sb.appendLine("6. Latency Breakdown (avg / max ms per sec)")
         sb.appendLine("USB read (data processing): ${formatMsPair(telemetry.usbReadAvgMs, telemetry.usbReadMaxMs)}")
@@ -457,7 +493,25 @@ object DiagnosticsRunner {
                 recomputeIssues()
                 if (!isActive) return@launch
 
-                // 3. Built-in HTTPS Download & Upload test (no HTTP to router, no cleartext)
+                // 3. Built-in HTTPS Download & Upload test (strictly bound to dongle VPN when active)
+                val blockedReason = SpeedTestRunner.disconnectedReasonOrNull()
+                if (blockedReason != null) {
+                    SpeedDebugController.tickMbpsWindow()
+                    _state.update {
+                        it.copy(
+                            running = false,
+                            phase = "Completed (VPN inactive)",
+                            downloadMbps = 0.0,
+                            uploadMbps = 0.0,
+                            downloadNote = blockedReason,
+                            uploadNote = blockedReason,
+                            reportUpdatedAtMs = System.currentTimeMillis(),
+                        )
+                    }
+                    recomputeIssues()
+                    return@launch
+                }
+
                 val (downloadUrl, uploadUrl) = SpeedTestRunner.resolveHttpsSpeedTestUrls(
                     SpeedDebugController.currentSettings().speedTestTargetUrl,
                 )
@@ -670,6 +724,7 @@ object DiagnosticsRunner {
         if (Mt7601uSessionController.isDataPathReady()) {
             val res = Mt7601uSessionController.runDiagnosticsDnsLookup(domain)
             if (res != null) {
+                if (!res.first) SpeedDebugController.recordDnsFailure(1)
                 return DiagnosticsDnsResult(
                     status = if (res.first) PingTargetStatus.PASS else PingTargetStatus.FAIL,
                     detail = res.second,
@@ -684,12 +739,14 @@ object DiagnosticsRunner {
                     detail = "$domain resolved (${addrs.size} address${if (addrs.size == 1) "" else "es"})",
                 )
             } else {
+                SpeedDebugController.recordDnsFailure(1)
                 DiagnosticsDnsResult(
                     status = PingTargetStatus.FAIL,
                     detail = "No DNS records returned for $domain",
                 )
             }
         }.getOrElse { e ->
+            SpeedDebugController.recordDnsFailure(1)
             DiagnosticsDnsResult(
                 status = PingTargetStatus.FAIL,
                 detail = e.message ?: e::class.java.simpleName,

@@ -402,6 +402,7 @@ object Mt7601uWpa2CompleteFrames {
         chipMac: ByteArray,
         targetIpBytes: ByteArray,
         clientIpBytes: ByteArray,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -409,7 +410,8 @@ object Mt7601uWpa2CompleteFrames {
         require(clientIpBytes.size == 4) { "clientIpBytes must be 4 bytes" }
 
         val mpdu = ByteArray(24 + LLC_SNAP_ARP.size + ARP_PAYLOAD_LEN)
-        writeLe16(mpdu, 0, FC_DATA_TODS_PROTECTED) // 0x4108 -> [0x08, 0x41]
+        val fc = if (protectedBit) FC_DATA_TODS_PROTECTED else FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)      // A1 = BSSID
         chipMac.copyInto(mpdu, destinationOffset = 10)     // A2 = SA (STA MAC)
@@ -433,23 +435,29 @@ object Mt7601uWpa2CompleteFrames {
     }
 
     /**
-     * Builds a hardware-encrypted TX USB packet with WIV=0 (so hardware pulls IV/EIV from MT_WCID_IV(wcid)
-     * and inserts the CCMP header + MIC) using Mt7601uMgmtFrames.buildTxPacketWithAck(wiv = false).
+     * Builds a TX USB packet with ACK request. When [wiv] is false (WPA2), hardware pulls IV/EIV
+     * from MT_WCID_IV(wcid) and inserts CCMP header + MIC; when [wiv] is true (Open Wi-Fi),
+     * hardware transmits unencrypted without IV/MIC insertion.
      */
     fun buildProtectedTxPacketWithAck(
         mpdu: ByteArray,
         wcid: Int = Mt7601uMgmtFrames.STA_WCID_IDX,
         pktId: Int = 11,
         rateCtl: Int = 0x0000,
+        wiv: Boolean = false,
+        hdrLen: Int = 24,
+        ackCtl: Int = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ,
+        flags: Int = 0,
     ): ByteArray = Mt7601uMgmtFrames.buildTxPacketWithAck(
         mpdu = mpdu,
-        hdrLen = 24,
+        hdrLen = hdrLen,
         rateCtl = rateCtl,
-        ackCtl = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ,
+        ackCtl = ackCtl,
         wcid = wcid,
         pktId = pktId,
-        wiv = false,
+        wiv = wiv,
         qsel = Mt7601uActiveScanner.MT_QSEL_EDCA,
+        flags = flags,
     )
 
     /**

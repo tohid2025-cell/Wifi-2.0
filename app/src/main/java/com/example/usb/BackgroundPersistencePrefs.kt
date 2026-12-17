@@ -17,6 +17,7 @@ object BackgroundPersistencePolicy {
         val pendingRestore: Boolean = false,
         val ssid: String? = null,
         val vpnWasActive: Boolean = false,
+        val isOpenNetwork: Boolean = false,
     )
 
     fun shouldUseStickyStart(keepRunningInBackground: Boolean): Boolean = keepRunningInBackground
@@ -40,6 +41,9 @@ object BackgroundPersistencePolicy {
     ): Boolean {
         if (!keepRunningInBackground || !record.pendingRestore) return false
         if (record.ssid.isNullOrBlank() || !hasUsbHardwareAttached) return false
+        if (record.isOpenNetwork) {
+            return (passphraseLength ?: 0) == 0
+        }
         val len = passphraseLength ?: return false
         return len in 8..63
     }
@@ -92,6 +96,7 @@ object BackgroundPersistencePrefs {
     private const val KEY_ACTIVE_RESTORE_PENDING = "active_restore_pending"
     private const val KEY_ACTIVE_RESTORE_SSID = "active_restore_ssid"
     private const val KEY_ACTIVE_RESTORE_VPN_ACTIVE = "active_restore_vpn_active"
+    private const val KEY_ACTIVE_RESTORE_OPEN_NETWORK = "active_restore_open_network"
 
     fun isKeepRunningInBackground(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -112,6 +117,7 @@ object BackgroundPersistencePrefs {
         context: Context,
         ssid: String,
         vpnWasActive: Boolean,
+        isOpenNetwork: Boolean = false,
     ) {
         val cleanSsid = ssid.trim()
         if (cleanSsid.isEmpty()) return
@@ -120,6 +126,7 @@ object BackgroundPersistencePrefs {
             .putBoolean(KEY_ACTIVE_RESTORE_PENDING, true)
             .putString(KEY_ACTIVE_RESTORE_SSID, cleanSsid)
             .putBoolean(KEY_ACTIVE_RESTORE_VPN_ACTIVE, vpnWasActive)
+            .putBoolean(KEY_ACTIVE_RESTORE_OPEN_NETWORK, isOpenNetwork)
             .apply()
     }
 
@@ -137,6 +144,7 @@ object BackgroundPersistencePrefs {
             pendingRestore = prefs.getBoolean(KEY_ACTIVE_RESTORE_PENDING, false),
             ssid = prefs.getString(KEY_ACTIVE_RESTORE_SSID, null)?.takeIf { it.isNotBlank() },
             vpnWasActive = prefs.getBoolean(KEY_ACTIVE_RESTORE_VPN_ACTIVE, false),
+            isOpenNetwork = prefs.getBoolean(KEY_ACTIVE_RESTORE_OPEN_NETWORK, false),
         )
     }
 
@@ -146,6 +154,7 @@ object BackgroundPersistencePrefs {
             .putBoolean(KEY_ACTIVE_RESTORE_PENDING, false)
             .remove(KEY_ACTIVE_RESTORE_SSID)
             .putBoolean(KEY_ACTIVE_RESTORE_VPN_ACTIVE, false)
+            .putBoolean(KEY_ACTIVE_RESTORE_OPEN_NETWORK, false)
             .apply()
     }
 }

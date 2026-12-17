@@ -453,6 +453,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             checkForAppUpdates(manual = false)
         }
         syncQuickConnectStatusFromControllers()
+        runStartupInitSequence()
 
         viewModelScope.launch {
             Mt7601uSessionController.snapshot.collect { snap ->
@@ -867,28 +868,213 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    private var startupInitJob: Job? = null
+
+    fun retryStartupInit() {
+        runStartupInitSequence()
+    }
+
+    fun dismissStartupToHome() {
+        startupInitJob?.cancel()
+        _uiState.update {
+            it.copy(startupInitState = it.startupInitState.copy(completed = true))
+        }
+    }
+
+    private fun runStartupInitSequence() {
+        startupInitJob?.cancel()
+        val initialSteps = listOf(
+            StartupInitStep(
+                id = "usb_host",
+                title = "USB Host & Device Scan",
+                detail = "Checking Android USB Host & attached hardware...",
+                status = StartupStepStatus.RUNNING,
+            ),
+            StartupInitStep(
+                id = "firmware",
+                title = "MT7601U Firmware & License",
+                detail = "Loading bundled mt7601u.bin from APK assets...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "vault",
+                title = "Encrypted Vault & Preferences",
+                detail = "Loading saved Wi-Fi networks & firewall rules...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "adapter_ready",
+                title = "Driver & Tunnel Readiness",
+                detail = "Checking MT7601U radio & active VPN bridge...",
+                status = StartupStepStatus.PENDING,
+            ),
+        )
+        _uiState.update {
+            it.copy(
+                startupInitState = StartupInitState(
+                    steps = initialSteps,
+                    completed = false,
+                    hasError = false,
+                ),
+            )
+        }
+
+        startupInitJob = viewModelScope.launch {
+            fun updateStep(id: String, status: StartupStepStatus, detail: String) {
+                _uiState.update { cur ->
+                    val updated = cur.startupInitState.steps.map { s ->
+                        if (s.id == id) s.copy(status = status, detail = detail) else s
+                    }
+                    cur.copy(
+                        startupInitState = cur.startupInitState.copy(
+                            steps = updated,
+                            hasError = updated.any { it.status == StartupStepStatus.ERROR },
+                        ),
+                    )
+                }
+            }
+
+            // Step 1: Real USB Host & device enumeration check
+            delay(120L)
+            refreshDevices(silent = true)
+            val snap1 = _uiState.value
+            val usbMgr = usbManager
+            if (!snap1.isUsbHostSupported || usbMgr == null) {
+                updateStep(
+                    "usb_host",
+                    StartupStepStatus.ERROR,
+                    if (usbMgr == null) "Android UsbManager unavailable" else "USB Host (OTG) not supported on this device",
+                )
+                return@launch
+            }
+            val usbSummaryDetail = when {
+                snap1.targetWifiDevice != null -> "MT7601U Wi-Fi ready (${snap1.targetWifiDevice.vidPidHex()})"
+                snap1.targetMassStorageDevice != null -> "Dongle detected in storage mode (${snap1.targetMassStorageDevice.vidPidHex()})"
+                snap1.connectedDevices.isNotEmpty() -> "${snap1.connectedDevices.size} USB device(s) attached"
+                else -> "USB Host ready · waiting for dongle plug-in"
+            }
+            updateStep("usb_host", StartupStepStatus.DONE, usbSummaryDetail)
+
+            // Step 2: Real bundled firmware & license load from APK assets
+            updateStep("firmware", StartupStepStatus.RUNNING, "Verifying bundled mt7601u.bin & license...")
+            delay(140L)
+            val fwResult = withContext(Dispatchers.IO) {
+                Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext)
+            }
+            val licenseText = withContext(Dispatchers.IO) {
+                Mt7601uFirmwareStorage.loadBundledLicenseText(appContext)
+            }
+            val fwState = fwResult.getOrNull()
+            if (fwState == null) {
+                val errMsg = fwResult.exceptionOrNull()?.message ?: "Bundled mt7601u.bin invalid or missing"
+                updateStep("firmware", StartupStepStatus.ERROR, errMsg)
+                return@launch
+            }
+            val isBundledSource = fwState.sourceLabel.contains("Bundled", ignoreCase = true)
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        cachedFirmware = fwState,
+                        bundledLicenseText = licenseText.orEmpty(),
+                        isBundled = isBundledSource,
+                        statusNote = "Ready: ${fwState.sourceLabel} (${fwState.image.totalSize} B)",
+                    ),
+                )
+            }
+            updateStep(
+                "firmware",
+                StartupStepStatus.DONE,
+                "${fwState.sourceLabel} (${fwState.image.totalSize} B)" +
+                    if (!licenseText.isNullOrBlank()) " · License included" else "",
+            )
+
+            // Step 3: Real encrypted vault & blocked apps initialization
+            updateStep("vault", StartupStepStatus.RUNNING, "Unlocking encrypted Wi-Fi vault...")
+            delay(120L)
+            val savedCount = _uiState.value.savedSsids.size
+            val blockedCount = _uiState.value.appsSnapshot.blockedPackages.size
+            updateStep(
+                "vault",
+                StartupStepStatus.DONE,
+                "$savedCount saved network(s) · $blockedCount blocked app(s)",
+            )
+
+            // Step 4: Real dongle / session / VPN probe
+            updateStep("adapter_ready", StartupStepStatus.RUNNING, "Probing MT7601U MCU & active tunnel...")
+            delay(140L)
+            val wifiDev = findTargetWifiUsbDevice()
+            val adapterDetail = when {
+                Mt7601uSessionController.isDataPathReady() && Mt7601uVpnController.isActive() ->
+                    "Active Wi-Fi + VPN tunnel restored (${_uiState.value.sessionSnapshot.ssid ?: "connected"})"
+                wifiDev != null && usbMgr.hasPermission(wifiDev) -> {
+                    val probe = withContext(Dispatchers.IO) {
+                        Mt7601uUsbRecoveryHelper.probeAdapterState(usbMgr, wifiDev, ::appendLog)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            firmwareState = it.firmwareState.copy(
+                                firmwareRunning = probe.firmwareRunning,
+                                lastComReg0Value = probe.comReg0,
+                            ),
+                        )
+                    }
+                    if (probe.firmwareRunning) {
+                        "MT7601U firmware running (COM_REG0=1)"
+                    } else {
+                        "MT7601U attached · ready to upload firmware & connect"
+                    }
+                }
+                wifiDev != null -> "MT7601U attached (USB permission requested on Connect)"
+                _uiState.value.targetMassStorageDevice != null -> "MT7601U in 148F:2878 mode · auto-switches on Connect"
+                else -> "Ready — plug MT7601U dongle & open Home"
+            }
+            updateStep("adapter_ready", StartupStepStatus.DONE, adapterDetail)
+
+            delay(480L)
+            _uiState.update {
+                if (!it.startupInitState.hasError) {
+                    it.copy(startupInitState = it.startupInitState.copy(completed = true))
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
     // ==================== STEP 3: FIRMWARE DOWNLOAD, CACHE, PICKER & UPLOAD ====================
 
     private fun loadCachedFirmwareOnStartup() {
-        val cached = Mt7601uFirmwareStorage.loadCachedFirmware(appContext) ?: return
-        cached.onSuccess { state ->
+        val licenseText = Mt7601uFirmwareStorage.loadBundledLicenseText(appContext).orEmpty()
+        val loaded = Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext)
+        loaded.onSuccess { state ->
+            val isBundledSource = state.sourceLabel.contains("Bundled", ignoreCase = true)
             _uiState.update {
                 it.copy(
                     firmwareState = it.firmwareState.copy(
                         cachedFirmware = state,
-                        statusNote = "Reusing cached mt7601u.bin (${state.image.totalSize} B)",
+                        bundledLicenseText = licenseText,
+                        isBundled = isBundledSource,
+                        statusNote = "Ready: ${state.sourceLabel} (${state.image.totalSize} B)",
                     ),
                 )
             }
             appendLog(
                 LogLevel.INFO,
-                "Reusing cached mt7601u.bin from private storage (${state.image.totalSize} bytes)",
+                "Loaded mt7601u.bin automatically (${state.sourceLabel}, ${state.image.totalSize} bytes)",
                 formatFirmwareSummary(state),
             )
         }.onFailure { err ->
+            _uiState.update {
+                it.copy(
+                    firmwareState = it.firmwareState.copy(
+                        bundledLicenseText = licenseText,
+                        statusNote = "Firmware load failed: ${err.message}",
+                    ),
+                )
+            }
             appendLog(
                 LogLevel.WARN,
-                "Cached firmware file invalid",
+                "Bundled/cached firmware load failed",
                 err.message,
             )
         }
@@ -914,20 +1100,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val url = _uiState.value.firmwareState.downloadUrl.trim()
         if (_uiState.value.firmwareState.isDownloading) return
 
-        // Keep downloaded firmware in app private storage and only download again if missing
         val existing = Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()
         if (existing != null) {
             _uiState.update {
                 it.copy(
                     firmwareState = it.firmwareState.copy(
                         cachedFirmware = existing,
-                        statusNote = "Kept existing file (${existing.image.totalSize} B) in app storage",
+                        isBundled = false,
+                        statusNote = "Kept existing override (${existing.image.totalSize} B) in app storage",
                     ),
                 )
             }
             appendLog(
                 LogLevel.INFO,
-                "Firmware file already in private storage (${existing.image.totalSize} bytes) — keeping without re-download",
+                "Firmware override already in private storage (${existing.image.totalSize} bytes) — keeping without re-download",
                 formatFirmwareSummary(existing),
             )
             return
@@ -941,7 +1127,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 ),
             )
         }
-        appendLog(LogLevel.STEP, "Firmware missing in storage — downloading mt7601u.bin...", url)
+        appendLog(LogLevel.STEP, "Downloading custom mt7601u.bin override...", url)
 
         viewModelScope.launch {
             val result = Mt7601uFirmwareStorage.downloadFirmware(appContext, url)
@@ -951,7 +1137,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         firmwareState = it.firmwareState.copy(
                             isDownloading = false,
                             cachedFirmware = cached,
-                            statusNote = "Saved ${cached.image.totalSize} B to private storage",
+                            isBundled = false,
+                            statusNote = "Saved ${cached.image.totalSize} B override to private storage",
                         ),
                     )
                 }
@@ -973,7 +1160,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 appendLog(
                     LogLevel.ERROR,
                     "Firmware download failed",
-                    "$msg\nYou can edit the URL or use Pick File as a fallback.",
+                    "$msg\nBundled APK asset mt7601u.bin remains available.",
                 )
             }
         }
@@ -981,19 +1168,26 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun deleteCachedFirmware() {
         val deleted = Mt7601uFirmwareStorage.deleteCachedFirmware(appContext)
+        val bundledFallback = Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext).getOrNull()
         _uiState.update {
             it.copy(
                 firmwareState = it.firmwareState.copy(
-                    cachedFirmware = null,
+                    cachedFirmware = bundledFallback,
+                    isBundled = bundledFallback != null,
                     firmwareRunning = null,
                     lastComReg0Value = null,
-                    statusNote = if (deleted) "Deleted cached mt7601u.bin" else "No cached file to delete",
+                    statusNote = when {
+                        deleted && bundledFallback != null -> "Removed cached override; using bundled mt7601u.bin"
+                        deleted -> "Deleted cached mt7601u.bin"
+                        bundledFallback != null -> "Using bundled mt7601u.bin (APK asset)"
+                        else -> "No cached file to delete"
+                    },
                 ),
             )
         }
         appendLog(
             LogLevel.INFO,
-            if (deleted) "Removed cached mt7601u.bin from private storage" else "No cached mt7601u.bin found",
+            if (deleted) "Removed cached mt7601u.bin override (reverted to bundled asset)" else "No cached mt7601u.bin override found",
         )
     }
 
@@ -1039,6 +1233,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     it.copy(
                         firmwareState = it.firmwareState.copy(
                             cachedFirmware = cached,
+                            isBundled = false,
                             statusNote = "Imported ${cached.image.totalSize} B to private storage",
                         ),
                     )
@@ -1080,10 +1275,21 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
         val cached = _uiState.value.firmwareState.cachedFirmware
+            ?: Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext).getOrNull()?.also { loaded ->
+                _uiState.update {
+                    it.copy(
+                        firmwareState = it.firmwareState.copy(
+                            cachedFirmware = loaded,
+                            isBundled = loaded.sourceLabel.contains("Bundled", ignoreCase = true),
+                            statusNote = "Ready: ${loaded.sourceLabel} (${loaded.image.totalSize} B)",
+                        ),
+                    )
+                }
+            }
         if (cached == null) {
             failSwitch(
-                message = "No firmware cached yet",
-                detail = "Tap Download Firmware or Pick File to load mt7601u.bin first.",
+                message = "No firmware available",
+                detail = "Bundled mt7601u.bin missing; tap Download Firmware or Pick File.",
             )
             appendStepSummary(
                 step = 3,
@@ -3607,8 +3813,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
-        if (passphrase.length !in 8..63) {
-            val msg = "Enter an 8..63 character WPA2 passphrase."
+        val isKnownOpen = currentState.selectedNetworkIsSecured == false ||
+            currentState.scannedNetworks.firstOrNull {
+                (currentState.selectedNetworkBssid != null && it.bssid == currentState.selectedNetworkBssid) ||
+                    it.ssid == trimmedTarget
+            }?.isSecured == false
+        if (!(isKnownOpen && passphrase.isEmpty()) && passphrase.length !in 8..63) {
+            val msg = "Enter an 8..63 character WPA2 passphrase (or select an Open network)."
             _uiState.update { it.copy(sessionStatusNote = msg) }
             appendLog(LogLevel.WARN, "Step 17a blocked: passphrase length invalid", msg)
             return
@@ -3708,15 +3919,21 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             val activeSsid = sSnap.ssid ?: activeSupervisorProfile?.ssid
             if (sSnap.state != SessionConnectionState.IDLE && !activeSsid.isNullOrBlank()) {
                 val vpnActive = Mt7601uVpnController.isActive() || (activeSupervisorProfile?.wantVpn == true)
+                val profile = activeSupervisorProfile
+                val isOpen = (profile?.passphraseLength() ?: 0) == 0
                 BackgroundPersistencePrefs.saveActiveSessionState(
                     context = appContext,
                     ssid = activeSsid,
                     vpnWasActive = vpnActive,
+                    isOpenNetwork = isOpen,
                 )
-                val profile = activeSupervisorProfile
                 if (profile != null) {
                     val passCopy = profile.copyPassphrase()
-                    PassphraseKeystore.saveStickyRestorePassphrase(appContext, activeSsid, passCopy)
+                    if (passCopy.isNotEmpty()) {
+                        PassphraseKeystore.saveStickyRestorePassphrase(appContext, activeSsid, passCopy)
+                    } else {
+                        PassphraseKeystore.clearStickyRestorePassphrase(appContext)
+                    }
                     passCopy.fill('\u0000')
                 }
             }
@@ -6152,12 +6369,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         val preflightCache = current.firmwareState.cachedFirmware
-            ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+            ?: Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext).getOrNull()?.also { loaded ->
                 _uiState.update {
                     it.copy(
                         firmwareState = it.firmwareState.copy(
                             cachedFirmware = loaded,
-                            statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                            isBundled = loaded.sourceLabel.contains("Bundled", ignoreCase = true),
+                            statusNote = "Ready: ${loaded.sourceLabel} (${loaded.image.totalSize} B)",
                         ),
                     )
                 }
@@ -6562,12 +6780,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
 
             val cached = _uiState.value.firmwareState.cachedFirmware
-                ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+                ?: Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext).getOrNull()?.also { loaded ->
                     _uiState.update {
                         it.copy(
                             firmwareState = it.firmwareState.copy(
                                 cachedFirmware = loaded,
-                                statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                                isBundled = loaded.sourceLabel.contains("Bundled", ignoreCase = true),
+                                statusNote = "Ready: ${loaded.sourceLabel} (${loaded.image.totalSize} B)",
                             ),
                         )
                     }
@@ -8909,16 +9128,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             emptySet()
         }
 
-        if (!isSecured && passphrase.isEmpty()) {
-            val openMsg = "Open (unencrypted) networks are not supported yet — Step 17a/17b currently supports WPA2-PSK networks only."
-            appendLog(LogLevel.WARN, "Connect stopped: Open network selected", openMsg)
-            reportQuickConnectFailure(openMsg)
-            return
-        }
-
+        val connectPassChars = if (isSecured) passphrase.toCharArray() else CharArray(0)
         val profile = setActiveSupervisorProfile(
             ssid = targetSsid,
-            passphraseChars = passphrase.toCharArray(),
+            passphraseChars = connectPassChars,
             wantVpn = true,
         )
         manualDisconnectRequested = false
@@ -9856,12 +10069,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         val cachedFw = currentSnap.firmwareState.cachedFirmware
-            ?: Mt7601uFirmwareStorage.loadCachedFirmware(appContext)?.getOrNull()?.also { loaded ->
+            ?: Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext).getOrNull()?.also { loaded ->
                 _uiState.update {
                     it.copy(
                         firmwareState = it.firmwareState.copy(
                             cachedFirmware = loaded,
-                            statusNote = "Reusing cached mt7601u.bin (${loaded.image.totalSize} B)",
+                            isBundled = loaded.sourceLabel.contains("Bundled", ignoreCase = true),
+                            statusNote = "Ready: ${loaded.sourceLabel} (${loaded.image.totalSize} B)",
                         ),
                     )
                 }

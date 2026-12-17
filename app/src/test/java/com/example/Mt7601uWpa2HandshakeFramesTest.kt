@@ -256,6 +256,35 @@ class Mt7601uWpa2HandshakeFramesTest {
     }
 
     @Test
+    fun `buildWpa2AssocRequestMpdu with rsnIe null builds Open Wi-Fi Assoc Req without Privacy or Tag 48 while keeping HT Caps`() {
+        val htCapIe = Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz()
+        val mpdu = Mt7601uWpa2Frames.buildWpa2AssocRequestMpdu(
+            apBssid = apBssid,
+            chipMac = staMac,
+            apCapInfo = 0x0421,
+            ssidRawBytes = "FreeCafe".toByteArray(Charsets.UTF_8),
+            supportedRates = byteArrayOf(0x82.toByte(), 0x84.toByte(), 0x8B.toByte(), 0x96.toByte()),
+            rsnIe = null,
+            htCapabilitiesIe = htCapIe,
+        )
+        val cap = Mt7601uProtocol.decodeLe16(mpdu, 24)
+        assertTrue((cap and Mt7601uMgmtFrames.WLAN_CAPABILITY_ESS) != 0)
+        assertEquals(0, cap and Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY)
+
+        val tags = mutableListOf<Int>()
+        var pos = 28
+        while (pos + 2 <= mpdu.size) {
+            val tag = mpdu[pos].toInt() and 0xFF
+            val len = mpdu[pos + 1].toInt() and 0xFF
+            tags += tag
+            pos += 2 + len
+        }
+        assertEquals(mpdu.size, pos)
+        assertFalse("RSN IE (48) must be omitted for Open Wi-Fi", tags.contains(48))
+        assertTrue("HT Caps IE (45) should remain present", tags.contains(45))
+    }
+
+    @Test
     fun `full M1 to M2 to M3 MIC verify succeeds with QoS Data and L2PAD and rejects wrong passphrase`() {
         val passphrase = "MyRouterPassword123"
         val ssidRaw = "Tawhid ".toByteArray(Charsets.UTF_8) // trailing space preserved

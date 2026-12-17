@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -21,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Speed
@@ -50,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -413,7 +417,7 @@ private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
             }
 
             Text(
-                text = "TX Aggregation is ON by default; turn it off if the link stalls. Reconnect Step 17a / restart Step 17b VPN after changing MTU or HT mode.",
+                text = "TX Aggregation, RX Aggregation, and A-MPDU Block Ack are OFF by default for clean stability and low latency. Reconnect Step 17a / restart Step 17b VPN after changing aggregation, MTU, or HT mode.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -425,6 +429,18 @@ private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
                 checked = settings.txAggregationEnabled,
                 onCheckedChange = SpeedDebugController::setTxAggregationEnabled,
                 testTag = "toggle_tx_aggregation",
+            )
+            ToggleOptionRow(
+                label = stringResource(R.string.toggle_rx_aggregation),
+                checked = settings.rxAggregationEnabled,
+                onCheckedChange = SpeedDebugController::setRxAggregationEnabled,
+                testTag = "toggle_rx_aggregation",
+            )
+            ToggleOptionRow(
+                label = stringResource(R.string.toggle_ampdu_aggregation),
+                checked = settings.ampduAggregationEnabled,
+                onCheckedChange = SpeedDebugController::setAmpduAggregationEnabled,
+                testTag = "toggle_ampdu_aggregation",
             )
             ToggleOptionRow(
                 label = stringResource(R.string.toggle_parallel_rx_urbs),
@@ -498,6 +514,7 @@ private fun BuiltInSpeedTestCard(
     settings: SpeedDebugSettings,
     telemetry: SpeedDebugTelemetry,
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -585,6 +602,29 @@ private fun BuiltInSpeedTestCard(
                         },
                     ),
                 )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(SpeedTestRunner.FAST_COM_URL)),
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("debug_open_fast_com_button"),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.action_open_fast_com))
             }
 
             Surface(

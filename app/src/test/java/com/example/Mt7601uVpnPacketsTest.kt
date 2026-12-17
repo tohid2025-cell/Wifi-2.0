@@ -476,6 +476,176 @@ class Mt7601uVpnPacketsTest {
         return urb
     }
 
+    @Test
+    fun `clampTcpMssInIpv4Packet lowers MSS and preserves TCP pseudo-header checksum`() {
+        val syn = ByteArray(44)
+        syn[0] = 0x45; syn[2] = 0x00; syn[3] = 44; syn[9] = 6
+        ourIp.copyInto(syn, 12); offSubnetIp.copyInto(syn, 16)
+        // TCP header (24B): srcPort=50000, dstPort=443, dataOff=6 (24B), SYN=0x02, opt MSS(2,4)=1460
+        syn[20] = 0xC3.toByte(); syn[21] = 0x50
+        syn[22] = 0x01; syn[23] = 0xBB.toByte()
+        syn[32] = 0x60; syn[33] = 0x02
+        syn[40] = 0x02; syn[41] = 0x04; syn[42] = 0x05; syn[43] = 0xB4.toByte() // MSS = 1460
+        val initTcpCsum = tcpChecksumWithPseudo(syn, 20, 24)
+        syn[36] = ((initTcpCsum ushr 8) and 0xFF).toByte()
+        syn[37] = (initTcpCsum and 0xFF).toByte()
+
+        assertTrue(Mt7601uVpnPackets.clampTcpMssInIpv4Packet(syn, 0, syn.size, maxMss = 1360))
+        val newMss = ((syn[42].toInt() and 0xFF) shl 8) or (syn[43].toInt() and 0xFF)
+        assertEquals(1360, newMss)
+        assertEquals(0, tcpChecksumWithPseudo(syn, 20, 24))
+        // Already clamped -> no-op returns false
+        assertFalse(Mt7601uVpnPackets.clampTcpMssInIpv4Packet(syn, 0, syn.size, maxMss = 1360))
+    }
+
+    @Test
+    fun `fragmentIpv4Packet splits DF=0 packets on 8-byte boundaries and buildIcmpFragNeeded emits Type 3 Code 4`() {
+        val bigUdp = ByteArray(1460)
+        bigUdp[0] = 0x45
+        bigUdp[2] = ((1460 ushr 8) and 0xFF).toByte(); bigUdp[3] = (1460 and 0xFF).toByte()
+        bigUdp[6] = 0x00; bigUdp[7] = 0x00 // DF=0
+        bigUdp[8] = 64; bigUdp[9] = 17
+        ourIp.copyInto(bigUdp, 12); offSubnetIp.copyInto(bigUdp, 16)
+        for (i in 20 until 1460) bigUdp[i] = (i and 0xFF).toByte()
+
+        val frags = Mt7601uVpnPackets.fragmentIpv4Packet(bigUdp, 0, bigUdp.size, mtu = 1400)
+        assertEquals(2, frags.size)
+        assertTrue(frags[0].size <= 1400)
+        assertEquals(0, (frags[0].size - 20) % 8)
+        val f0FlagsFrag = ((frags[0][6].toInt() and 0xFF) shl 8) or (frags[0][7].toInt() and 0xFF)
+        assertEquals(0x2000, f0FlagsFrag and 0xE000) // MF=1, off=0
+        val f1FlagsFrag = ((frags[1][6].toInt() and 0xFF) shl 8) or (frags[1][7].toInt() and 0xFF)
+        assertEquals(0x0000, f1FlagsFrag and 0xE000) // MF=0
+        assertEquals((frags[0].size - 20) ushr 3, f1FlagsFrag and 0x1FFF)
+        assertEquals(1440, (frags[0].size - 20) + (frags[1].size - 20))
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(frags[0], 0, 20))
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(frags[1], 0, 20))
+
+        // DF=1 packet triggers empty fragment list and valid ICMP Type 3 Code 4 response
+        val dfPkt = bigUdp.copyOf().apply { this[6] = 0x40 }
+        assertTrue(Mt7601uVpnPackets.fragmentIpv4Packet(dfPkt, 0, dfPkt.size, mtu = 1400).isEmpty())
+        val icmp = Mt7601uVpnPackets.buildIcmpFragNeededPacket(dfPkt, 0, dfPkt.size, nextHopMtu = 1400)!!
+        assertEquals(3, icmp[20].toInt() and 0xFF)
+        assertEquals(4, icmp[21].toInt() and 0xFF)
+        assertEquals(1400, ((icmp[26].toInt() and 0xFF) shl 8) or (icmp[27].toInt() and 0xFF))
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(icmp, 0, 20))
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(icmp, 20, icmp.size - 20))
+    }
+
+    @Test
+    fun `parseSessionRxBuffer decodes AMSDU subframes, reassembles 802_11 frags, deduplicates retries, and supports Open Wi-Fi`() {
+        // 1) Open Wi-Fi TX helper sets FC=0x0108 (Protected=0)
+        val ipPkt1 = ByteArray(40).apply {
+            this[0] = 0x45; this[2] = 0; this[3] = 40; this[9] = 17
+            offSubnetIp.copyInto(this, 12); ourIp.copyInto(this, 16)
+        }
+        val ipPkt2 = ByteArray(44).apply {
+            this[0] = 0x45; this[2] = 0; this[3] = 44; this[9] = 6
+            offSubnetIp.copyInto(this, 12); ourIp.copyInto(this, 16)
+        }
+        val openTxMpdu = Mt7601uVpnPackets.buildProtectedIpv4DataMpdu(
+            apBssid = apBssid,
+            chipMac = chipMac,
+            dstMac = routerMac,
+            rawIpv4Packet = ipPkt1,
+            protectedBit = false,
+        )
+        assertEquals(0x0108, Mt7601uProtocol.decodeLe16(openTxMpdu, 0))
+
+        // Open Wi-Fi RX packet (Protected=0, DECRYPT=0) rejected without flag, accepted with allowUnencryptedData=true
+        val openRxMpdu = ByteArray(24 + 8 + ipPkt1.size)
+        openRxMpdu[0] = 0x08; openRxMpdu[1] = 0x02 // Data FromDS=1 Protected=0
+        chipMac.copyInto(openRxMpdu, 4); apBssid.copyInto(openRxMpdu, 10); routerMac.copyInto(openRxMpdu, 16)
+        Mt7601uDhcpFrames.LLC_SNAP_IPV4.copyInto(openRxMpdu, 24)
+        ipPkt1.copyInto(openRxMpdu, 32)
+        val openUrb = wrapRxMpdu(openRxMpdu, openRxMpdu.size, decrypt = false, pnLenWord = 0, l2Pad = false)
+        assertTrue(Mt7601uSessionFrames.parseSessionRxBuffer(openUrb, openUrb.size, chipMac, apBssid, ourIp, allowUnencryptedData = false).tunIpv4Packets.isEmpty())
+        val openRes = Mt7601uSessionFrames.parseSessionRxBuffer(openUrb, openUrb.size, chipMac, apBssid, ourIp, allowUnencryptedData = true)
+        assertEquals(1, openRes.tunIpv4Packets.size)
+        assertArrayEquals(ipPkt1, openRes.tunIpv4Packets.single().rawPacket)
+
+        // 2) Valid 2-subframe A-MSDU
+        fun buildSubframe(payload: ByteArray): ByteArray {
+            val msduLen = 8 + payload.size
+            val unpadded = 14 + msduLen
+            val padded = (unpadded + 3) and 3.inv()
+            return ByteArray(padded).apply {
+                chipMac.copyInto(this, 0)
+                routerMac.copyInto(this, 6)
+                this[12] = ((msduLen ushr 8) and 0xFF).toByte()
+                this[13] = (msduLen and 0xFF).toByte()
+                Mt7601uDhcpFrames.LLC_SNAP_IPV4.copyInto(this, 14)
+                payload.copyInto(this, 22)
+            }
+        }
+        val sf1 = buildSubframe(ipPkt1)
+        val sf2 = buildSubframe(ipPkt2)
+        val amsduMpdu = ByteArray(26 + 2 + 8 + sf1.size + sf2.size)
+        amsduMpdu[0] = 0x88.toByte(); amsduMpdu[1] = 0x42
+        chipMac.copyInto(amsduMpdu, 4); apBssid.copyInto(amsduMpdu, 10); routerMac.copyInto(amsduMpdu, 16)
+        amsduMpdu[24] = 0x80.toByte() // QoS A-MSDU present
+        sf1.copyInto(amsduMpdu, 36)
+        sf2.copyInto(amsduMpdu, 36 + sf1.size)
+        val amsduUrb = wrapRxMpdu(amsduMpdu, amsduMpdu.size - 2, decrypt = true, pnLenWord = 4, l2Pad = true).apply {
+            val rxinfo = Mt7601uProtocol.decodeLe32(this, 4) or Mt7601uSessionFrames.MT_RXINFO_AMSDU
+            writeLe32(this, 4, rxinfo)
+        }
+        val amsduRes = Mt7601uSessionFrames.parseSessionRxBuffer(amsduUrb, amsduUrb.size, chipMac, apBssid, ourIp)
+        assertEquals(1, amsduRes.amsduDecoded)
+        assertEquals(2, amsduRes.amsduSubframes)
+        assertEquals(2, amsduRes.tunIpv4Packets.size)
+
+        // 3) 802.11 Fragmentation reassembly (frag0 + frag1) + retry duplicate suppression
+        val tracker = Mt7601uSessionFrames.RxFragAndDupTracker()
+        val fullPayload = Mt7601uDhcpFrames.LLC_SNAP_IPV4 + ipPkt2
+        val half1 = fullPayload.copyOfRange(0, 24)
+        val half2 = fullPayload.copyOfRange(24, fullPayload.size)
+
+        val frag0 = ByteArray(24 + 8 + half1.size)
+        frag0[0] = 0x08; frag0[1] = 0x46 // FromDS=1, Protected=1, MoreFragments=1 (0x0400)
+        chipMac.copyInto(frag0, 4); apBssid.copyInto(frag0, 10); routerMac.copyInto(frag0, 16)
+        frag0[22] = 0x50; frag0[23] = 0x00 // seq=5, frag=0
+        half1.copyInto(frag0, 32)
+        val urbF0 = wrapRxMpdu(frag0, frag0.size, decrypt = true, pnLenWord = 4, l2Pad = false)
+        assertTrue(Mt7601uSessionFrames.parseSessionRxBuffer(urbF0, urbF0.size, chipMac, apBssid, ourIp, fragTracker = tracker).tunIpv4Packets.isEmpty())
+
+        // Retry of frag0 is dropped as duplicate
+        val frag0Retry = frag0.copyOf().apply { this[1] = (this[1].toInt() or 0x08).toByte() } // Retry=1
+        val urbF0Retry = wrapRxMpdu(frag0Retry, frag0Retry.size, decrypt = true, pnLenWord = 4, l2Pad = false)
+        val retryRes = Mt7601uSessionFrames.parseSessionRxBuffer(urbF0Retry, urbF0Retry.size, chipMac, apBssid, ourIp, fragTracker = tracker)
+        assertEquals(1, retryRes.dupDrops)
+
+        // frag1 completes reassembly
+        val frag1 = ByteArray(24 + 8 + half2.size)
+        frag1[0] = 0x08; frag1[1] = 0x42 // MoreFragments=0
+        chipMac.copyInto(frag1, 4); apBssid.copyInto(frag1, 10); routerMac.copyInto(frag1, 16)
+        frag1[22] = 0x51; frag1[23] = 0x00 // seq=5, frag=1
+        half2.copyInto(frag1, 32)
+        val urbF1 = wrapRxMpdu(frag1, frag1.size, decrypt = true, pnLenWord = 4, l2Pad = false)
+        val reasmRes = Mt7601uSessionFrames.parseSessionRxBuffer(urbF1, urbF1.size, chipMac, apBssid, ourIp, fragTracker = tracker)
+        assertEquals(1, reasmRes.fragReassembled)
+        assertEquals(1, reasmRes.tunIpv4Packets.size)
+        assertArrayEquals(ipPkt2, reasmRes.tunIpv4Packets.single().rawPacket)
+    }
+
+    private fun tcpChecksumWithPseudo(ip: ByteArray, tcpOff: Int, tcpLen: Int): Int {
+        var sum = 0
+        for (i in 12 until 20 step 2) {
+            sum += ((ip[i].toInt() and 0xFF) shl 8) or (ip[i + 1].toInt() and 0xFF)
+        }
+        sum += 6 // TCP proto
+        sum += tcpLen
+        var i = tcpOff
+        val end = tcpOff + tcpLen
+        while (i + 1 < end) {
+            sum += ((ip[i].toInt() and 0xFF) shl 8) or (ip[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) sum += (ip[i].toInt() and 0xFF) shl 8
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv() and 0xFFFF
+    }
+
     private fun writeLe32(buf: ByteArray, off: Int, v: Int) {
         buf[off] = (v and 0xFF).toByte()
         buf[off + 1] = ((v ushr 8) and 0xFF).toByte()

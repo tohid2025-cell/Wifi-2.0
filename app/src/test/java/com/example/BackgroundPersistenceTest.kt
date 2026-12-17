@@ -100,4 +100,46 @@ class BackgroundPersistenceTest {
         assertTrue(text.contains("Link 65M (HT MCS 7)"))
         assertTrue(text.contains("TX 12.4 / RX 28.9 Mbps"))
     }
+
+    @Test
+    fun stickyRestoreAllowsOpenNetworkWithZeroPassphrase() {
+        val openRecord = BackgroundPersistencePolicy.ActiveSessionRecord(
+            ssid = "Airport_Free_WiFi",
+            vpnWasActive = true,
+            pendingRestore = true,
+            isOpenNetwork = true,
+        )
+        assertTrue(
+            BackgroundPersistencePolicy.canAttemptStickyRestore(
+                keepRunningInBackground = true,
+                record = openRecord,
+                hasUsbHardwareAttached = true,
+                passphraseLength = 0,
+            ),
+        )
+        assertTrue(
+            BackgroundPersistencePolicy.canAttemptStickyRestore(
+                keepRunningInBackground = true,
+                record = openRecord,
+                hasUsbHardwareAttached = true,
+                passphraseLength = null,
+            ),
+        )
+        assertFalse(
+            BackgroundPersistencePolicy.canAttemptStickyRestore(
+                keepRunningInBackground = true,
+                record = openRecord,
+                hasUsbHardwareAttached = true,
+                passphraseLength = 8,
+            ),
+        )
+        assertFalse(
+            BackgroundPersistencePolicy.canAttemptStickyRestore(
+                keepRunningInBackground = true,
+                record = openRecord.copy(isOpenNetwork = false),
+                hasUsbHardwareAttached = true,
+                passphraseLength = 0,
+            ),
+        )
+    }
 }

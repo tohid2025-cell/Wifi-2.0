@@ -37,6 +37,7 @@ object Mt7601uActiveScanner {
     const val MT_EP_OUT_INBAND_CMD = Mt7601uMcuTester.MT_EP_OUT_INBAND_CMD_ADDR // 0x08
     const val MT_EP_IN_CMD_RESP = Mt7601uMcuTester.MT_EP_IN_CMD_RESP_ADDR       // 0x85
     const val MT_EP_OUT_MAX = 6                                                  // __MT_EP_OUT_MAX
+    const val MT_EP_OUT_AC_BE_IDX = 2                                            // MT_EP_OUT_AC_BE = 2 (q2ep(q2hwq(2)))
     const val MT_EP_OUT_AC_VO_IDX = 4                                            // MT_EP_OUT_AC_VO = 4 (q2ep(q2hwq(0)))
 
     // DMA TXINFO & TXWI constants (dma.h / dma.c / mac.h / tx.c)
@@ -120,7 +121,7 @@ object Mt7601uActiveScanner {
     const val CHANNEL_DWELL_MS = 140L
     const val EP84_READ_TIMEOUT_MS = 60
     const val TX_BULK_TIMEOUT_MS = 500
-    const val MAX_STEP13_BUDGET_MS = 8500L
+    const val MAX_STEP13_BUDGET_MS = 22_000L
     const val MCU_DRAIN_TIMEOUT_MS = 10
     const val MAX_EP_DRAIN_READS = 16
 

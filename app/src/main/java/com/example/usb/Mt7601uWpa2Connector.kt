@@ -103,7 +103,7 @@ object Mt7601uWpa2Connector {
     const val MAX_M2_TRIES = 3
     const val MAX_M4_TRIES = 2
     const val MAX_ARP_TRIES = 3
-    const val MAX_STEP15C_BUDGET_MS = 18_000L
+    const val MAX_STEP15C_BUDGET_MS = 24_000L
     const val MAX_STORED_RX_FLAG_LOGS = 40
 
     const val REPLUG_AND_RELOAD_MESSAGE =

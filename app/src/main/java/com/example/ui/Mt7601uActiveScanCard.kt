@@ -107,7 +107,7 @@ fun Mt7601uActiveScanCard(
             }
 
             Text(
-                text = "Sends 1 wildcard Probe Request per channel (1, 6, 11; 3 frames hard cap) at EEPROM TX power via out_eps[4], listens ~300 ms/ch for Probe Responses (DA == chip MAC, no assoc), and restores MAC_SYS_CTRL=0 & chip off in finally.",
+                text = "Sends 1 wildcard Probe Request per channel (1..13; 13 frames hard cap) at EEPROM TX power via out_eps[4], listens ~140 ms/ch for Probe Responses (DA == chip MAC, no assoc), and restores MAC_SYS_CTRL=0 & chip off in finally.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

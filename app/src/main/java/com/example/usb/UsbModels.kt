@@ -114,6 +114,8 @@ data class FirmwareUiState(
     val isDownloading: Boolean = false,
     val isUploading: Boolean = false,
     val cachedFirmware: CachedFirmwareState? = null,
+    val bundledLicenseText: String = "",
+    val isBundled: Boolean = false,
     val firmwareRunning: Boolean? = null,
     val lastComReg0Value: Int? = null,
     val chunkPayloadBytes: Int = FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES,
@@ -988,7 +990,7 @@ data class ScannedWifiNetwork(
 
 sealed interface QuickConnectStatus {
     data object Idle : QuickConnectStatus
-    data class Scanning(val detail: String = "Scanning Wi-Fi channels 1, 6, 11...") : QuickConnectStatus
+    data class Scanning(val detail: String = "Scanning Wi-Fi channels 1..13...") : QuickConnectStatus
     data class Connecting(val detail: String) : QuickConnectStatus
     data class Connected(
         val ssid: String,
@@ -1001,7 +1003,28 @@ sealed interface QuickConnectStatus {
     data class Failed(val reason: String) : QuickConnectStatus
 }
 
+enum class StartupStepStatus {
+    PENDING,
+    RUNNING,
+    DONE,
+    ERROR,
+}
+
+data class StartupInitStep(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val status: StartupStepStatus = StartupStepStatus.PENDING,
+)
+
+data class StartupInitState(
+    val steps: List<StartupInitStep> = emptyList(),
+    val completed: Boolean = false,
+    val hasError: Boolean = false,
+)
+
 data class UsbSwitcherUiState(
+    val startupInitState: StartupInitState = StartupInitState(),
     val isUsbHostSupported: Boolean = true,
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
     val targetMassStorageDevice: UsbDeviceSummary? = null,

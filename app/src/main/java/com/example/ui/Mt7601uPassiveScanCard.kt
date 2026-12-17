@@ -107,7 +107,7 @@ fun Mt7601uPassiveScanCard(
             }
 
             Text(
-                text = "Listen-only passive beacon scan on channels 1, 6, 11 (~300 ms each, <5s total). Pauses MAC_SYS_CTRL=0 & drains EP 0x84/0x85 before each channel switch, enables RX ONLY (0x00000008), and restores MAC_SYS_CTRL=0 & chip off in finally.",
+                text = "Listen-only passive beacon scan on channels 1..13 (~260 ms each). Pauses MAC_SYS_CTRL=0 & drains EP 0x84/0x85 before each channel switch, enables RX ONLY (0x00000008), and restores MAC_SYS_CTRL=0 & chip off in finally.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

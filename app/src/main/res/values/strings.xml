@@ -81,6 +81,7 @@
     <string name="toggle_mtu_1500">TUN MTU 1500 (OFF = 1400)</string>
     <string name="toggle_ht_rates">HT Rates (802.11n MCS 0–7, 20 MHz + OFDM fallback)</string>
     <string name="toggle_tx_aggregation">TX Aggregation (8–16 KB multi-frame bursts)</string>
+    <string name="toggle_ampdu_aggregation">802.11n A-MPDU / Block Ack (HT aggregation)</string>
     <string name="label_speed_test_url">Speed Test Target URL</string>
     <string name="action_start_speed_test">Start Speed Test</string>
     <string name="action_stop_speed_test">Stop Speed Test</string>
@@ -109,5 +110,13 @@
     <string name="badge_blocked">Blocked</string>
     <string name="badge_self_app">This app</string>
     <string name="empty_apps_traffic_title">No app traffic yet</string>
+    <string name="toggle_rx_aggregation">RX Aggregation (USB DMA bulk RX bursts)</string>
+    <string name="action_open_fast_com">Open fast.com</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_advanced">Advanced</string>
+    <string name="title_startup_init">Initializing USB Switcher</string>
+    <string name="action_retry_step">Retry</string>
+    <string name="action_continue_home">Open Home</string>
+    <string name="title_bundled_firmware_license">Bundled Firmware &amp; License</string>
     <string name="empty_apps_traffic_body">Connect Wi-Fi &amp; VPN to monitor live per-app upload/download speeds, top domains, and block specific apps from sending or receiving packets.</string>
 </resources>

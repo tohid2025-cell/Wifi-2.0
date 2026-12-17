@@ -353,7 +353,15 @@ fun Mt7601uQuickConnectCard(
                     autoCorrectEnabled = false,
                 ),
                 label = { Text(stringResource(R.string.label_wpa2_passphrase)) },
-                placeholder = { Text("Enter 8..63 char password (auto-fills if saved)") },
+                placeholder = {
+                    Text(
+                        if (state.selectedNetworkIsSecured == false) {
+                            "Open network — no password required"
+                        } else {
+                            "Enter 8..63 char password (auto-fills if saved)"
+                        },
+                    )
+                },
                 trailingIcon = {
                     IconButton(onClick = { showInlinePassword = !showInlinePassword }) {
                         Icon(
@@ -634,9 +642,9 @@ private fun ScannedNetworkRow(
                         )
                     }
                     Text(
-                        text = "${network.rssiDbm} dBm · ${if (network.isSecured) "Secured" else "Open"}",
+                        text = "${network.rssiDbm} dBm · ${if (network.isSecured) "Secured" else "Open · Tap to connect"}",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (network.isSecured) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
                     )
                 }
             }

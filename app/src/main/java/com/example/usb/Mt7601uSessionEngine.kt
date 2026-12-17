@@ -68,9 +68,12 @@ class Mt7601uSessionEngine(
         const val BEACON_LOSS_TIMEOUT_MS = 10_000L
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
-        const val TX_QUEUE_CAPACITY = 512
-        const val TX_URB_IN_FLIGHT_COUNT = 8
-        const val TX_URB_BUFFER_BYTES = Mt7601uSessionFrames.DEFAULT_TX_AGGR_MAX_BYTES
+        const val TX_QUEUE_CAPACITY = 64
+        const val TX_URGENT_QUEUE_CAPACITY = 96
+        const val TX_URB_IN_FLIGHT_COUNT = 4
+        const val TX_VO_URB_IN_FLIGHT_COUNT = 2
+        const val TX_URB_BUFFER_BYTES = 16384
+        const val TX_VO_URB_BUFFER_BYTES = 4096
         const val PING_COUNT_17A = 10
         const val PING_PAYLOAD_BYTES_17A = 1000
         const val PING_WAIT_MS = 1200L
@@ -106,6 +109,8 @@ class Mt7601uSessionEngine(
         val apBssidBytes: ByteArray,
         val chipMacBytes: ByteArray,
         val connected: Boolean,
+        val isOpenNetwork: Boolean = false,
+        val useAmpduQos: Boolean = false,
     )
 
     data class VpnSessionTelemetry(
@@ -155,6 +160,7 @@ class Mt7601uSessionEngine(
         var wcid126Attr: Int? = null,
         var skeyMode0: Int? = null,
         var agcSave: Int? = null,
+        var maxLenCfg: Int? = null,
     )
 
     private val trimmedSsid = targetSsid.trim()
@@ -192,6 +198,7 @@ class Mt7601uSessionEngine(
     private lateinit var epCmdIn: UsbEndpoint
     private lateinit var epCmdOut: UsbEndpoint
     private lateinit var epTxMgmt: UsbEndpoint
+    private var epTxData: UsbEndpoint? = null
     private lateinit var rxBuffer: ByteArray
     private lateinit var eeCalParams: Mt7601uCalEepromParams
     private lateinit var txPowerCfg: Mt7601uActiveScanner.ComputedTxPowerConfig
@@ -207,6 +214,17 @@ class Mt7601uSessionEngine(
     private var assocStatusText: String? = null
     @Volatile
     private var htRatesEnabledRuntime: Boolean? = null
+    @Volatile
+    private var ampduTxActive = false
+    @Volatile
+    private var ampduTxWindow = 0
+    @Volatile
+    private var ampduRxActive = false
+    @Volatile
+    private var wcid1BaMask = 0
+    @Volatile
+    private var addbaReqSent = false
+    private val addbaDialogCounter = AtomicInteger(1)
     private val installedGtkKeyIds = linkedSetOf<Int>()
     @Volatile
     private var currentPtk: Wpa2Ptk? = null
@@ -246,6 +264,8 @@ class Mt7601uSessionEngine(
 
     // Session runtime state & counters
     private var associated = false
+    @Volatile
+    private var isOpenSession = false
     private var ptkInstalled = false
     private var gtkInstalled = false
     private var keysWiped = false
@@ -316,6 +336,7 @@ class Mt7601uSessionEngine(
     private data class TxUrbSlot(
         val request: UsbRequest,
         val buffer: ByteBuffer,
+        val isUrgentPipe: Boolean = false,
         @Volatile var submittedAtNs: Long = 0L,
         @Volatile var expectedBytes: Int = 0,
         @Volatile var packetCount: Int = 1,
@@ -345,18 +366,39 @@ class Mt7601uSessionEngine(
     @Volatile
     private var activeRxFreePool: ArrayBlockingQueue<ByteBuffer>? = null
     private val rxAsyncQueue = Channel<Mt7601uSessionFrames.SessionRxEvent>(capacity = 64)
+    private val rxFragTracker = Mt7601uSessionFrames.RxFragAndDupTracker()
 
     private val txPipelineLock = Any()
     @Volatile
     private var dataTxRunning = false
     private var dataTxThread: Thread? = null
+    private var voTxThread: Thread? = null
+    private var statScheduler: java.util.concurrent.ScheduledExecutorService? = null
+    private val txStatsDirty = AtomicBoolean(false)
     private val txActiveUrbs = mutableListOf<TxUrbSlot>()
     private val freeTxUrbs = ArrayBlockingQueue<TxUrbSlot>(TX_URB_IN_FLIGHT_COUNT)
+    private val freeVoTxUrbs = ArrayBlockingQueue<TxUrbSlot>(TX_VO_URB_IN_FLIGHT_COUNT)
     private val inFlightTxUrbs = AtomicInteger(0)
     private val lastTxCompletedNs = AtomicLong(0L)
+    private val urgentTxQueue = Mt7601uVpnPackets.PrioritizedTxQueue<TxQueueItem>(
+        capacity = TX_URGENT_QUEUE_CAPACITY,
+        onEvict = { evicted -> evicted.ackDeferred?.complete(false) },
+        isProtected = { item ->
+            item.ackDeferred != null ||
+                item.priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
+                isPacketDnsOrControl(item.pkt)
+        },
+        criticalOverflowSlack = 128,
+    )
     private val dataTxQueue = Mt7601uVpnPackets.PrioritizedTxQueue<TxQueueItem>(
         capacity = TX_QUEUE_CAPACITY,
         onEvict = { evicted -> evicted.ackDeferred?.complete(false) },
+        isProtected = { item ->
+            item.ackDeferred != null ||
+                item.priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
+                isPacketDnsOrControl(item.pkt)
+        },
+        criticalOverflowSlack = 128,
     )
 
     private val urbReaperLock = Any()
@@ -399,7 +441,7 @@ class Mt7601uSessionEngine(
         !disconnectRequested.get() &&
             !deviceDetached &&
             associated &&
-            ptkInstalled &&
+            (isOpenSession || ptkInstalled) &&
             rxLoopRunning &&
             pendingDeauthReason == null &&
             currentAp != null &&
@@ -424,6 +466,10 @@ class Mt7601uSessionEngine(
             apBssidBytes = ap.bssidBytes.copyOf(),
             chipMacBytes = txPowerCfg.chipMac.copyOf(),
             connected = isDataPathReady(),
+            isOpenNetwork = isOpenSession,
+            useAmpduQos = ampduTxActive &&
+                SpeedDebugController.currentSettings().ampduAggregationEnabled &&
+                rateController.isUsingHt(),
         )
     }
 
@@ -440,17 +486,42 @@ class Mt7601uSessionEngine(
         sessionUptimeSec = computeUptimeSeconds(),
     )
 
+    private fun buildTxPacketParams(mpdu: ByteArray): Triple<Int, Int, Int> {
+        val isQosData = mpdu.size >= 26 && (mpdu[0].toInt() and 0x8C) == 0x88
+        val hdrLen = if (isQosData) 26 else 24
+        val ampduOn = isQosData &&
+            ampduTxActive &&
+            SpeedDebugController.currentSettings().ampduAggregationEnabled &&
+            rateController.isUsingHt()
+        val flags = if (ampduOn) {
+            Mt7601uSessionFrames.MT_TXWI_FLAGS_AMPDU or
+                (4 shl Mt7601uSessionFrames.MT_TXWI_FLAGS_MPDU_DENSITY_SHIFT)
+        } else {
+            0
+        }
+        val baWin = if (ampduOn) ampduTxWindow.coerceIn(1, 32) else 0
+        val ackCtl = Mt7601uActiveScanner.MT_TXWI_ACK_CTL_REQ or
+            Mt7601uActiveScanner.MT_TXWI_ACK_CTL_NSEQ or
+            ((baWin shl Mt7601uSessionFrames.MT_TXWI_ACK_CTL_BA_WINDOW_SHIFT) and 0x00FC)
+        return Triple(hdrLen, ackCtl, flags)
+    }
+
     fun transmitProtectedVpnMpdu(mpdu: ByteArray): Boolean {
         if (!isDataPathReady()) return false
         val priority = Mt7601uVpnPackets.classifyProtectedMpduPriority(mpdu)
         val rc = rateController.currentRateCtl()
         val pid = rateController.currentPktId()
         lastTxRateCtl.set(rc)
+        val (hdrLen, ackCtl, flags) = buildTxPacketParams(mpdu)
         val pkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
             mpdu = mpdu,
+            hdrLen = hdrLen,
             wcid = Mt7601uWpa2Connector.STA_WCID,
             pktId = pid,
             rateCtl = rc,
+            ackCtl = ackCtl,
+            wiv = isOpenSession,
+            flags = flags,
         )
         return enqueueDataTxPacket(pkt = pkt, priority = priority, ackDeferred = null)
     }
@@ -464,6 +535,7 @@ class Mt7601uSessionEngine(
             chipMac = txPowerCfg.chipMac,
             targetIpBytes = targetIpBytes,
             clientIpBytes = ourIp,
+            protectedBit = !isOpenSession,
         )
         return transmitProtectedVpnMpdu(arpMpdu)
     }
@@ -498,6 +570,7 @@ class Mt7601uSessionEngine(
                     id = pingId,
                     seq = seq,
                     payloadLen = 56,
+                    protectedBit = !isOpenSession,
                 )
                 val t0 = System.nanoTime()
                 val txOk = submitProtectedTx(mpdu)
@@ -545,6 +618,7 @@ class Mt7601uSessionEngine(
                 srcPort = srcPort,
                 txId = txId,
                 qname = domain,
+                protectedBit = !isOpenSession,
             )
             var reply: Mt7601uSessionFrames.DnsReplyMatch? = null
             for (attempt in 1..2) {
@@ -567,7 +641,10 @@ class Mt7601uSessionEngine(
     }
 
     fun requestDisconnect(reason: String, detached: Boolean = false) {
-        if (detached) deviceDetached = true
+        if (detached) {
+            deviceDetached = true
+            SpeedDebugController.recordUsbUnexpectedReset()
+        }
         if (disconnectRequested.compareAndSet(false, true)) {
             disconnectReason = reason
         }
@@ -644,8 +721,8 @@ class Mt7601uSessionEngine(
 
     private fun openAndPrepareUsb() {
         val passLen = passphraseBuf.size
-        if (passLen !in 8..63) {
-            throw SessionFailException("PASSPHRASE", "Passphrase must be 8..63 chars (got $passLen)")
+        if (passLen != 0 && passLen !in 8..63) {
+            throw SessionFailException("PASSPHRASE", "Passphrase must be empty (Open Wi-Fi) or 8..63 chars (got $passLen)")
         }
         if (trimmedSsid.isEmpty()) {
             throw SessionFailException("TARGET_SSID", "Target SSID is empty")
@@ -658,6 +735,7 @@ class Mt7601uSessionEngine(
         val cmdIn = findCmdRespInEndpoint(intf0)
         val outs = Mt7601uActiveScanner.resolveBulkOutEndpoints(intf0)
         val cmdOut = outs.getOrNull(0)
+        val txData = outs.getOrNull(Mt7601uActiveScanner.MT_EP_OUT_AC_BE_IDX)
         val txMgmt = outs.getOrNull(Mt7601uActiveScanner.MT_EP_OUT_AC_VO_IDX)
         if (rx == null || cmdIn == null || outs.size < 5 || cmdOut == null || txMgmt == null) {
             throw SessionFailException("ENDPOINTS", "Missing required MT7601U USB endpoints")
@@ -666,6 +744,11 @@ class Mt7601uSessionEngine(
         epCmdIn = cmdIn
         epCmdOut = cmdOut
         epTxMgmt = txMgmt
+        epTxData = txData ?: txMgmt
+        SpeedDebugController.updateUsbEndpointMode(
+            rxMaxPacketSize = rx.maxPacketSize,
+            txMaxPacketSize = (txData ?: txMgmt).maxPacketSize,
+        )
 
         publishSnapshot(SessionConnectionState.CONNECTING, "Opening USB & checking firmware...")
         val conn = manager.openDevice(device)
@@ -679,6 +762,7 @@ class Mt7601uSessionEngine(
 
         val comReg0 = readReg(conn, Mt7601uProtocol.MT_MCU_COM_REG0)
         if (comReg0 != 1) {
+            SpeedDebugController.recordUsbUnexpectedReset()
             throw SessionFailException("COM_REG0", "Firmware not running (COM_REG0=${Mt7601uProtocol.formatU32Hex(comReg0)}). Run Step 3 first.")
         }
         val bbpR0 = readBbpSerial(conn, 0)
@@ -734,6 +818,7 @@ class Mt7601uSessionEngine(
         savedRegs.wcid126Attr = readReg(conn, Mt7601uWpa2Connector.wcidAttrAddr(Mt7601uWpa2Connector.GROUP_WCID_0))
         savedRegs.skeyMode0 = readReg(conn, Mt7601uWpa2Connector.skeyModeAddr(Mt7601uWpa2Connector.VIF_IDX_0))
         savedRegs.agcSave = readBbpSerial(conn, 66)
+        savedRegs.maxLenCfg = readReg(conn, Mt7601uMacInitializer.MT_MAX_LEN_CFG)
     }
 
     private suspend fun runSessionLifecycleLoop() {
@@ -776,12 +861,26 @@ class Mt7601uSessionEngine(
         pendingDeauthReason = null
         val (ap, staRsnIe) = discoverTargetAp()
         currentAp = ap
+        val isOpen = staRsnIe == null
+        isOpenSession = isOpen
 
         configureStationHardware(ap)
         performOpenAuthSync(ap)
         performRsnAssocWithOfdmSync(ap, staRsnIe)
-        val ptk = performFourWayHandshakeAndInstallKeys(ap, staRsnIe)
-        currentPtk = ptk
+        if (!isOpen && staRsnIe != null) {
+            val ptk = performFourWayHandshakeAndInstallKeys(ap, staRsnIe)
+            currentPtk = ptk
+        } else {
+            currentPtk = null
+            ptkInstalled = false
+            gtkInstalled = false
+            emitBoth(
+                LogLevel.INFO,
+                "Step 17a: Open Wi-Fi associated (\"${ap.ssid}\" ch=${ap.channel}) — skipping WPA2 handshake, requesting DHCP",
+                null,
+            )
+            publishSnapshot(SessionConnectionState.CONNECTING, "Associated (Open Wi-Fi) -> DHCP...")
+        }
 
         startRxThread()
 
@@ -816,6 +915,7 @@ class Mt7601uSessionEngine(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val workerJob = scope.launch { processRxAsyncEvents() }
         try {
+            sendAddbaRequestIfNeeded()
             if (!initialProbesRan) {
                 initialProbesRan = true
                 runInitialValidationProbes()
@@ -893,9 +993,119 @@ class Mt7601uSessionEngine(
                     runCatching { handleIncomingArpRequest(ev.req) }
                         .onFailure { emitBoth(LogLevel.WARN, "ARP reply TX error: ${it.message}", null) }
                 }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaRequest -> {
+                    runCatching { handleIncomingAddbaRequest(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "ADDBA Req handle error: ${it.message}", null) }
+                }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaResponse -> {
+                    runCatching { handleIncomingAddbaResponse(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "ADDBA Resp handle error: ${it.message}", null) }
+                }
+                is Mt7601uSessionFrames.SessionRxEvent.Delba -> {
+                    runCatching { handleIncomingDelba(ev.info) }
+                        .onFailure { fullLog(LogLevel.WARN, "DELBA handle error: ${it.message}", null) }
+                }
                 else -> Unit
             }
         }
+    }
+
+    private fun sendAddbaRequestIfNeeded() {
+        val ap = currentAp ?: return
+        val s = SpeedDebugController.currentSettings()
+        if (addbaReqSent || !s.ampduAggregationEnabled || !s.htRatesEnabled || !ap.apSupportsHt || !rateController.isUsingHt()) {
+            return
+        }
+        addbaReqSent = true
+        val dialog = addbaDialogCounter.getAndIncrement() and 0xFF
+        val mpdu = Mt7601uSessionFrames.buildAddbaRequestMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            dialogToken = dialog,
+            tid = 0,
+            bufSize = 16,
+            amsduSupported = true,
+            startSeqNum = 0,
+        )
+        val pkt = Mt7601uMgmtFrames.buildTxPacketWithAck(
+            mpdu = mpdu,
+            wcid = Mt7601uWpa2Connector.STA_WCID,
+            pktId = nextPktId(),
+        )
+        if (sendBulkTxAndUpdateRate(pkt, priority = Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)) {
+            fullLog(LogLevel.INFO, "Step 17a: Sent ADDBA Request (TID=0, win=16)", null)
+        }
+    }
+
+    private fun handleIncomingAddbaRequest(info: Mt7601uSessionFrames.AddbaRequestInfo) {
+        val ap = currentAp ?: return
+        val s = SpeedDebugController.currentSettings()
+        val accept = s.ampduAggregationEnabled && rateController.isUsingHt() && info.tid in 0..7
+        if (accept) {
+            val newMask = wcid1BaMask or (1 shl (16 + info.tid))
+            synchronized(ctrlLock) {
+                val baseDw1 = Mt7601uMgmtFrames.macBytesToBssidDw1(ap.bssidBytes) and 0xFFFF
+                writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_WCID_1_ADDR_DW1, baseDw1 or newMask)
+            }
+            wcid1BaMask = newMask
+            ampduRxActive = true
+        }
+        val respMpdu = Mt7601uSessionFrames.buildAddbaResponseMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            dialogToken = info.dialogToken,
+            statusCode = if (accept) 0 else 37,
+            tid = info.tid,
+            bufSize = if (accept) info.bufSize.coerceIn(1, 64) else 0,
+            amsduSupported = info.amsduSupported,
+        )
+        val pkt = Mt7601uMgmtFrames.buildTxPacketWithAck(
+            mpdu = respMpdu,
+            wcid = Mt7601uWpa2Connector.STA_WCID,
+            pktId = nextPktId(),
+        )
+        sendBulkTxAndUpdateRate(pkt, priority = Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+        fullLog(
+            LogLevel.INFO,
+            "Step 17a: AP ADDBA Req TID=${info.tid} buf=${info.bufSize} -> ${if (accept) "ACCEPTED" else "DECLINED"}",
+            null,
+        )
+    }
+
+    private fun handleIncomingAddbaResponse(info: Mt7601uSessionFrames.AddbaResponseInfo) {
+        if (info.tid != 0) return
+        val s = SpeedDebugController.currentSettings()
+        if (info.statusCode == 0 && s.ampduAggregationEnabled && rateController.isUsingHt()) {
+            ampduTxActive = true
+            ampduTxWindow = info.bufSize.coerceIn(1, 32)
+            fullLog(LogLevel.SUCCESS, "Step 17a: TX A-MPDU Block Ack active (TID=0, win=$ampduTxWindow)", null)
+        } else {
+            ampduTxActive = false
+            ampduTxWindow = 0
+            fullLog(LogLevel.INFO, "Step 17a: AP ADDBA Resp status=${info.statusCode} (A-MPDU TX off)", null)
+        }
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+    }
+
+    private fun handleIncomingDelba(info: Mt7601uSessionFrames.DelbaInfo) {
+        val ap = currentAp ?: return
+        if (info.isInitiator) {
+            if (info.tid in 0..7) {
+                val newMask = wcid1BaMask and (1 shl (16 + info.tid)).inv()
+                synchronized(ctrlLock) {
+                    val baseDw1 = Mt7601uMgmtFrames.macBytesToBssidDw1(ap.bssidBytes) and 0xFFFF
+                    writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_WCID_1_ADDR_DW1, baseDw1 or newMask)
+                }
+                wcid1BaMask = newMask
+                ampduRxActive = newMask != 0
+            }
+        } else if (info.tid == 0) {
+            ampduTxActive = false
+            ampduTxWindow = 0
+        }
+        SpeedDebugController.updateAmpduStatus(ampduTxActive, ampduTxWindow, ampduRxActive)
+        fullLog(LogLevel.INFO, "Step 17a: DELBA TID=${info.tid} init=${info.isInitiator} reason=${info.reasonCode}", null)
     }
 
     private suspend fun runInitialValidationProbes() {
@@ -955,6 +1165,7 @@ class Mt7601uSessionEngine(
                 id = icmpId,
                 seq = curSeq,
                 payloadLen = PING_PAYLOAD_BYTES_17A,
+                protectedBit = !isOpenSession,
             )
             val t0 = System.nanoTime()
             val txOk = submitProtectedTx(mpdu)
@@ -1011,6 +1222,7 @@ class Mt7601uSessionEngine(
             srcPort = srcPort,
             txId = txId,
             qname = dnsQueryDomain,
+            protectedBit = !isOpenSession,
         )
 
         var reply: Mt7601uSessionFrames.DnsReplyMatch? = null
@@ -1048,7 +1260,12 @@ class Mt7601uSessionEngine(
     private suspend fun acquireDhcpLease(): Boolean {
         val ap = currentAp ?: return false
         currentXid = rng.nextInt()
-        val discoverMpdu = Mt7601uDhcpFrames.buildProtectedDhcpDiscoverMpdu(ap.bssidBytes, txPowerCfg.chipMac, currentXid)
+        val discoverMpdu = Mt7601uDhcpFrames.buildProtectedDhcpDiscoverMpdu(
+            apBssid = ap.bssidBytes,
+            chipMac = txPowerCfg.chipMac,
+            xid = currentXid,
+            protectedBit = !isOpenSession,
+        )
         var offer: Mt7601uDhcpFrames.DhcpOfferMatch? = null
 
         for (tryIdx in 1..Mt7601uDhcpPingClient.MAX_DISCOVER_TRIES) {
@@ -1071,6 +1288,7 @@ class Mt7601uSessionEngine(
             xid = currentXid,
             offeredIpBytes = offeredIpBytes,
             serverIdBytes = offerServerBytes,
+            protectedBit = !isOpenSession,
         )
 
         var ack: Mt7601uSessionFrames.SessionDhcpReply? = null
@@ -1108,6 +1326,7 @@ class Mt7601uSessionEngine(
             serverIpBytes = serverIdBytes,
             clientIpBytes = ipBytes,
             xid = renewXid,
+            protectedBit = !isOpenSession,
         )
 
         for (tryIdx in 1..3) {
@@ -1171,6 +1390,7 @@ class Mt7601uSessionEngine(
             chipMac = txPowerCfg.chipMac,
             targetIpBytes = targetIpBytes,
             clientIpBytes = srcIpBytes,
+            protectedBit = !isOpenSession,
         )
         for (tryIdx in 1..maxTries) {
             if (disconnectRequested.get() || pendingDeauthReason != null) return null
@@ -1195,6 +1415,7 @@ class Mt7601uSessionEngine(
             requesterMac = req.senderMac,
             requesterIpBytes = req.senderIp,
             ourIpBytes = ourIp,
+            protectedBit = !isOpenSession,
         )
         if (submitProtectedTx(replyMpdu)) {
             val count = arpRepliesSent.incrementAndGet()
@@ -1287,11 +1508,16 @@ class Mt7601uSessionEngine(
         val rc = rateController.currentRateCtl()
         val pid = rateController.currentPktId()
         lastTxRateCtl.set(rc)
+        val (hdrLen, ackCtl, flags) = buildTxPacketParams(mpdu)
         val pkt = Mt7601uWpa2CompleteFrames.buildProtectedTxPacketWithAck(
             mpdu = mpdu,
+            hdrLen = hdrLen,
             wcid = Mt7601uWpa2Connector.STA_WCID,
             pktId = pid,
             rateCtl = rc,
+            ackCtl = ackCtl,
+            wiv = isOpenSession,
+            flags = flags,
         )
         return sendBulkTxAndUpdateRate(pkt, priority = priority)
     }
@@ -1306,6 +1532,28 @@ class Mt7601uSessionEngine(
             stage == "M4_ACK" ||
             stage == "GTK_UNWRAP"
 
+    private fun isPacketDnsOrControl(pkt: ByteArray): Boolean {
+        // TXINFO(4) + TXWI(20) + 802.11 hdr(24, or 26+2=28 for QoS) + LLC/SNAP(8) + IPv4(20)
+        if (pkt.size < 56) return true
+        val isQosData = (pkt[24].toInt() and 0x8C) == 0x88
+        val llcOff = 24 + (if (isQosData) 28 else 24)
+        if (pkt.size < llcOff + 8) return true
+        val etherType = ((pkt[llcOff + 6].toInt() and 0xFF) shl 8) or (pkt[llcOff + 7].toInt() and 0xFF)
+        if (etherType == 0x0806 || etherType == 0x888E) return true
+        if (etherType == 0x0800) {
+            val ipOff = llcOff + 8
+            val avail = pkt.size - ipOff
+            val ipTotalLen = if (avail >= 4) {
+                ((pkt[ipOff + 2].toInt() and 0xFF) shl 8) or (pkt[ipOff + 3].toInt() and 0xFF)
+            } else {
+                avail
+            }
+            val effectiveLen = if (ipTotalLen in 20..avail) ipTotalLen else avail
+            return Mt7601uVpnPackets.isCriticalNonDroppableIpv4(pkt, offset = ipOff, len = effectiveLen)
+        }
+        return false
+    }
+
     private fun enqueueDataTxPacket(
         pkt: ByteArray,
         priority: Mt7601uVpnPackets.TxPacketPriority,
@@ -1313,11 +1561,13 @@ class Mt7601uSessionEngine(
     ): Boolean {
         if (disconnectRequested.get()) return false
         ensureDataTxPipelineStarted()
-        val outcome = dataTxQueue.offer(
-            TxQueueItem(pkt = pkt, priority = priority, ackDeferred = ackDeferred, isDataRate = true),
-            priority = priority,
-        )
-        SpeedDebugController.recordQueueDepth(outcome.newDepth)
+        val isCritical = ackDeferred != null ||
+            priority == Mt7601uVpnPackets.TxPacketPriority.TCP_ACK ||
+            isPacketDnsOrControl(pkt)
+        val targetQueue = if (isCritical) urgentTxQueue else dataTxQueue
+        val item = TxQueueItem(pkt = pkt, priority = priority, ackDeferred = ackDeferred, isDataRate = true)
+        val outcome = targetQueue.offer(item, priority = priority)
+        SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
         if (outcome.evictedOldest) {
             vpnTxQueueFullDrops.incrementAndGet()
             SpeedDebugController.recordTxQueueFullDrops(1)
@@ -1325,6 +1575,9 @@ class Mt7601uSessionEngine(
         if (!outcome.accepted) {
             vpnTxQueueFullDrops.incrementAndGet()
             SpeedDebugController.recordTxQueueFullDrops(1)
+            if (isCritical) {
+                SpeedDebugController.recordTxAckOrDnsDrops(1)
+            }
             return false
         }
         return true
@@ -1334,14 +1587,16 @@ class Mt7601uSessionEngine(
         if (dataTxRunning) return
         synchronized(txPipelineLock) {
             if (dataTxRunning || disconnectRequested.get()) return
+            val bulkEndpoint = epTxData ?: epTxMgmt
             freeTxUrbs.clear()
+            freeVoTxUrbs.clear()
             synchronized(txActiveUrbs) {
                 txActiveUrbs.clear()
                 repeat(TX_URB_IN_FLIGHT_COUNT) {
                     val req = UsbRequest()
-                    if (req.initialize(stepConn, epTxMgmt)) {
+                    if (req.initialize(stepConn, bulkEndpoint)) {
                         val directBuf = ByteBuffer.allocateDirect(TX_URB_BUFFER_BYTES)
-                        val slot = TxUrbSlot(request = req, buffer = directBuf)
+                        val slot = TxUrbSlot(request = req, buffer = directBuf, isUrgentPipe = false)
                         req.clientData = slot
                         txActiveUrbs += slot
                         freeTxUrbs.offer(slot)
@@ -1349,27 +1604,50 @@ class Mt7601uSessionEngine(
                         runCatching { req.close() }
                     }
                 }
+                repeat(TX_VO_URB_IN_FLIGHT_COUNT) {
+                    val req = UsbRequest()
+                    if (req.initialize(stepConn, epTxMgmt)) {
+                        val directBuf = ByteBuffer.allocateDirect(TX_VO_URB_BUFFER_BYTES)
+                        val slot = TxUrbSlot(request = req, buffer = directBuf, isUrgentPipe = true)
+                        req.clientData = slot
+                        txActiveUrbs += slot
+                        freeVoTxUrbs.offer(slot)
+                    } else {
+                        runCatching { req.close() }
+                    }
+                }
             }
-            val useAsyncTxUrbs = synchronized(txActiveUrbs) { txActiveUrbs.isNotEmpty() }
+            val useBulkAsyncUrbs = freeTxUrbs.isNotEmpty()
+            val useVoAsyncUrbs = freeVoTxUrbs.isNotEmpty()
             dataTxRunning = true
-            if (useAsyncTxUrbs) {
+            if (useBulkAsyncUrbs || useVoAsyncUrbs) {
                 startUrbReaperIfNeeded()
             }
 
-            val thread = Thread({
-                val batch = ArrayList<TxQueueItem>(32)
-                var lastStatDrainMs = 0L
-                var sentSinceStatDrain = 0
-                while (dataTxRunning && !disconnectRequested.get()) {
-                    val first = dataTxQueue.poll(100L) ?: run {
-                        val now = System.currentTimeMillis()
-                        if (sentSinceStatDrain > 0 && now - lastStatDrainMs >= 10L) {
-                            synchronized(ctrlLock) { drainTxStatLocked("data", maxReads = 16) }
-                            sentSinceStatDrain = 0
-                            lastStatDrainMs = now
+            // Offload MT_TX_STAT_FIFO control IN polling off the TX submission threads so USB bulk OUT never stalls
+            val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "mt7601u-tx-stat").apply { isDaemon = true }
+            }
+            statScheduler = scheduler
+            scheduler.scheduleWithFixedDelay(
+                {
+                    if (!dataTxRunning || disconnectRequested.get()) return@scheduleWithFixedDelay
+                    if (txStatsDirty.getAndSet(false)) {
+                        synchronized(ctrlLock) {
+                            runCatching { drainTxStatLocked("data", maxReads = 16) }
                         }
-                        continue
                     }
+                },
+                15L,
+                15L,
+                TimeUnit.MILLISECONDS,
+            )
+
+            // Bulk AC_BE TX drain thread (non-blocking, bounded 4 KB transfers, max 16 KB in-flight)
+            val bulkThread = Thread({
+                val batch = ArrayList<TxQueueItem>(16)
+                while (dataTxRunning && !disconnectRequested.get()) {
+                    val first = dataTxQueue.poll(100L) ?: continue
                     batch.clear()
                     batch.add(first)
 
@@ -1377,14 +1655,8 @@ class Mt7601uSessionEngine(
                     if (aggEnabled) {
                         val firstSegBudget = TX_URB_BUFFER_BYTES - first.pkt.size
                         if (first.pkt.size >= 28 && (first.pkt.size and 0x03) == 0 && firstSegBudget > 0) {
-                            if (first.priority != Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL &&
-                                dataTxQueue.size() == 0 &&
-                                (inFlightTxUrbs.get() > 0 || (System.nanoTime() - lastTxCompletedNs.get()) < 2_000_000L)
-                            ) {
-                                LockSupport.parkNanos(750_000L)
-                            }
                             dataTxQueue.drainWhileFits(
-                                maxAdditionalItems = 31,
+                                maxAdditionalItems = 23,
                                 remainingSegmentBudget = firstSegBudget,
                                 segmentSizeOf = { pktItem ->
                                     val sz = pktItem.pkt.size
@@ -1393,11 +1665,9 @@ class Mt7601uSessionEngine(
                                 dest = batch,
                             )
                         }
-                        SpeedDebugController.recordQueueDepth(dataTxQueue.size())
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
                         if (!dataTxRunning || disconnectRequested.get()) {
-                            for (item in batch) {
-                                item.ackDeferred?.complete(false)
-                            }
+                            for (item in batch) item.ackDeferred?.complete(false)
                             continue
                         }
                         val packed = if (batch.size == 1) {
@@ -1413,12 +1683,21 @@ class Mt7601uSessionEngine(
                         } else {
                             emptyList()
                         }
-                        if (submitTxTransfer(packed.transferBytes, packed.packetCount, deferreds, useAsyncTxUrbs)) {
-                            sentSinceStatDrain += packed.packetCount
+                        if (submitTxTransfer(
+                                ep = bulkEndpoint,
+                                urbPool = freeTxUrbs,
+                                maxUrbBytes = TX_URB_BUFFER_BYTES,
+                                transferBytes = packed.transferBytes,
+                                packetCount = packed.packetCount,
+                                ackDeferreds = deferreds,
+                                useAsyncTxUrbs = useBulkAsyncUrbs,
+                            )
+                        ) {
+                            txStatsDirty.set(true)
                         }
                     } else {
                         dataTxQueue.drainUpTo(15, batch)
-                        SpeedDebugController.recordQueueDepth(dataTxQueue.size())
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
                         for (i in 0 until batch.size) {
                             val item = batch[i]
                             if (!dataTxRunning || disconnectRequested.get()) {
@@ -1426,65 +1705,173 @@ class Mt7601uSessionEngine(
                                 continue
                             }
                             val deferreds = item.ackDeferred?.let { listOf(it) } ?: emptyList()
-                            if (submitTxTransfer(item.pkt, 1, deferreds, useAsyncTxUrbs)) {
-                                sentSinceStatDrain++
+                            if (submitTxTransfer(
+                                    ep = bulkEndpoint,
+                                    urbPool = freeTxUrbs,
+                                    maxUrbBytes = TX_URB_BUFFER_BYTES,
+                                    transferBytes = item.pkt,
+                                    packetCount = 1,
+                                    ackDeferreds = deferreds,
+                                    useAsyncTxUrbs = useBulkAsyncUrbs,
+                                )
+                            ) {
+                                txStatsDirty.set(true)
                             }
                         }
                     }
-
-                    val now = System.currentTimeMillis()
-                    if (sentSinceStatDrain >= 12 || (sentSinceStatDrain > 0 && now - lastStatDrainMs >= 15L)) {
-                        synchronized(ctrlLock) {
-                            drainTxStatLocked("data", maxReads = 16)
-                        }
-                        sentSinceStatDrain = 0
-                        lastStatDrainMs = now
-                    }
                 }
             }, "mt7601u-tx-drain")
-            thread.isDaemon = true
-            dataTxThread = thread
-            thread.start()
+            bulkThread.isDaemon = true
+            dataTxThread = bulkThread
+            bulkThread.start()
+
+            // Urgent AC_VO TX drain thread (TCP ACKs, DNS, ARP, EAPOL, ICMP, Keepalive — zero bulk HoL blocking)
+            val voThread = Thread({
+                val batch = ArrayList<TxQueueItem>(16)
+                while (dataTxRunning && !disconnectRequested.get()) {
+                    val first = urgentTxQueue.poll(100L) ?: continue
+                    batch.clear()
+                    batch.add(first)
+
+                    val aggEnabled = SpeedDebugController.currentSettings().txAggregationEnabled
+                    if (aggEnabled) {
+                        val firstSegBudget = TX_VO_URB_BUFFER_BYTES - first.pkt.size
+                        if (first.pkt.size >= 28 && (first.pkt.size and 0x03) == 0 && firstSegBudget > 0) {
+                            urgentTxQueue.drainWhileFits(
+                                maxAdditionalItems = 15,
+                                remainingSegmentBudget = firstSegBudget,
+                                segmentSizeOf = { pktItem ->
+                                    val sz = pktItem.pkt.size
+                                    if (sz >= 28 && (sz and 0x03) == 0) sz - 4 else Int.MAX_VALUE
+                                },
+                                dest = batch,
+                            )
+                        }
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
+                        if (!dataTxRunning || disconnectRequested.get()) {
+                            for (item in batch) item.ackDeferred?.complete(false)
+                            continue
+                        }
+                        val packed = if (batch.size == 1) {
+                            Mt7601uSessionFrames.PackedTxBatch(transferBytes = first.pkt, packetCount = 1)
+                        } else {
+                            Mt7601uSessionFrames.packAggregatedTxBatch(
+                                packets = batch.map { it.pkt },
+                                maxTransferBytes = TX_VO_URB_BUFFER_BYTES,
+                            )
+                        }
+                        val deferreds = if (batch.any { it.ackDeferred != null }) {
+                            batch.mapNotNull { it.ackDeferred }
+                        } else {
+                            emptyList()
+                        }
+                        if (submitTxTransfer(
+                                ep = epTxMgmt,
+                                urbPool = freeVoTxUrbs,
+                                maxUrbBytes = TX_VO_URB_BUFFER_BYTES,
+                                transferBytes = packed.transferBytes,
+                                packetCount = packed.packetCount,
+                                ackDeferreds = deferreds,
+                                useAsyncTxUrbs = useVoAsyncUrbs,
+                            )
+                        ) {
+                            txStatsDirty.set(true)
+                        }
+                    } else {
+                        urgentTxQueue.drainUpTo(15, batch)
+                        SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
+                        for (i in 0 until batch.size) {
+                            val item = batch[i]
+                            if (!dataTxRunning || disconnectRequested.get()) {
+                                item.ackDeferred?.complete(false)
+                                continue
+                            }
+                            val deferreds = item.ackDeferred?.let { listOf(it) } ?: emptyList()
+                            if (submitTxTransfer(
+                                    ep = epTxMgmt,
+                                    urbPool = freeVoTxUrbs,
+                                    maxUrbBytes = TX_VO_URB_BUFFER_BYTES,
+                                    transferBytes = item.pkt,
+                                    packetCount = 1,
+                                    ackDeferreds = deferreds,
+                                    useAsyncTxUrbs = useVoAsyncUrbs,
+                                )
+                            ) {
+                                txStatsDirty.set(true)
+                            }
+                        }
+                    }
+                }
+            }, "mt7601u-vo-tx-drain")
+            voThread.isDaemon = true
+            voTxThread = voThread
+            voThread.start()
         }
     }
 
     private fun submitTxTransfer(
+        ep: UsbEndpoint,
+        urbPool: ArrayBlockingQueue<TxUrbSlot>,
+        maxUrbBytes: Int,
         transferBytes: ByteArray,
         packetCount: Int,
         ackDeferreds: List<CompletableDeferred<Boolean>>,
         useAsyncTxUrbs: Boolean,
     ): Boolean {
-        if (useAsyncTxUrbs && transferBytes.size <= TX_URB_BUFFER_BYTES) {
+        if (useAsyncTxUrbs && transferBytes.size <= maxUrbBytes) {
             val slot = try {
-                freeTxUrbs.poll(200L, TimeUnit.MILLISECONDS)
+                urbPool.poll(1200L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 null
             }
-            if (slot != null && dataTxRunning && !disconnectRequested.get()) {
-                slot.buffer.clear()
-                slot.buffer.put(transferBytes)
-                slot.buffer.flip()
-                slot.expectedBytes = transferBytes.size
-                slot.packetCount = packetCount
-                slot.ackDeferreds = ackDeferreds
-                slot.submittedAtNs = System.nanoTime()
-                inFlightTxUrbs.incrementAndGet()
-                if (queueTxUsbRequestCompat(slot.request, slot.buffer, transferBytes.size)) {
-                    return true
+            if (slot == null) {
+                if (dataTxRunning && !disconnectRequested.get()) {
+                    vpnTxUsbErrors.incrementAndGet()
+                    SpeedDebugController.recordUsbTxFailure(1)
+                    SpeedDebugController.recordDrops(packetCount.toLong())
                 }
-                inFlightTxUrbs.updateAndGet { c -> if (c > 0) c - 1 else 0 }
-                slot.ackDeferreds = emptyList()
-                slot.packetCount = 1
-                slot.buffer.clear()
-                freeTxUrbs.offer(slot)
-            } else if (slot != null) {
-                freeTxUrbs.offer(slot)
+                for (d in ackDeferreds) {
+                    d.complete(false)
+                }
+                return false
             }
+            if (!dataTxRunning || disconnectRequested.get()) {
+                urbPool.offer(slot)
+                for (d in ackDeferreds) {
+                    d.complete(false)
+                }
+                return false
+            }
+            slot.buffer.clear()
+            slot.buffer.put(transferBytes)
+            slot.buffer.flip()
+            slot.expectedBytes = transferBytes.size
+            slot.packetCount = packetCount
+            slot.ackDeferreds = ackDeferreds
+            slot.submittedAtNs = System.nanoTime()
+            inFlightTxUrbs.incrementAndGet()
+            if (queueTxUsbRequestCompat(slot.request, slot.buffer, transferBytes.size)) {
+                return true
+            }
+            inFlightTxUrbs.updateAndGet { c -> if (c > 0) c - 1 else 0 }
+            if (dataTxRunning && !disconnectRequested.get()) {
+                vpnTxUsbErrors.incrementAndGet()
+                SpeedDebugController.recordUsbTxFailure(1)
+                SpeedDebugController.recordDrops(packetCount.toLong())
+            }
+            slot.ackDeferreds = emptyList()
+            slot.packetCount = 1
+            slot.buffer.clear()
+            urbPool.offer(slot)
+            for (d in ackDeferreds) {
+                d.complete(false)
+            }
+            return false
         }
 
         val t0 = System.nanoTime()
         val ret = stepConn.bulkTransfer(
-            epTxMgmt,
+            ep,
             transferBytes,
             transferBytes.size,
             Mt7601uWpa2Connector.TX_BULK_TIMEOUT_MS,
@@ -1498,6 +1885,7 @@ class Mt7601uSessionEngine(
             SpeedDebugController.recordTxBytes(transferBytes.size.toLong())
         } else {
             vpnTxUsbErrors.incrementAndGet()
+            SpeedDebugController.recordUsbTxFailure(1)
             SpeedDebugController.recordDrops(packetCount.toLong())
         }
         for (d in ackDeferreds) {
@@ -1509,11 +1897,16 @@ class Mt7601uSessionEngine(
     private fun stopDataTxPipeline() {
         synchronized(txPipelineLock) {
             dataTxRunning = false
+            runCatching { statScheduler?.shutdownNow() }
+            statScheduler = null
             dataTxThread?.interrupt()
+            voTxThread?.interrupt()
             dataTxThread?.let { t -> runCatching { t.join(350L) } }
+            voTxThread?.let { t -> runCatching { t.join(350L) } }
             dataTxThread = null
+            voTxThread = null
 
-            val leftover = dataTxQueue.clearAndCollect()
+            val leftover = dataTxQueue.clearAndCollect() + urgentTxQueue.clearAndCollect()
             for (item in leftover) {
                 item.ackDeferred?.complete(false)
             }
@@ -1536,7 +1929,9 @@ class Mt7601uSessionEngine(
             txActiveUrbs.clear()
         }
         freeTxUrbs.clear()
+        freeVoTxUrbs.clear()
         inFlightTxUrbs.set(0)
+        txStatsDirty.set(false)
     }
 
     private fun sendBulkTxAndUpdateRate(
@@ -1556,6 +1951,7 @@ class Mt7601uSessionEngine(
                 }
             }.getOrElse {
                 vpnTxUsbErrors.incrementAndGet()
+                SpeedDebugController.recordUsbTxFailure(1)
                 false
             }
         }
@@ -1565,6 +1961,7 @@ class Mt7601uSessionEngine(
             SpeedDebugController.recordUsbWriteLatencyNs(System.nanoTime() - t0)
             if (ret != pkt.size) {
                 vpnTxUsbErrors.incrementAndGet()
+                SpeedDebugController.recordUsbTxFailure(1)
                 SpeedDebugController.recordDrops(1)
                 fullLog(LogLevel.WARN, "Step 17a TX EP 0x%02X returned $ret/${pkt.size}".format(epTxMgmt.address), null)
                 false
@@ -1581,6 +1978,7 @@ class Mt7601uSessionEngine(
         }
         return runCatching { future.get(3500L, TimeUnit.MILLISECONDS) }.getOrElse {
             vpnTxUsbErrors.incrementAndGet()
+            SpeedDebugController.recordUsbTxFailure(1)
             SpeedDebugController.recordDrops(1)
             false
         }
@@ -1599,6 +1997,8 @@ class Mt7601uSessionEngine(
             chipMac = txPowerCfg.chipMac,
             apBssid = ap.bssidBytes,
             ourIpBytes = leasedIpBytes,
+            fragTracker = rxFragTracker,
+            allowUnencryptedData = isOpenSession,
         )
         val rxNow = System.currentTimeMillis()
         if (parsed.framesInUrb > 0) {
@@ -1614,6 +2014,9 @@ class Mt7601uSessionEngine(
         if (parsed.malformedSegments + parsed.badLengthDrops > 0) {
             rxMalformedDrops.addAndGet(parsed.malformedSegments + parsed.badLengthDrops)
         }
+        if (parsed.malformedSegments > 0) {
+            SpeedDebugController.recordUsbShortRead(parsed.malformedSegments.toLong())
+        }
         val errDelta = parsed.crcErrors + parsed.icvErrors + parsed.micErrors
         if (errDelta > 0) SpeedDebugController.recordRxErrors(errDelta.toLong())
         val bcastOrOtherDrops = (parsed.echoedMulticastDrops + parsed.otherProtoDrops + parsed.amsduDrops).toLong()
@@ -1626,6 +2029,32 @@ class Mt7601uSessionEngine(
                 ipv6 = ipv6DropDelta,
                 decrypt = decryptDropDelta,
                 malformed = malformedDropDelta,
+            )
+        }
+        if (parsed.checksumHwFlagged > 0 ||
+            parsed.checksumHwFalsePositives > 0 ||
+            parsed.checksumSwCorruptDrops > 0 ||
+            parsed.checksumSamples.isNotEmpty()
+        ) {
+            SpeedDebugController.recordRxChecksumEvaluation(
+                hwFlagged = parsed.checksumHwFlagged.toLong(),
+                hwFalsePositives = parsed.checksumHwFalsePositives.toLong(),
+                swCorruptDrops = parsed.checksumSwCorruptDrops.toLong(),
+                samples = parsed.checksumSamples,
+            )
+        }
+        if (parsed.amsduDecoded > 0 ||
+            parsed.amsduSubframes > 0 ||
+            parsed.fragReassembled > 0 ||
+            parsed.fragDrops > 0 ||
+            parsed.dupDrops > 0
+        ) {
+            SpeedDebugController.recordRxPacketInspectionCounters(
+                amsduDecoded = parsed.amsduDecoded.toLong(),
+                amsduSubframes = parsed.amsduSubframes.toLong(),
+                fragReassembled = parsed.fragReassembled.toLong(),
+                fragDrops = parsed.fragDrops.toLong(),
+                dupDrops = parsed.dupDrops.toLong(),
             )
         }
 
@@ -1691,8 +2120,10 @@ class Mt7601uSessionEngine(
                         consecutiveRxErrors++
                         rxUsbErrors.incrementAndGet()
                         SpeedDebugController.recordRxErrors(1)
+                        SpeedDebugController.recordUsbRxFailure(1)
                         if (consecutiveRxErrors >= 10 && rxLoopRunning) {
                             rxStopReason = "USB URB error (${e.message})"
+                            SpeedDebugController.recordUsbUnexpectedReset()
                             rxLoopRunning = false
                             vpnListener?.onLinkStateChanged(false)
                             break
@@ -1717,6 +2148,9 @@ class Mt7601uSessionEngine(
                                 buf.limit() in 1 until buf.capacity() -> buf.limit()
                                 else -> 0
                             }
+                            if (bytesRead in 1 until Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
+                                SpeedDebugController.recordUsbShortRead(1)
+                            }
                             consecutiveRxErrors = 0
                             val parseQ = activeRxParseQueue
                             val freePool = activeRxFreePool
@@ -1737,6 +2171,7 @@ class Mt7601uSessionEngine(
                                 if (!queueRxUsbRequestCompat(completedReq, tag.buffer)) {
                                     rxUsbErrors.incrementAndGet()
                                     SpeedDebugController.recordRxErrors(1)
+                                    SpeedDebugController.recordUsbRxFailure(1)
                                 }
                             }
                             if (bytesRead > 0) {
@@ -1752,21 +2187,30 @@ class Mt7601uSessionEngine(
                             val expected = tag.expectedBytes
                             val deferreds = tag.ackDeferreds
                             val pos = tag.buffer.position()
+                            val activeTx = dataTxRunning && !disconnectRequested.get()
                             val ok = pos == expected || (pos == 0 && tag.buffer.limit() == expected)
-                            SpeedDebugController.recordTxTransferMetrics(durNs, pktCount)
-                            if (ok) {
-                                SpeedDebugController.recordTxBytes(expected.toLong())
-                            } else {
-                                vpnTxUsbErrors.incrementAndGet()
-                                SpeedDebugController.recordDrops(pktCount.toLong())
+                            if (activeTx && expected > 0) {
+                                SpeedDebugController.recordTxTransferMetrics(durNs, pktCount)
+                                if (ok) {
+                                    txStatsDirty.set(true)
+                                    SpeedDebugController.recordTxBytes(expected.toLong())
+                                } else {
+                                    vpnTxUsbErrors.incrementAndGet()
+                                    SpeedDebugController.recordUsbTxFailure(1)
+                                    SpeedDebugController.recordDrops(pktCount.toLong())
+                                }
                             }
                             tag.ackDeferreds = emptyList()
                             tag.packetCount = 1
                             tag.submittedAtNs = 0L
                             tag.buffer.clear()
-                            freeTxUrbs.offer(tag)
+                            if (tag.isUrgentPipe) {
+                                freeVoTxUrbs.offer(tag)
+                            } else {
+                                freeTxUrbs.offer(tag)
+                            }
                             for (d in deferreds) {
-                                d.complete(ok)
+                                d.complete(ok && activeTx)
                             }
                         }
                     }
@@ -1816,6 +2260,9 @@ class Mt7601uSessionEngine(
                 val callMs = callNs / 1_000_000L
                 if (ret > 0) {
                     consecutiveFastErrors = 0
+                    if (ret < Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
+                        SpeedDebugController.recordUsbShortRead(1)
+                    }
                     SpeedDebugController.recordUsbReadIdleWaitNs(callNs)
                     val readHandleStartNs = System.nanoTime()
                     handleParsedRxBuffer(buf, ret, ap)
@@ -1826,9 +2273,11 @@ class Mt7601uSessionEngine(
                         consecutiveFastErrors++
                         val errTotal = rxUsbErrors.incrementAndGet()
                         SpeedDebugController.recordRxErrors(1)
+                        SpeedDebugController.recordUsbRxFailure(1)
                         fullLog(LogLevel.WARN, "Step 17a RX EP 0x84 error #$errTotal ret=$ret (${callMs}ms)", null)
                         if (consecutiveFastErrors >= 10) {
                             rxStopReason = "USB RX error streak ($consecutiveFastErrors)"
+                            SpeedDebugController.recordUsbUnexpectedReset()
                             rxLoopRunning = false
                             vpnListener?.onLinkStateChanged(false)
                             break
@@ -1847,11 +2296,12 @@ class Mt7601uSessionEngine(
         val ap = currentAp ?: return
         val urbCount = 8
         val urbSize = rxBuffer.size
-        val freePool = ArrayBlockingQueue<ByteBuffer>(urbCount * 2)
-        repeat(urbCount * 2) {
+        val poolCapacity = 48
+        val freePool = ArrayBlockingQueue<ByteBuffer>(poolCapacity)
+        repeat(poolCapacity) {
             freePool.offer(ByteBuffer.wrap(ByteArray(urbSize)))
         }
-        val parseQueue = ArrayBlockingQueue<ParsedRxChunk>(urbCount * 2)
+        val parseQueue = ArrayBlockingQueue<ParsedRxChunk>(poolCapacity)
         activeRxFreePool = freePool
         activeRxParseQueue = parseQueue
 
@@ -1960,6 +2410,11 @@ class Mt7601uSessionEngine(
                         consumed += ev
                     }
                 }
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaRequest,
+                is Mt7601uSessionFrames.SessionRxEvent.AddbaResponse,
+                is Mt7601uSessionFrames.SessionRxEvent.Delba -> {
+                    rxAsyncQueue.trySend(ev)
+                }
             }
         }
         return consumed
@@ -1990,6 +2445,7 @@ class Mt7601uSessionEngine(
         }
         activeRxParseQueue = null
         activeRxFreePool = null
+        rxFragTracker.clear()
         while (true) {
             val ev = rxAsyncQueue.tryReceive().getOrNull() ?: break
             if (ev is Mt7601uSessionFrames.SessionRxEvent.GroupM1) {
@@ -1998,8 +2454,9 @@ class Mt7601uSessionEngine(
         }
     }
 
-    private suspend fun discoverTargetAp(): Pair<Mt7601uWpa2Frames.Wpa2ApCandidate, ByteArray> {
-        val dmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(epRx.maxPacketSize)
+    private suspend fun discoverTargetAp(): Pair<Mt7601uWpa2Frames.Wpa2ApCandidate, ByteArray?> {
+        val rxAggOn = SpeedDebugController.currentSettings().rxAggregationEnabled
+        val dmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(epRx.maxPacketSize, rxAggregationEnabled = rxAggOn)
         synchronized(ctrlLock) {
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, dmaCfg)
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, dmaCfg or Mt7601uPassiveScanner.MT_USB_DMA_CFG_UDMA_RX_WL_DROP)
@@ -2053,8 +2510,11 @@ class Mt7601uSessionEngine(
             )
         }
 
+        val wantOpen = passphraseBuf.isEmpty()
         val targetAp = matches.sortedWith(
-            compareByDescending<Mt7601uWpa2Frames.Wpa2ApCandidate> { it.rsnInfo != null }
+            compareByDescending<Mt7601uWpa2Frames.Wpa2ApCandidate> {
+                if (wantOpen) (!it.privacyEnabled && it.rsnInfo == null) else (it.rsnInfo != null)
+            }
                 .thenByDescending { it.apSupportsHt }
                 .thenByDescending { it.rssiDbm },
         ).firstOrNull()
@@ -2062,11 +2522,31 @@ class Mt7601uSessionEngine(
                 "AP_NOT_FOUND",
                 "AP \"$trimmedSsid\" not found on ch ${Mt7601uWpa2Connector.SCAN_CHANNELS.first()}..${Mt7601uWpa2Connector.SCAN_CHANNELS.last()}",
             )
-        val rsn = targetAp.rsnInfo ?: throw SessionFailException("RSN_CHECK", "AP lacks RSN IE")
+
+        val apHtDesc = targetAp.apHtSummary ?: if (targetAp.apSupportsHt) "HT supported" else "none (legacy)"
+        if (wantOpen) {
+            if (targetAp.privacyEnabled || targetAp.rsnInfo != null) {
+                throw SessionFailException("RSN_CHECK", "Selected AP requires a password (WPA2/encrypted); no passphrase provided")
+            }
+            pmkBytes?.fill(0)
+            pmkBytes = null
+            emitBoth(
+                LogLevel.INFO,
+                "Step 17a: Open AP \"${targetAp.ssid}\" ch=${targetAp.channel} RSSI=${targetAp.rssiDbm} dBm | AP HT Caps: $apHtDesc",
+                null,
+            )
+            return targetAp to null
+        }
+
+        val rsn = targetAp.rsnInfo
+            ?: if (!targetAp.privacyEnabled) {
+                throw SessionFailException("RSN_CHECK", "AP \"${targetAp.ssid}\" is Open (no WPA2); tap it directly without a password")
+            } else {
+                throw SessionFailException("RSN_CHECK", "AP lacks RSN IE")
+            }
         if (!rsn.isValidWpa2PskCcmp) {
             throw SessionFailException("RSN_CHECK", "Unsupported RSN (${rsn.validationError ?: rsn.summaryText})")
         }
-        val apHtDesc = targetAp.apHtSummary ?: if (targetAp.apSupportsHt) "HT supported" else "none (legacy)"
         emitBoth(
             LogLevel.INFO,
             "Step 17a: AP \"${targetAp.ssid}\" ch=${targetAp.channel} RSSI=${targetAp.rssiDbm} dBm | AP HT Caps: $apHtDesc",
@@ -2116,7 +2596,27 @@ class Mt7601uSessionEngine(
             txPowerCfg.ch0DynPwrCfg0,
         )
 
+        ampduTxActive = false
+        ampduTxWindow = 0
+        ampduRxActive = false
+        wcid1BaMask = 0
+        addbaReqSent = false
+        SpeedDebugController.updateAmpduStatus(false, 0, false)
+
         synchronized(ctrlLock) {
+            val settingsNow = SpeedDebugController.currentSettings()
+            val staDmaCfg = Mt7601uPassiveScanner.buildUsbDmaConfigValue(
+                inMaxPacket = epRx.maxPacketSize,
+                rxAggregationEnabled = settingsNow.rxAggregationEnabled,
+            )
+            writeReg32(stepConn, Mt7601uPassiveScanner.MT_USB_DMA_CFG, staDmaCfg)
+            val maxLenVal = if (settingsNow.ampduAggregationEnabled && settingsNow.htRatesEnabled && targetAp.apSupportsHt) {
+                Mt7601uSessionFrames.MT_MAX_LEN_CFG_AMPDU_64K
+            } else {
+                savedRegs.maxLenCfg ?: 0x00003FFF
+            }
+            writeReg32(stepConn, Mt7601uMacInitializer.MT_MAX_LEN_CFG, maxLenVal)
+
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_LEGACY_BASIC_RATE, targetAp.basicRatesMask)
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_HT_FBK_CFG0, Mt7601uWpa2Authenticator.HT_FBK_CFG0_DEFAULT)
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_HT_FBK_CFG1, Mt7601uWpa2Authenticator.HT_FBK_CFG1_DEFAULT)
@@ -2171,7 +2671,7 @@ class Mt7601uSessionEngine(
 
     private suspend fun performRsnAssocWithOfdmSync(
         targetAp: Mt7601uWpa2Frames.Wpa2ApCandidate,
-        staRsnIe: ByteArray,
+        staRsnIe: ByteArray?,
     ) {
         cachedM1FromAssoc?.zeroSensitive()
         cachedM1FromAssoc = null
@@ -2186,8 +2686,16 @@ class Mt7601uSessionEngine(
         var matchedAssoc: Mt7601uMgmtFrames.AssocResponseMatch? = null
         var htRejectedStatus: Int? = null
 
+        val ampduToggleRuntime = SpeedDebugController.currentSettings().ampduAggregationEnabled
+
         for (phaseAttempt in 0..1) {
-            val htIe = if (useHtThisAssoc) Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz() else null
+            val htIe = if (useHtThisAssoc) {
+                Mt7601uWpa2Frames.buildStaHtCapabilitiesIe20Mhz(
+                    noAggregation = !ampduToggleRuntime,
+                )
+            } else {
+                null
+            }
             val assocMpdu = Mt7601uWpa2Frames.buildWpa2AssocRequestMpdu(
                 apBssid = targetAp.bssidBytes,
                 chipMac = txPowerCfg.chipMac,
@@ -2421,8 +2929,15 @@ class Mt7601uSessionEngine(
             stopMacAndWipeKeys(restoreSaved = false)
         }
         associated = false
+        isOpenSession = false
         ptkInstalled = false
         gtkInstalled = false
+        ampduTxActive = false
+        ampduTxWindow = 0
+        ampduRxActive = false
+        wcid1BaMask = 0
+        addbaReqSent = false
+        SpeedDebugController.updateAmpduStatus(false, 0, false)
         currentPtk?.let { p ->
             p.kck.fill(0); p.kek.fill(0); p.tk.fill(0); p.raw48.fill(0)
         }
@@ -2456,7 +2971,7 @@ class Mt7601uSessionEngine(
         val ap = currentAp ?: return
         val ip = leasedIpBytes ?: return
         val dstMac = routerMacBytes ?: return
-        if (!ptkInstalled || !associated) return
+        if ((!isOpenSession && !ptkInstalled) || !associated) return
         runCatching {
             val relMpdu = Mt7601uDhcpPingFrames.buildProtectedDhcpReleaseMpdu(
                 apBssid = ap.bssidBytes,
@@ -2465,6 +2980,7 @@ class Mt7601uSessionEngine(
                 xid = currentXid,
                 leasedIpBytes = ip,
                 serverIdBytes = serverIdBytes,
+                protectedBit = !isOpenSession,
             )
             val rc = rateController.currentRateCtl()
             val pid = rateController.currentPktId()
@@ -2474,6 +2990,7 @@ class Mt7601uSessionEngine(
                 wcid = Mt7601uWpa2Connector.STA_WCID,
                 pktId = pid,
                 rateCtl = rc,
+                wiv = isOpenSession,
             )
             if (stepConn.bulkTransfer(epTxMgmt, pkt, pkt.size, 800) == pkt.size) {
                 dhcpReleaseSent = true
@@ -2544,6 +3061,7 @@ class Mt7601uSessionEngine(
             put(Mt7601uActiveScanner.MT_TX_PWR_CFG_9, savedRegs.txPwrCfg9)
             put(Mt7601uWpa2Authenticator.MT_AUTO_RSP_CFG, savedRegs.autoRspCfg)
             put(Mt7601uPassiveScanner.MT_RX_FILTR_CFG, savedRegs.rxFilter)
+            put(Mt7601uMacInitializer.MT_MAX_LEN_CFG, savedRegs.maxLenCfg)
             savedRegs.agcSave?.let { agc -> runCatching { writeBbpSerial(stepConn, 66, agc) } }
         }
     }

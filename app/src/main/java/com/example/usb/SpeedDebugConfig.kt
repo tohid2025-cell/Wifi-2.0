@@ -12,7 +12,9 @@ data class SpeedDebugSettings(
     val vpnFastLoop: Boolean = false,
     val mtu1500: Boolean = false,
     val htRatesEnabled: Boolean = true,
-    val txAggregationEnabled: Boolean = true,
+    val txAggregationEnabled: Boolean = false,
+    val rxAggregationEnabled: Boolean = false,
+    val ampduAggregationEnabled: Boolean = false,
     val speedTestTargetUrl: String = DEFAULT_SPEED_TEST_URL,
 ) {
     val activeMtu: Int
@@ -73,6 +75,51 @@ data class SpeedDebugTelemetry(
     val speedTestUploadMbps: Double = 0.0,
     val speedTestSummary: String = "Tap Start Speed Test to measure throughput.",
     val lastOneSecSummary: String = "",
+    val txAckOrDnsDrops: Long = 0L,
+    val txDnsPackets: Long = 0L,
+    val rxDnsPackets: Long = 0L,
+    val txQuicUdp443: Long = 0L,
+    val rxQuicUdp443: Long = 0L,
+    val txMssClamped: Long = 0L,
+    val rxMssClamped: Long = 0L,
+    val txIpv4Fragmented: Long = 0L,
+    val rxIpv4Fragments: Long = 0L,
+    val txIcmpFragNeededSent: Long = 0L,
+    val txDropIpv6: Long = 0L,
+    val rxChecksumErrors: Long = 0L,
+    val rxChecksumHwFlagged: Long = 0L,
+    val rxChecksumHwFalsePositives: Long = 0L,
+    val rxChecksumSwCorruptDrops: Long = 0L,
+    val rxChecksumSamples: List<String> = emptyList(),
+    val rxAmsduDecoded: Long = 0L,
+    val rxAmsduSubframes: Long = 0L,
+    val rxFragReassembled: Long = 0L,
+    val rxFragDrops: Long = 0L,
+    val rxDupDrops: Long = 0L,
+    val usbRxMaxPacketSize: Int = 0,
+    val usbTxMaxPacketSize: Int = 0,
+    val usbSpeedModeLabel: String = "Unknown",
+    val usbRxFailuresTotal: Long = 0L,
+    val usbTxFailuresTotal: Long = 0L,
+    val usbShortReadsTotal: Long = 0L,
+    val usbUnexpectedResets: Long = 0L,
+    val usbRxFailuresPerSec: Double = 0.0,
+    val usbTxFailuresPerSec: Double = 0.0,
+    val usbShortReadsPerSec: Double = 0.0,
+    val usbPeakFailuresPerSec: Double = 0.0,
+    val sustainedWindowSec: Int = 0,
+    val sustainedQueueDepthAvg: Double = 0.0,
+    val sustainedQueueDepthMax: Int = 0,
+    val sustainedTxQueueDrops: Long = 0L,
+    val sustainedTxCriticalDrops: Long = 0L,
+    val sustainedTxPacketsPerTransferAvg: Double = 0.0,
+    val sustainedUsbFailures: Long = 0L,
+    val dnsFailCount: Long = 0L,
+    val tcpResetOrTimeoutCount: Long = 0L,
+    val ipv6RejectedCount: Long = 0L,
+    val ampduTxActive: Boolean = false,
+    val ampduTxWindow: Int = 0,
+    val ampduRxActive: Boolean = false,
 )
 
 private class LatencyWindowAccumulator {
@@ -204,6 +251,76 @@ object SpeedDebugController {
     private val rxDropQueueCount = AtomicLong(0L)
     private val rxDropMalformedCount = AtomicLong(0L)
     private val lastWindowAtMs = AtomicLong(0L)
+    private val txAckOrDnsDropCount = AtomicLong(0L)
+    private val txDnsPacketCount = AtomicLong(0L)
+    private val rxDnsPacketCount = AtomicLong(0L)
+    private val txQuicUdp443Count = AtomicLong(0L)
+    private val rxQuicUdp443Count = AtomicLong(0L)
+    private val txMssClampedCount = AtomicLong(0L)
+    private val rxMssClampedCount = AtomicLong(0L)
+    private val txIpv4FragmentedCount = AtomicLong(0L)
+    private val rxIpv4FragmentCount = AtomicLong(0L)
+    private val txIcmpFragNeededCount = AtomicLong(0L)
+    private val txDropIpv6Count = AtomicLong(0L)
+    private val rxChecksumErrorCount = AtomicLong(0L)
+    private val rxChecksumHwFlaggedCount = AtomicLong(0L)
+    private val rxChecksumHwFalsePositiveCount = AtomicLong(0L)
+    private val rxChecksumSwCorruptDropCount = AtomicLong(0L)
+    private val rxAmsduDecodedCount = AtomicLong(0L)
+    private val rxAmsduSubframeCount = AtomicLong(0L)
+    private val rxFragReassembledCount = AtomicLong(0L)
+    private val rxFragDropCount = AtomicLong(0L)
+    private val rxDupDropCount = AtomicLong(0L)
+    private val dnsFailTotalCount = AtomicLong(0L)
+    private val tcpResetOrTimeoutTotalCount = AtomicLong(0L)
+    private val ipv6RejectedTotalCount = AtomicLong(0L)
+
+    @Volatile
+    private var currentAmpduTxActive: Boolean = false
+    @Volatile
+    private var currentAmpduTxWindow: Int = 0
+    @Volatile
+    private var currentAmpduRxActive: Boolean = false
+
+    // USB Health counters (cumulative + 1s delta windows)
+    private val usbRxFailureCount = AtomicLong(0L)
+    private val usbTxFailureCount = AtomicLong(0L)
+    private val usbShortReadCount = AtomicLong(0L)
+    private val usbUnexpectedResetCount = AtomicLong(0L)
+    private val windowUsbRxFailureCount = AtomicLong(0L)
+    private val windowUsbTxFailureCount = AtomicLong(0L)
+    private val windowUsbShortReadCount = AtomicLong(0L)
+    private val windowTxPacketCount = AtomicLong(0L)
+    private val windowTxTransferCount = AtomicLong(0L)
+    private val windowTxQueueDropCount = AtomicLong(0L)
+    private val windowTxCriticalDropCount = AtomicLong(0L)
+
+    @Volatile
+    private var currentUsbRxMaxPacketSize: Int = 0
+    @Volatile
+    private var currentUsbTxMaxPacketSize: Int = 0
+    @Volatile
+    private var currentUsbSpeedModeLabel: String = "Unknown"
+    @Volatile
+    private var peakUsbFailPerSec: Double = 0.0
+
+    private const val MAX_RX_CSUM_SAMPLES = 6
+    private val rxChecksumSampleList = ArrayDeque<String>(MAX_RX_CSUM_SAMPLES)
+
+    private data class SustainedSecondBucket(
+        val atMs: Long,
+        val queueDepthAvg: Double,
+        val queueDepthMax: Int,
+        val txQueueDrops: Long,
+        val txCriticalDrops: Long,
+        val txPackets: Long,
+        val txTransfers: Long,
+        val usbFailures: Long,
+    )
+
+    private const val SUSTAINED_WINDOW_MAX_MS = 60_000L
+    private const val SUSTAINED_MAX_BUCKETS = 60
+    private val sustainedBuckets = ArrayDeque<SustainedSecondBucket>(SUSTAINED_MAX_BUCKETS)
 
     private val usbReadLatency = LatencyWindowAccumulator()
     private val usbReadIdleWaitLatency = LatencyWindowAccumulator()
@@ -267,6 +384,14 @@ object SpeedDebugController {
 
     fun setTxAggregationEnabled(enabled: Boolean) {
         _settings.update { it.copy(txAggregationEnabled = enabled) }
+    }
+
+    fun setRxAggregationEnabled(enabled: Boolean) {
+        _settings.update { it.copy(rxAggregationEnabled = enabled) }
+    }
+
+    fun setAmpduAggregationEnabled(enabled: Boolean) {
+        _settings.update { it.copy(ampduAggregationEnabled = enabled) }
     }
 
     fun setSpeedTestTargetUrl(url: String) {
@@ -340,7 +465,175 @@ object SpeedDebugController {
     fun recordTxQueueFullDrops(count: Long = 1L) {
         if (count <= 0L) return
         txQueueFullDropCount.addAndGet(count)
+        windowTxQueueDropCount.addAndGet(count)
         dropCount.addAndGet(count)
+    }
+
+    fun recordTxAckOrDnsDrops(count: Long = 1L) {
+        if (count <= 0L) return
+        txAckOrDnsDropCount.addAndGet(count)
+        windowTxCriticalDropCount.addAndGet(count)
+        dropCount.addAndGet(count)
+    }
+
+    fun updateUsbEndpointMode(rxMaxPacketSize: Int, txMaxPacketSize: Int) {
+        currentUsbRxMaxPacketSize = rxMaxPacketSize.coerceAtLeast(0)
+        currentUsbTxMaxPacketSize = txMaxPacketSize.coerceAtLeast(0)
+        currentUsbSpeedModeLabel = when {
+            currentUsbRxMaxPacketSize >= 512 && currentUsbTxMaxPacketSize >= 512 ->
+                "High-Speed (${currentUsbRxMaxPacketSize}/${currentUsbTxMaxPacketSize}B)"
+            currentUsbRxMaxPacketSize > 0 || currentUsbTxMaxPacketSize > 0 ->
+                "Full-Speed (${currentUsbRxMaxPacketSize}/${currentUsbTxMaxPacketSize}B - downgraded!)"
+            else -> "Unknown"
+        }
+        _telemetry.update {
+            it.copy(
+                usbRxMaxPacketSize = currentUsbRxMaxPacketSize,
+                usbTxMaxPacketSize = currentUsbTxMaxPacketSize,
+                usbSpeedModeLabel = currentUsbSpeedModeLabel,
+            )
+        }
+    }
+
+    fun recordUsbRxFailure(count: Long = 1L) {
+        if (count <= 0L) return
+        usbRxFailureCount.addAndGet(count)
+        windowUsbRxFailureCount.addAndGet(count)
+    }
+
+    fun recordUsbTxFailure(count: Long = 1L) {
+        if (count <= 0L) return
+        usbTxFailureCount.addAndGet(count)
+        windowUsbTxFailureCount.addAndGet(count)
+    }
+
+    fun recordUsbShortRead(count: Long = 1L) {
+        if (count <= 0L) return
+        usbShortReadCount.addAndGet(count)
+        windowUsbShortReadCount.addAndGet(count)
+    }
+
+    fun recordUsbUnexpectedReset() {
+        usbUnexpectedResetCount.incrementAndGet()
+    }
+
+    fun recordTxIpv4InspectionCounters(
+        isDns: Boolean = false,
+        isQuicUdp443: Boolean = false,
+        mssClamped: Boolean = false,
+        fragmentCountSent: Long = 0L,
+        icmpFragNeededSent: Boolean = false,
+    ) {
+        if (isDns) txDnsPacketCount.incrementAndGet()
+        if (isQuicUdp443) txQuicUdp443Count.incrementAndGet()
+        if (mssClamped) txMssClampedCount.incrementAndGet()
+        if (fragmentCountSent > 0L) txIpv4FragmentedCount.addAndGet(fragmentCountSent)
+        if (icmpFragNeededSent) txIcmpFragNeededCount.incrementAndGet()
+    }
+
+    fun recordTxIpv6Drop(count: Long = 1L) {
+        if (count <= 0L) return
+        txDropIpv6Count.addAndGet(count)
+        dropCount.addAndGet(count)
+    }
+
+    fun recordDnsFailure(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = dnsFailTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(dnsFailCount = total) }
+    }
+
+    fun recordTcpResetOrTimeout(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = tcpResetOrTimeoutTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(tcpResetOrTimeoutCount = total) }
+    }
+
+    fun recordIpv6Rejected(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = ipv6RejectedTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(ipv6RejectedCount = total) }
+    }
+
+    fun updateAmpduStatus(
+        txActive: Boolean = currentAmpduTxActive,
+        txWindow: Int = currentAmpduTxWindow,
+        rxActive: Boolean = currentAmpduRxActive,
+    ) {
+        currentAmpduTxActive = txActive
+        currentAmpduTxWindow = txWindow.coerceAtLeast(0)
+        currentAmpduRxActive = rxActive
+        _telemetry.update {
+            if (it.ampduTxActive == txActive &&
+                it.ampduTxWindow == currentAmpduTxWindow &&
+                it.ampduRxActive == rxActive
+            ) {
+                it
+            } else {
+                it.copy(
+                    ampduTxActive = txActive,
+                    ampduTxWindow = currentAmpduTxWindow,
+                    ampduRxActive = rxActive,
+                )
+            }
+        }
+    }
+
+    fun recordRxPacketInspectionCounters(
+        dnsPackets: Long = 0L,
+        quicUdp443: Long = 0L,
+        mssClamped: Long = 0L,
+        ipv4Fragments: Long = 0L,
+        checksumErrors: Long = 0L,
+        amsduDecoded: Long = 0L,
+        amsduSubframes: Long = 0L,
+        fragReassembled: Long = 0L,
+        fragDrops: Long = 0L,
+        dupDrops: Long = 0L,
+    ) {
+        if (dnsPackets > 0L) rxDnsPacketCount.addAndGet(dnsPackets)
+        if (quicUdp443 > 0L) rxQuicUdp443Count.addAndGet(quicUdp443)
+        if (mssClamped > 0L) rxMssClampedCount.addAndGet(mssClamped)
+        if (ipv4Fragments > 0L) rxIpv4FragmentCount.addAndGet(ipv4Fragments)
+        if (checksumErrors > 0L) rxChecksumErrorCount.addAndGet(checksumErrors)
+        if (amsduDecoded > 0L) rxAmsduDecodedCount.addAndGet(amsduDecoded)
+        if (amsduSubframes > 0L) rxAmsduSubframeCount.addAndGet(amsduSubframes)
+        if (fragReassembled > 0L) rxFragReassembledCount.addAndGet(fragReassembled)
+        if (fragDrops > 0L) {
+            rxFragDropCount.addAndGet(fragDrops)
+            dropCount.addAndGet(fragDrops)
+        }
+        if (dupDrops > 0L) {
+            rxDupDropCount.addAndGet(dupDrops)
+            dropCount.addAndGet(dupDrops)
+        }
+    }
+
+    fun recordRxChecksumEvaluation(
+        hwFlagged: Long = 0L,
+        hwFalsePositives: Long = 0L,
+        swCorruptDrops: Long = 0L,
+        samples: List<String> = emptyList(),
+    ) {
+        if (hwFlagged > 0L) rxChecksumHwFlaggedCount.addAndGet(hwFlagged)
+        if (hwFalsePositives > 0L) rxChecksumHwFalsePositiveCount.addAndGet(hwFalsePositives)
+        if (swCorruptDrops > 0L) {
+            rxChecksumSwCorruptDropCount.addAndGet(swCorruptDrops)
+            rxChecksumErrorCount.addAndGet(swCorruptDrops)
+            dropCount.addAndGet(swCorruptDrops)
+        }
+        if (samples.isNotEmpty()) {
+            synchronized(rxChecksumSampleList) {
+                for (sample in samples) {
+                    if (rxChecksumSampleList.size < MAX_RX_CSUM_SAMPLES) {
+                        rxChecksumSampleList.addLast(sample)
+                    } else if (sample.startsWith("[SW_CORRUPT]") && rxChecksumSampleList.none { it.startsWith("[SW_CORRUPT]") }) {
+                        rxChecksumSampleList.removeFirst()
+                        rxChecksumSampleList.addLast(sample)
+                    }
+                }
+            }
+        }
     }
 
     fun recordQueueDepth(depth: Int) {
@@ -360,7 +653,10 @@ object SpeedDebugController {
     }
 
     fun recordTxTransferMetrics(durationNs: Long, packetCount: Int) {
-        cumulativeTxPackets.addAndGet(packetCount.coerceAtLeast(1).toLong())
+        val pkts = packetCount.coerceAtLeast(1).toLong()
+        cumulativeTxPackets.addAndGet(pkts)
+        windowTxPacketCount.addAndGet(pkts)
+        windowTxTransferCount.incrementAndGet()
         usbWriteLatency.recordNs(durationNs)
         txTransferStats.record(durationNs, packetCount)
     }
@@ -447,10 +743,27 @@ object SpeedDebugController {
     fun tickMbpsWindow(nowMs: Long = System.currentTimeMillis(), summaryNote: String? = null): SpeedDebugTelemetry {
         val prevMs = lastWindowAtMs.getAndSet(nowMs)
         val deltaMs = if (prevMs <= 0L) 1000L else (nowMs - prevMs).coerceAtLeast(1L)
+        val deltaSec = deltaMs / 1000.0
         val txWindow = windowTxBytes.getAndSet(0L)
         val rxWindow = windowRxBytes.getAndSet(0L)
         val txMbps = (txWindow * 8.0) / (deltaMs * 1000.0)
         val rxMbps = (rxWindow * 8.0) / (deltaMs * 1000.0)
+
+        val winUsbRxFail = windowUsbRxFailureCount.getAndSet(0L)
+        val winUsbTxFail = windowUsbTxFailureCount.getAndSet(0L)
+        val winUsbShort = windowUsbShortReadCount.getAndSet(0L)
+        val winTxPkts = windowTxPacketCount.getAndSet(0L)
+        val winTxXfers = windowTxTransferCount.getAndSet(0L)
+        val winQDrops = windowTxQueueDropCount.getAndSet(0L)
+        val winCritDrops = windowTxCriticalDropCount.getAndSet(0L)
+
+        val usbRxFailPerSec = winUsbRxFail / deltaSec
+        val usbTxFailPerSec = winUsbTxFail / deltaSec
+        val usbShortPerSec = winUsbShort / deltaSec
+        val totalFailPerSec = usbRxFailPerSec + usbTxFailPerSec + usbShortPerSec
+        if (totalFailPerSec > peakUsbFailPerSec) {
+            peakUsbFailPerSec = totalFailPerSec
+        }
 
         val (usbReadAvg, usbReadMax) = usbReadLatency.snapshotAndReset()
         val (usbReadIdleAvg, usbReadIdleMax) = usbReadIdleWaitLatency.snapshotAndReset()
@@ -459,6 +772,53 @@ object SpeedDebugController {
         val (pktProcAvg, pktProcMax) = packetProcLatency.snapshotAndReset()
         val (vpnTunAvg, vpnTunMax) = vpnTunLatency.snapshotAndReset()
         val (qDepthAvg, qDepthMax, curQDepth) = queueDepthStats.snapshotAndResetWindow()
+
+        var sustWindowSec = 0
+        var sustQAvg = 0.0
+        var sustQMax = 0
+        var sustQDrops = 0L
+        var sustCritDrops = 0L
+        var sustPktsPerXfer = 0.0
+        var sustUsbFail = 0L
+        synchronized(sustainedBuckets) {
+            sustainedBuckets.addLast(
+                SustainedSecondBucket(
+                    atMs = nowMs,
+                    queueDepthAvg = qDepthAvg,
+                    queueDepthMax = qDepthMax,
+                    txQueueDrops = winQDrops,
+                    txCriticalDrops = winCritDrops,
+                    txPackets = winTxPkts,
+                    txTransfers = winTxXfers,
+                    usbFailures = winUsbRxFail + winUsbTxFail + winUsbShort,
+                ),
+            )
+            while (sustainedBuckets.size > SUSTAINED_MAX_BUCKETS) {
+                sustainedBuckets.removeFirst()
+            }
+            while (sustainedBuckets.size > 1 && nowMs - sustainedBuckets.first().atMs > SUSTAINED_WINDOW_MAX_MS) {
+                sustainedBuckets.removeFirst()
+            }
+            sustWindowSec = sustainedBuckets.size
+            if (sustWindowSec > 0) {
+                var sumQAvg = 0.0
+                var sumPkts = 0L
+                var sumXfers = 0L
+                for (b in sustainedBuckets) {
+                    sumQAvg += b.queueDepthAvg
+                    if (b.queueDepthMax > sustQMax) sustQMax = b.queueDepthMax
+                    sustQDrops += b.txQueueDrops
+                    sustCritDrops += b.txCriticalDrops
+                    sumPkts += b.txPackets
+                    sumXfers += b.txTransfers
+                    sustUsbFail += b.usbFailures
+                }
+                sustQAvg = sumQAvg / sustWindowSec.toDouble()
+                sustPktsPerXfer = if (sumXfers > 0L) sumPkts.toDouble() / sumXfers.toDouble() else 0.0
+            }
+        }
+
+        val csumSamples = synchronized(rxChecksumSampleList) { rxChecksumSampleList.toList() }
 
         var updatedSnapshot = _telemetry.value
         _telemetry.update { current ->
@@ -513,6 +873,51 @@ object SpeedDebugController {
                 assocStatusText = currentAssocStatusText,
                 perRateTxStats = currentPerRateTxStats,
                 lastOneSecSummary = summaryNote ?: current.lastOneSecSummary,
+                txAckOrDnsDrops = txAckOrDnsDropCount.get(),
+                txDnsPackets = txDnsPacketCount.get(),
+                rxDnsPackets = rxDnsPacketCount.get(),
+                txQuicUdp443 = txQuicUdp443Count.get(),
+                rxQuicUdp443 = rxQuicUdp443Count.get(),
+                txMssClamped = txMssClampedCount.get(),
+                rxMssClamped = rxMssClampedCount.get(),
+                txIpv4Fragmented = txIpv4FragmentedCount.get(),
+                rxIpv4Fragments = rxIpv4FragmentCount.get(),
+                txIcmpFragNeededSent = txIcmpFragNeededCount.get(),
+                txDropIpv6 = txDropIpv6Count.get(),
+                rxChecksumErrors = rxChecksumErrorCount.get(),
+                rxChecksumHwFlagged = rxChecksumHwFlaggedCount.get(),
+                rxChecksumHwFalsePositives = rxChecksumHwFalsePositiveCount.get(),
+                rxChecksumSwCorruptDrops = rxChecksumSwCorruptDropCount.get(),
+                rxChecksumSamples = csumSamples,
+                rxAmsduDecoded = rxAmsduDecodedCount.get(),
+                rxAmsduSubframes = rxAmsduSubframeCount.get(),
+                rxFragReassembled = rxFragReassembledCount.get(),
+                rxFragDrops = rxFragDropCount.get(),
+                rxDupDrops = rxDupDropCount.get(),
+                usbRxMaxPacketSize = currentUsbRxMaxPacketSize,
+                usbTxMaxPacketSize = currentUsbTxMaxPacketSize,
+                usbSpeedModeLabel = currentUsbSpeedModeLabel,
+                usbRxFailuresTotal = usbRxFailureCount.get(),
+                usbTxFailuresTotal = usbTxFailureCount.get(),
+                usbShortReadsTotal = usbShortReadCount.get(),
+                usbUnexpectedResets = usbUnexpectedResetCount.get(),
+                usbRxFailuresPerSec = usbRxFailPerSec,
+                usbTxFailuresPerSec = usbTxFailPerSec,
+                usbShortReadsPerSec = usbShortPerSec,
+                usbPeakFailuresPerSec = peakUsbFailPerSec,
+                sustainedWindowSec = sustWindowSec,
+                sustainedQueueDepthAvg = sustQAvg,
+                sustainedQueueDepthMax = sustQMax,
+                sustainedTxQueueDrops = sustQDrops,
+                sustainedTxCriticalDrops = sustCritDrops,
+                sustainedTxPacketsPerTransferAvg = sustPktsPerXfer,
+                sustainedUsbFailures = sustUsbFail,
+                dnsFailCount = dnsFailTotalCount.get(),
+                tcpResetOrTimeoutCount = tcpResetOrTimeoutTotalCount.get(),
+                ipv6RejectedCount = ipv6RejectedTotalCount.get(),
+                ampduTxActive = currentAmpduTxActive,
+                ampduTxWindow = currentAmpduTxWindow,
+                ampduRxActive = currentAmpduRxActive,
             )
             updatedSnapshot = next
             next
@@ -556,6 +961,43 @@ object SpeedDebugController {
         rxDropQueueCount.set(0L)
         rxDropMalformedCount.set(0L)
         lastWindowAtMs.set(0L)
+        txAckOrDnsDropCount.set(0L)
+        txDnsPacketCount.set(0L)
+        rxDnsPacketCount.set(0L)
+        txQuicUdp443Count.set(0L)
+        rxQuicUdp443Count.set(0L)
+        txMssClampedCount.set(0L)
+        rxMssClampedCount.set(0L)
+        txIpv4FragmentedCount.set(0L)
+        rxIpv4FragmentCount.set(0L)
+        txIcmpFragNeededCount.set(0L)
+        txDropIpv6Count.set(0L)
+        rxChecksumErrorCount.set(0L)
+        rxChecksumHwFlaggedCount.set(0L)
+        rxChecksumHwFalsePositiveCount.set(0L)
+        rxChecksumSwCorruptDropCount.set(0L)
+        synchronized(rxChecksumSampleList) { rxChecksumSampleList.clear() }
+        rxAmsduDecodedCount.set(0L)
+        rxAmsduSubframeCount.set(0L)
+        rxFragReassembledCount.set(0L)
+        rxFragDropCount.set(0L)
+        rxDupDropCount.set(0L)
+        usbRxFailureCount.set(0L)
+        usbTxFailureCount.set(0L)
+        usbShortReadCount.set(0L)
+        usbUnexpectedResetCount.set(0L)
+        windowUsbRxFailureCount.set(0L)
+        windowUsbTxFailureCount.set(0L)
+        windowUsbShortReadCount.set(0L)
+        windowTxPacketCount.set(0L)
+        windowTxTransferCount.set(0L)
+        windowTxQueueDropCount.set(0L)
+        windowTxCriticalDropCount.set(0L)
+        currentUsbRxMaxPacketSize = 0
+        currentUsbTxMaxPacketSize = 0
+        currentUsbSpeedModeLabel = "Unknown"
+        peakUsbFailPerSec = 0.0
+        synchronized(sustainedBuckets) { sustainedBuckets.clear() }
         usbReadLatency.reset()
         usbReadIdleWaitLatency.reset()
         usbWriteLatency.reset()
@@ -566,6 +1008,9 @@ object SpeedDebugController {
         deauthOrHandshakeFailedFlag = false
         lastAuthFailureDetailText = null
         currentPerRateTxStats = "none"
+        dnsFailTotalCount.set(0L)
+        tcpResetOrTimeoutTotalCount.set(0L)
+        ipv6RejectedTotalCount.set(0L)
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,

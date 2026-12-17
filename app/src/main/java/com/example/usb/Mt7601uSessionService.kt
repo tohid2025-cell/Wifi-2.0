@@ -225,13 +225,19 @@ object Mt7601uSessionController {
         lastVpnTelemetry = null
         _lastDropReason.value = null
         val cleanSsid = config.targetSsid.trim().ifBlank { "Wi-Fi" }
+        val isOpen = config.passphraseChars.isEmpty()
         if (BackgroundPersistencePrefs.isKeepRunningInBackground(context)) {
             BackgroundPersistencePrefs.saveActiveSessionState(
                 context = context,
                 ssid = cleanSsid,
                 vpnWasActive = config.wantVpnOnRestore,
+                isOpenNetwork = isOpen,
             )
-            PassphraseKeystore.saveStickyRestorePassphrase(context, cleanSsid, config.passphraseChars)
+            if (isOpen) {
+                PassphraseKeystore.clearStickyRestorePassphrase(context)
+            } else {
+                PassphraseKeystore.saveStickyRestorePassphrase(context, cleanSsid, config.passphraseChars)
+            }
         } else {
             BackgroundPersistencePrefs.clearActiveSessionState(context)
             PassphraseKeystore.clearStickyRestorePassphrase(context)
@@ -633,10 +639,10 @@ class Mt7601uSessionService : Service() {
         }
         val hasPerm = attachedDev != null && usbMgr?.hasPermission(attachedDev) == true
         val ssid = record.ssid.orEmpty()
-        val passChars = if (ssid.isNotBlank()) {
-            PassphraseKeystore.loadStickyRestorePassphrase(this, ssid)
-        } else {
-            null
+        val passChars = when {
+            ssid.isBlank() -> null
+            record.isOpenNetwork -> CharArray(0)
+            else -> PassphraseKeystore.loadStickyRestorePassphrase(this, ssid)
         }
 
         if (!BackgroundPersistencePolicy.canAttemptStickyRestore(

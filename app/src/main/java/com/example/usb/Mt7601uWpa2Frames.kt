@@ -445,7 +445,7 @@ object Mt7601uWpa2Frames {
      *   - Tag 0: Exact raw SSID bytes (preserves trailing spaces!)
      *   - Tag 1: Supported Rates IE
      *   - Tag 50 (optional): Extended Supported Rates IE
-     *   - Tag 48: Canonical 22B RSN IE
+     *   - Tag 48 (optional): Canonical 22B RSN IE for WPA2; omitted for Open networks
      *   - Tag 45 (optional): HT Capabilities IE when Phase 2 HT rates toggle is enabled
      */
     fun buildWpa2AssocRequestMpdu(
@@ -456,12 +456,14 @@ object Mt7601uWpa2Frames {
         ssidRawBytes: ByteArray,
         supportedRates: ByteArray = byteArrayOf(),
         extendedRates: ByteArray = byteArrayOf(),
-        rsnIe: ByteArray,
+        rsnIe: ByteArray?,
         htCapabilitiesIe: ByteArray? = null,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
-        require(rsnIe.size >= 2 && rsnIe[0].toInt() == WLAN_EID_RSN) { "Invalid RSN IE" }
+        if (rsnIe != null) {
+            require(rsnIe.size >= 2 && rsnIe[0].toInt() == WLAN_EID_RSN) { "Invalid RSN IE" }
+        }
         if (htCapabilitiesIe != null) {
             require(htCapabilitiesIe.size == 28 && htCapabilitiesIe[0].toInt() == WLAN_EID_HT_CAP) {
                 "Invalid HT Capabilities IE"
@@ -476,9 +478,10 @@ object Mt7601uWpa2Frames {
         }
         val extRates = extendedRates.copyOf(minOf(extendedRates.size, 16))
         val extIeSize = if (extRates.isNotEmpty()) 2 + extRates.size else 0
+        val rsnIeSize = rsnIe?.size ?: 0
         val htIeSize = htCapabilitiesIe?.size ?: 0
 
-        val totalLen = 24 + 4 + (2 + ssidBytes.size) + (2 + suppRates.size) + extIeSize + rsnIe.size + htIeSize
+        val totalLen = 24 + 4 + (2 + ssidBytes.size) + (2 + suppRates.size) + extIeSize + rsnIeSize + htIeSize
         val mpdu = ByteArray(totalLen)
 
         // Frame Control: Mgmt / Association Request (0x0000)
@@ -492,9 +495,10 @@ object Mt7601uWpa2Frames {
         mpdu[22] = 0x00
         mpdu[23] = 0x00
 
-        // Capability Info: ESS=1 AND Privacy=1, plus Short Preamble & Short Slot if AP uses them
+        // Capability Info: ESS=1, Privacy=1 only when RSN IE is present, plus Short Preamble & Short Slot if AP uses them
+        val privacyBit = if (rsnIe != null) Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY else 0
         val reqCap = Mt7601uMgmtFrames.WLAN_CAPABILITY_ESS or
-            Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY or
+            privacyBit or
             (apCapInfo and (Mt7601uMgmtFrames.WLAN_CAPABILITY_SHORT_PREAMBLE or Mt7601uMgmtFrames.WLAN_CAPABILITY_SHORT_SLOT_TIME))
         writeLe16(mpdu, 24, reqCap)
         writeLe16(mpdu, 26, listenInterval and 0xFFFF)
@@ -517,8 +521,10 @@ object Mt7601uWpa2Frames {
             pos += extRates.size
         }
 
-        rsnIe.copyInto(mpdu, destinationOffset = pos)
-        pos += rsnIe.size
+        if (rsnIe != null) {
+            rsnIe.copyInto(mpdu, destinationOffset = pos)
+            pos += rsnIe.size
+        }
         if (htCapabilitiesIe != null) {
             htCapabilitiesIe.copyInto(mpdu, destinationOffset = pos)
         }

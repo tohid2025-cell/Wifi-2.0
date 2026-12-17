@@ -129,6 +129,7 @@ object Mt7601uDhcpFrames {
         apBssid: ByteArray,
         chipMac: ByteArray,
         xid: Int,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -137,8 +138,9 @@ object Mt7601uDhcpFrames {
         val ipTotalLen = IPV4_HDR_LEN + udpTotalLen
         val mpdu = ByteArray(24 + LLC_SNAP_IPV4.size + ipTotalLen)
 
-        // 802.11 MAC Header (24B): ToDS=1, Protected=1, Type=Data -> 0x4108
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        // 802.11 MAC Header (24B): ToDS=1, optional Protected=1, Type=Data
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)      // A1 = BSSID
         chipMac.copyInto(mpdu, destinationOffset = 10)     // A2 = our MAC
@@ -212,6 +214,7 @@ object Mt7601uDhcpFrames {
         expectedXid: Int,
         wantGroupM1: Boolean,
         wantDhcpOffer: Boolean,
+        allowUnencryptedData: Boolean = false,
     ): PostM4DhcpRxOutcome {
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
@@ -321,9 +324,10 @@ object Mt7601uDhcpFrames {
                                 }
                             }
 
+                            val effectiveDecryptOk = flags.decrypt || (allowUnencryptedData && !isProtected)
                             if (wantDhcpOffer &&
                                 dhcpOffer == null &&
-                                flags.decrypt &&
+                                effectiveDecryptOk &&
                                 !flags.icvErr &&
                                 !flags.micErr
                             ) {

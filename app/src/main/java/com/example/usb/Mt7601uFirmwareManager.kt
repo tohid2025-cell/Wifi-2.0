@@ -20,6 +20,8 @@ object Mt7601uFirmwareStorage {
     private const val KEY_FIRMWARE_SOURCE = "firmware_source_label"
     private const val FIRMWARE_DIR = "firmware"
     private const val FIRMWARE_FILE_NAME = "mt7601u.bin"
+    const val BUNDLED_FIRMWARE_ASSET = "mt7601u.bin"
+    const val BUNDLED_LICENSE_ASSET = "LICENCE.ralink-a-mediatek-company-firmware"
     private const val MAX_DOWNLOAD_BYTES = 1024 * 1024 // 1 MB safety cap (mt7601u.bin is ~45 KB)
     private const val TIMEOUT_MS = 15_000
 
@@ -52,6 +54,14 @@ object Mt7601uFirmwareStorage {
         return deleted
     }
 
+    fun loadBundledLicenseText(context: Context): String {
+        return runCatching {
+            context.assets.open(BUNDLED_LICENSE_ASSET).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrElse {
+            "Ralink / MediaTek MT7601U redistributable firmware license (assets/$BUNDLED_LICENSE_ASSET)."
+        }
+    }
+
     fun loadCachedFirmware(context: Context): Result<CachedFirmwareState>? {
         val file = getFirmwareFile(context)
         if (!file.exists()) return null
@@ -63,6 +73,32 @@ object Mt7601uFirmwareStorage {
             CachedFirmwareState(
                 filePath = file.absolutePath,
                 sourceLabel = sourceLabel,
+                image = image,
+            )
+        }
+    }
+
+    /**
+     * Loads a valid cached mt7601u.bin or automatically extracts and validates the
+     * APK-bundled assets/mt7601u.bin into private storage so no manual download is needed.
+     */
+    fun loadBundledOrCachedFirmware(context: Context): Result<CachedFirmwareState> {
+        val existing = loadCachedFirmware(context)
+        if (existing != null && existing.isSuccess) {
+            return existing
+        }
+        return runCatching {
+            val bytes = context.assets.open(BUNDLED_FIRMWARE_ASSET).use { stream ->
+                readBounded(stream, MAX_DOWNLOAD_BYTES)
+            }
+            val image = Mt7601uProtocol.parseFirmwareImage(bytes).getOrThrow()
+            val dest = getFirmwareFile(context)
+            dest.writeBytes(bytes)
+            val label = "Bundled in APK (assets/$BUNDLED_FIRMWARE_ASSET)"
+            saveSourceLabel(context, label)
+            CachedFirmwareState(
+                filePath = dest.absolutePath,
+                sourceLabel = label,
                 image = image,
             )
         }

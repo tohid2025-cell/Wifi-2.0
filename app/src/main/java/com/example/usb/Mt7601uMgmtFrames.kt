@@ -181,6 +181,7 @@ object Mt7601uMgmtFrames {
         pktId: Int = 1,
         wiv: Boolean = true,
         qsel: Int = Mt7601uActiveScanner.MT_QSEL_EDCA,
+        flags: Int = 0,
     ): ByteArray {
         require(mpdu.size >= 24) { "MPDU must be at least 24 bytes" }
         val hdrPad = if ((hdrLen % 4) != 0) 2 else 0
@@ -201,7 +202,7 @@ object Mt7601uMgmtFrames {
         Mt7601uProtocol.writeLe32(buf, 0, txInfo)
 
         val txwiOff = 4
-        writeLe16(buf, txwiOff + 0, 0x0000)
+        writeLe16(buf, txwiOff + 0, flags and 0xFFFF)
         writeLe16(buf, txwiOff + 2, rateCtl and 0xFFFF)
         buf[txwiOff + 4] = (ackCtl and 0xFF).toByte()
         buf[txwiOff + 5] = (wcid and 0xFF).toByte()

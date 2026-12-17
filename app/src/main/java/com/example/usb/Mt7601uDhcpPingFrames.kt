@@ -147,6 +147,7 @@ object Mt7601uDhcpPingFrames {
         xid: Int,
         offeredIpBytes: ByteArray,
         serverIdBytes: ByteArray?,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -157,7 +158,8 @@ object Mt7601uDhcpPingFrames {
         val ipTotalLen = Mt7601uDhcpFrames.IPV4_HDR_LEN + udpTotalLen
         val mpdu = ByteArray(24 + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size + ipTotalLen)
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -233,6 +235,7 @@ object Mt7601uDhcpPingFrames {
         xid: Int,
         leasedIpBytes: ByteArray,
         serverIdBytes: ByteArray?,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -244,7 +247,8 @@ object Mt7601uDhcpPingFrames {
         val ipTotalLen = Mt7601uDhcpFrames.IPV4_HDR_LEN + udpTotalLen
         val mpdu = ByteArray(24 + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size + ipTotalLen)
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -316,6 +320,7 @@ object Mt7601uDhcpPingFrames {
         id: Int,
         seq: Int,
         payloadSeed: ByteArray? = null,
+        protectedBit: Boolean = true,
     ): ByteArray {
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
@@ -326,7 +331,8 @@ object Mt7601uDhcpPingFrames {
         val ipTotalLen = Mt7601uDhcpFrames.IPV4_HDR_LEN + ICMP_MSG_LEN // 60B
         val mpdu = ByteArray(24 + Mt7601uDhcpFrames.LLC_SNAP_IPV4.size + ipTotalLen) // 92B
 
-        writeLe16(mpdu, 0, Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED)
+        val fc = if (protectedBit) Mt7601uWpa2CompleteFrames.FC_DATA_TODS_PROTECTED else Mt7601uWpa2CompleteFrames.FC_DATA_TODS
+        writeLe16(mpdu, 0, fc)
         writeLe16(mpdu, 2, 0x0000)
         apBssid.copyInto(mpdu, destinationOffset = 4)
         chipMac.copyInto(mpdu, destinationOffset = 10)
@@ -392,6 +398,7 @@ object Mt7601uDhcpPingFrames {
         wantIcmpSrcIp: ByteArray? = null,
         wantIcmpId: Int? = null,
         wantIcmpSeq: Int? = null,
+        allowUnencryptedData: Boolean = false,
     ): PostM4DhcpPingRxOutcome {
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
@@ -413,6 +420,7 @@ object Mt7601uDhcpPingFrames {
                 expectedXid = expectedXid,
                 wantGroupM1 = wantGroupM1,
                 wantDhcpOffer = wantDhcpOffer,
+                allowUnencryptedData = allowUnencryptedData,
             )
             groupM1 = baseOutcome.groupM1
             dhcpOffer = baseOutcome.dhcpOffer
@@ -490,10 +498,11 @@ object Mt7601uDhcpPingFrames {
                             header24Hex = hdr24Hex,
                         )
 
+                        val effectiveDecryptOk = flags.decrypt || (allowUnencryptedData && !isProtected)
                         if (isFromApTa &&
                             (isToUs || isBroadcast) &&
                             (fSubtype and 0x04) == 0 &&
-                            flags.decrypt &&
+                            effectiveDecryptOk &&
                             !flags.icvErr &&
                             !flags.micErr
                         ) {

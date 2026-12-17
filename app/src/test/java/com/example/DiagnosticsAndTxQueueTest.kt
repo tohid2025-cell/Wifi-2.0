@@ -597,4 +597,377 @@ class DiagnosticsAndTxQueueTest {
         assertTrue(ofdmReport.contains("htRatesEnabled: true"))
         assertTrue(ofdmReport.contains("Per-rate TX stats: HT MCS5: 12 ok / 6 fail | OFDM 54: 20 ok / 0 fail"))
     }
+
+    @Test
+    fun shortTxQueuePreservesTcpAcksAndDnsUnderBulkFlood() {
+        val queue = Mt7601uVpnPackets.PrioritizedTxQueue<Int>(
+            capacity = 64,
+            isProtected = { it in 1000..1999 },
+            criticalOverflowSlack = 32,
+        )
+        // Flood with 64 bulk frames
+        for (i in 1..64) {
+            val res = queue.offer(i, Mt7601uVpnPackets.TxPacketPriority.NORMAL)
+            assertTrue(res.accepted)
+        }
+        assertEquals(64, queue.size())
+
+        // Incoming DNS & TCP ACK evict oldest bulk packets (1, 2) and are accepted without drop
+        val dnsOffer = queue.offer(1001, Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL)
+        assertTrue(dnsOffer.accepted)
+        assertTrue(dnsOffer.evictedOldest)
+
+        val ackOffer = queue.offer(1002, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK)
+        assertTrue(ackOffer.accepted)
+        assertTrue(ackOffer.evictedOldest)
+
+        // When only critical items fill capacity, new critical items still enter bounded slack; bulk is rejected
+        val queueOnlyCritical = Mt7601uVpnPackets.PrioritizedTxQueue<Int>(
+            capacity = 2,
+            isProtected = { it in 1000..1999 },
+            criticalOverflowSlack = 2,
+        )
+        assertTrue(queueOnlyCritical.offer(1001, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK).accepted)
+        assertTrue(queueOnlyCritical.offer(1002, Mt7601uVpnPackets.TxPacketPriority.SMALL_CONTROL).accepted)
+        val slackOffer = queueOnlyCritical.offer(1003, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK)
+        assertTrue(slackOffer.accepted)
+        assertFalse(slackOffer.evictedOldest)
+        assertFalse(queueOnlyCritical.offer(2001, Mt7601uVpnPackets.TxPacketPriority.NORMAL).accepted)
+
+        // Poll order: TCP_ACK (1002), SMALL_CONTROL/DNS (1001), remaining oldest NORMAL (3)
+        assertEquals(1002, queue.pollImmediate())
+        assertEquals(1001, queue.pollImmediate())
+        assertEquals(3, queue.pollImmediate())
+    }
+
+    @Test
+    fun diagnosticsReportIncludesWebTrafficAndRxAnomalyCounters() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 2.0, avgMs = 3.0, maxMs = 4.0, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 12.0, avgMs = 15.0, maxMs = 19.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 14.0, avgMs = 16.0, maxMs = 21.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "OpenCafe",
+            apRssiDbm = -55,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+        val telemetry = SpeedDebugTelemetry(
+            activeRateMbps = 65,
+            activePhyLabel = "HT MCS7",
+            txDnsPackets = 12L,
+            rxDnsPackets = 11L,
+            txQuicUdp443 = 44L,
+            rxQuicUdp443 = 40L,
+            txMssClamped = 8L,
+            rxMssClamped = 7L,
+            txIpv4Fragmented = 2L,
+            rxIpv4Fragments = 3L,
+            txIcmpFragNeededSent = 1L,
+            txAckOrDnsDrops = 0L,
+            txDropIpv6 = 5L,
+            rxAmsduDecoded = 6L,
+            rxAmsduSubframes = 14L,
+            rxFragReassembled = 1L,
+            rxFragDrops = 0L,
+            rxDupDrops = 2L,
+            rxChecksumErrors = 0L,
+        )
+        val report = DiagnosticsAnalyzer.formatCopyReport(
+            diag = diag,
+            session = session,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = telemetry,
+            issues = DiagnosticsAnalyzer.analyze(diag, session, Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE), telemetry),
+        )
+        assertTrue(report.contains("DNS tx/rx=12/11"))
+        assertTrue(report.contains("QUIC(443) tx/rx=44/40"))
+        assertTrue(report.contains("MSS clamped tx/rx=8/7"))
+        assertTrue(report.contains("RX A-MSDU=6(14 sub)"))
+        assertTrue(report.contains("RX fragReasm=1 fragDrops=0 dupDrops=2"))
+    }
+
+    private fun finalizeIpv4AndTcpChecksums(pkt: ByteArray) {
+        val ihl = (pkt[0].toInt() and 0x0F) * 4
+        val totalLen = ((pkt[2].toInt() and 0xFF) shl 8) or (pkt[3].toInt() and 0xFF)
+        pkt[10] = 0
+        pkt[11] = 0
+        var ipSum = 0
+        var i = 0
+        while (i + 1 < ihl) {
+            ipSum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        while ((ipSum ushr 16) != 0) ipSum = (ipSum and 0xFFFF) + (ipSum ushr 16)
+        val ipCsum = ipSum.inv() and 0xFFFF
+        pkt[10] = ((ipCsum ushr 8) and 0xFF).toByte()
+        pkt[11] = (ipCsum and 0xFF).toByte()
+
+        val proto = pkt[9].toInt() and 0xFF
+        val l4Len = totalLen - ihl
+        if (proto == 6 && l4Len >= 20) {
+            pkt[ihl + 16] = 0
+            pkt[ihl + 17] = 0
+            var sum = 0
+            for (k in 0 until 4 step 2) {
+                sum += ((pkt[12 + k].toInt() and 0xFF) shl 8) or (pkt[13 + k].toInt() and 0xFF)
+                sum += ((pkt[16 + k].toInt() and 0xFF) shl 8) or (pkt[17 + k].toInt() and 0xFF)
+            }
+            sum += 6 + l4Len
+            var p = ihl
+            while (p + 1 < totalLen) {
+                sum += ((pkt[p].toInt() and 0xFF) shl 8) or (pkt[p + 1].toInt() and 0xFF)
+                p += 2
+            }
+            if (p < totalLen) {
+                sum += (pkt[p].toInt() and 0xFF) shl 8
+            }
+            while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+            val tcpCsum = sum.inv() and 0xFFFF
+            pkt[ihl + 16] = ((tcpCsum ushr 8) and 0xFF).toByte()
+            pkt[ihl + 17] = (tcpCsum and 0xFF).toByte()
+        }
+    }
+
+    private fun buildRxSegmentForTest(
+        ipv4: ByteArray,
+        rxInfoFlags: Int,
+        fceInfo: Int = 0,
+        chipMac: ByteArray = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55),
+        apBssid: ByteArray = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte()),
+    ): ByteArray {
+        val mpdu = ByteArray(24 + 8 + ipv4.size)
+        mpdu[0] = 0x08
+        mpdu[1] = 0x42
+        chipMac.copyInto(mpdu, destinationOffset = 4)
+        apBssid.copyInto(mpdu, destinationOffset = 10)
+        apBssid.copyInto(mpdu, destinationOffset = 16)
+        byteArrayOf(0xAA.toByte(), 0xAA.toByte(), 0x03, 0x00, 0x00, 0x00, 0x08, 0x00)
+            .copyInto(mpdu, destinationOffset = 24)
+        ipv4.copyInto(mpdu, destinationOffset = 32)
+
+        val mpduPadded = (mpdu.size + 3) and 3.inv()
+        val segLen = 4 + Mt7601uPassiveScanner.MT_RXWI_SIZE + mpduPadded + 4
+        val dmaLen = segLen - Mt7601uPassiveScanner.MT_DMA_HDRS
+        val seg = ByteArray(segLen)
+        Mt7601uProtocol.writeLe32(seg, 0, dmaLen and 0xFFFF)
+        Mt7601uProtocol.writeLe32(seg, 4, Mt7601uWpa2CompleteFrames.MT_RXINFO_DECRYPT or rxInfoFlags)
+        Mt7601uProtocol.writeLe32(seg, 8, (mpdu.size and 0xFFF) shl 16)
+        mpdu.copyInto(seg, destinationOffset = 4 + Mt7601uPassiveScanner.MT_RXWI_SIZE)
+        Mt7601uProtocol.writeLe32(seg, segLen - 4, fceInfo)
+        return seg
+    }
+
+    @Test
+    fun diagnosticsAnalyzer_usbHealthCheckDetectsFailuresWithoutConfusingSoftwareQueueDrops() {
+        val diag = DiagnosticsUiState(
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 2.0, avgMs = 3.1, maxMs = 4.5, status = PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", sent = 5, received = 5, lossPercent = 0.0, minMs = 10.0, avgMs = 12.0, maxMs = 15.0, status = PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", sent = 5, received = 5, lossPercent = 0.0, minMs = 11.0, avgMs = 13.0, maxMs = 16.0, status = PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(status = PingTargetStatus.PASS, detail = "resolved"),
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "HomeWiFi",
+            apRssiDbm = -54,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+
+        // Pure software queue drops (queueFull=5148, ackDrops=5025) with healthy HS 512/512B USB must NOT claim USB cable/power error
+        val swOnlyIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = session,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE, txPackets = 20_000L, txDropQueueFull = 5148L, txErrors = 0L),
+            telemetry = SpeedDebugTelemetry(
+                totalTxPackets = 20_000L,
+                txQueueFullDrops = 5148L,
+                txAckOrDnsDrops = 5025L,
+                usbRxMaxPacketSize = 512,
+                usbTxMaxPacketSize = 512,
+                usbSpeedModeLabel = "HS (512/512B)",
+                activeRateMbps = 65,
+                activePhyLabel = "HT MCS7",
+            ),
+        )
+        assertFalse(swOnlyIssues.any { it.id == "usb_errors" })
+
+        // Real USB transfer failure spike or Full-Speed downgrade DOES trigger Possible USB cable or power issue
+        val usbSpikeTelemetry = SpeedDebugTelemetry(
+            usbRxMaxPacketSize = 64,
+            usbTxMaxPacketSize = 64,
+            usbSpeedModeLabel = "FS (64/64B) - slow!",
+            usbRxFailuresTotal = 4L,
+            usbTxFailuresTotal = 2L,
+            usbShortReadsTotal = 1L,
+            usbUnexpectedResets = 1L,
+            usbRxFailuresPerSec = 3.0,
+            usbPeakFailuresPerSec = 5.0,
+            activeRateMbps = 65,
+            activePhyLabel = "HT MCS7",
+        )
+        val usbIssues = DiagnosticsAnalyzer.analyze(
+            diag = diag,
+            session = session,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = usbSpikeTelemetry,
+        )
+        val usbItem = usbIssues.firstOrNull { it.id == "usb_errors" }
+        assertTrue(usbItem != null)
+        assertEquals("Possible USB cable or power issue.", usbItem!!.headline)
+        assertTrue(usbItem.explanation.contains("FS (64/64B)"))
+        val report = DiagnosticsAnalyzer.formatCopyReport(
+            diag = diag,
+            session = session,
+            vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE),
+            telemetry = usbSpikeTelemetry,
+            issues = usbIssues,
+        )
+        assertTrue(report.contains("USB Health: mode=FS (64/64B) - slow! | RX fail=4 (3.0/s) | TX fail=2"))
+    }
+
+    @Test
+    fun rxChecksumVerification_rescuesHwFalsePositives_dropsGenuineCorrupt_andMasksIps() {
+        val chipMac = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val apBssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+
+        // 1. Valid TCP ACK with private-ish IPs 192.168.1.50 -> 93.184.216.34, flagged by MT7601U HW as bad checksum
+        val validTcp = buildIpv4TcpPacket(totalLen = 40, tcpFlags = 0x10)
+        byteArrayOf(192.toByte(), 168.toByte(), 1, 50).copyInto(validTcp, destinationOffset = 16)
+        byteArrayOf(93, 184.toByte(), 216.toByte(), 34).copyInto(validTcp, destinationOffset = 12)
+        finalizeIpv4AndTcpChecksums(validTcp)
+
+        // 2. Valid UDP packet with csum == 0x0000 (allowed per RFC 768), flagged via FCE L3L4_DONE | UDP_ERR
+        val validUdpZero = buildIpv4UdpPacket(totalLen = 33, srcPort = 443, dstPort = 51000)
+        byteArrayOf(192.toByte(), 168.toByte(), 1, 50).copyInto(validUdpZero, destinationOffset = 16)
+        byteArrayOf(8, 8, 4, 4).copyInto(validUdpZero, destinationOffset = 12)
+        validUdpZero[24] = 0
+        validUdpZero[25] = 13 // UDP length = 13 bytes (odd byte tail check)
+        finalizeIpv4AndTcpChecksums(validUdpZero)
+
+        // 3. Valid non-first IPv4 fragment with HW error flag -> L4 check skipped, delivered
+        val validFrag = buildIpv4TcpPacket(totalLen = 40, tcpFlags = 0x10)
+        validFrag[6] = 0x00
+        validFrag[7] = 0x20 // frag offset = 32 (*8 bytes)
+        finalizeIpv4AndTcpChecksums(validFrag)
+
+        val seg1 = buildRxSegmentForTest(validTcp, rxInfoFlags = Mt7601uSessionFrames.MT_RXINFO_TCP_SUM_ERR, chipMac = chipMac, apBssid = apBssid)
+        val seg2 = buildRxSegmentForTest(
+            validUdpZero,
+            rxInfoFlags = 0,
+            fceInfo = Mt7601uSessionFrames.MT_RXD_PKT_INFO_L3L4_DONE or Mt7601uSessionFrames.MT_RXD_PKT_INFO_UDP_ERR,
+            chipMac = chipMac,
+            apBssid = apBssid,
+        )
+        val seg3 = buildRxSegmentForTest(validFrag, rxInfoFlags = Mt7601uSessionFrames.MT_RXINFO_IP_SUM_ERR, chipMac = chipMac, apBssid = apBssid)
+
+        val combinedFalsePos = seg1 + seg2 + seg3
+        val fpResult = Mt7601uSessionFrames.parseSessionRxBuffer(
+            buffer = combinedFalsePos,
+            length = combinedFalsePos.size,
+            chipMac = chipMac,
+            apBssid = apBssid,
+            ourIpBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 50),
+        )
+        assertEquals(3, fpResult.checksumHwFlagged)
+        assertEquals(3, fpResult.checksumHwFalsePositives)
+        assertEquals(0, fpResult.checksumSwCorruptDrops)
+        assertEquals(0, fpResult.checksumErrors)
+        assertEquals(3, fpResult.tunIpv4Packets.size)
+        assertTrue(fpResult.checksumSamples.all { it.startsWith("[HW_FALSE_POS]") && it.contains("********") })
+        // Privacy check: real source/dest IP octets must be masked
+        assertFalse(fpResult.checksumSamples.any { it.contains("c0a80132", ignoreCase = true) || it.contains("5db8d822", ignoreCase = true) })
+
+        // Now corrupt TCP checksum on seg1 (keep IP header valid) + corrupt IP header checksum on seg2 -> both dropped
+        val corruptTcp = validTcp.copyOf()
+        corruptTcp[20 + 16] = (corruptTcp[20 + 16].toInt() xor 0xFF).toByte()
+        val corruptIpHdr = validTcp.copyOf()
+        corruptIpHdr[10] = (corruptIpHdr[10].toInt() xor 0xAA).toByte()
+
+        val segBadTcp = buildRxSegmentForTest(corruptTcp, rxInfoFlags = Mt7601uSessionFrames.MT_RXINFO_TCP_SUM_ERR, chipMac = chipMac, apBssid = apBssid)
+        val segBadIp = buildRxSegmentForTest(corruptIpHdr, rxInfoFlags = Mt7601uSessionFrames.MT_RXINFO_IP_SUM_ERR, chipMac = chipMac, apBssid = apBssid)
+        val combinedCorrupt = segBadTcp + segBadIp
+        val badResult = Mt7601uSessionFrames.parseSessionRxBuffer(
+            buffer = combinedCorrupt,
+            length = combinedCorrupt.size,
+            chipMac = chipMac,
+            apBssid = apBssid,
+            ourIpBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 50),
+        )
+        assertEquals(2, badResult.checksumHwFlagged)
+        assertEquals(0, badResult.checksumHwFalsePositives)
+        assertEquals(2, badResult.checksumSwCorruptDrops)
+        assertEquals(2, badResult.checksumErrors)
+        assertEquals(0, badResult.tunIpv4Packets.size)
+        assertEquals(2, badResult.checksumSamples.size)
+        assertTrue(badResult.checksumSamples.all { it.startsWith("[SW_CORRUPT]") })
+    }
+
+    @Test
+    fun speedDebugController_sustained60sRollingWindowAndUsbFailurePerSec() {
+        var snap = SpeedDebugTelemetry()
+        for (sec in 1..65) {
+            SpeedDebugController.recordQueueDepth(if (sec % 10 == 0) 20 else 4)
+            SpeedDebugController.recordTxTransferMetrics(durationNs = 800_000L, packetCount = 4)
+            if (sec == 5) {
+                SpeedDebugController.recordTxQueueFullDrops(2)
+            }
+            if (sec == 60) {
+                SpeedDebugController.recordUsbRxFailure(1)
+            }
+            snap = SpeedDebugController.tickMbpsWindow(nowMs = sec * 1_000L)
+        }
+        // Only the last 60 1s buckets are kept in the rolling sustained window (sec 6..65 -> sec 5 drop rotated out, sec 60 failure retained)
+        assertEquals(60, snap.sustainedWindowSec)
+        assertEquals(20, snap.sustainedQueueDepthMax)
+        assertTrue(snap.sustainedQueueDepthAvg in 5.0..6.5)
+        assertEquals(4.0, snap.sustainedTxPacketsPerTransferAvg, 0.05)
+        assertEquals(0L, snap.sustainedTxCriticalDrops)
+        assertEquals(0L, snap.sustainedTxQueueDrops)
+        assertEquals(1L, snap.sustainedUsbFailures)
+        assertTrue(snap.usbPeakFailuresPerSec >= 1.0)
+    }
+
+    @Test
+    fun arpCacheAndUrgentTxQueue_preserveCriticalPacketsUnderBurstLoad() {
+        val cache = Mt7601uVpnPackets.ArpResolutionCache()
+        val ipBytes = byteArrayOf(192.toByte(), 168.toByte(), 1, 99)
+        val ipKey = Mt7601uVpnPackets.ipv4ToKey(ipBytes)
+        val routerMac = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+
+        // Enqueue 16 bulk UDP packets followed by 8 critical TCP ACK & DNS packets
+        for (i in 0 until 16) {
+            val bulk = buildIpv4UdpPacket(totalLen = 1200, srcPort = 40000 + i, dstPort = 443)
+            val res = cache.enqueueAndShouldSendProbeDetailed(ipKey, bulk, nowMs = 1000L)
+            assertEquals(0, res.criticalDroppedCount)
+        }
+        for (i in 0 until 8) {
+            val ack = buildIpv4TcpPacket(totalLen = 40, tcpFlags = 0x10)
+            val res = cache.enqueueAndShouldSendProbeDetailed(ipKey, ack, nowMs = 1000L + i)
+            assertEquals(1, res.droppedCount)
+            assertEquals(0, res.criticalDroppedCount)
+        }
+        val drained = cache.put(ipBytes, routerMac, nowMs = 1050L)
+        assertEquals(16, drained.size)
+        val ackCount = drained.count { Mt7601uVpnPackets.isCriticalNonDroppableIpv4(it) }
+        assertEquals(8, ackCount)
+
+        // Expanded urgent queue (256 + 256 slack = 512) admits 512 TCP ACK / DNS burst with zero critical drops
+        val urgentQueue = Mt7601uVpnPackets.PrioritizedTxQueue<Int>(
+            capacity = 256,
+            isProtected = { true },
+            criticalOverflowSlack = 256,
+        )
+        var dropped = 0
+        for (i in 1..512) {
+            if (!urgentQueue.offer(i, Mt7601uVpnPackets.TxPacketPriority.TCP_ACK).accepted) {
+                dropped++
+            }
+        }
+        assertEquals(0, dropped)
+        assertEquals(512, urgentQueue.size())
+    }
 }
