@@ -37,8 +37,9 @@ object StepLogFormatter {
         dhcpPingResult: Mt7601uDhcpPingResult? = null,
         sessionResult: Mt7601uSessionResult? = null,
         vpnResult: Mt7601uVpnResult? = null,
+        failureDiagnosticsReport: FailureDiagnosticsReport? = null,
     ): String {
-        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null) return ""
+        if (logs.isEmpty() && runAllState.failedSummary5Lines.isNullOrBlank() && sessionResult == null && vpnResult == null && failureDiagnosticsReport == null) return ""
 
         val runStartIdx = logs.indexOfLast {
             it.level == LogLevel.STEP && (
@@ -630,7 +631,18 @@ object StepLogFormatter {
             outLines += "... (+$truncatedEntries more WARN/ERROR item(s))"
         }
 
-        return outLines.take(maxLines).joinToString("\n")
+        if (failureDiagnosticsReport != null) {
+            val diagLines = failureDiagnosticsReport.formatForCopyReport()
+                .lineSequence()
+                .map { it.trimEnd() }
+                .filter { it.isNotBlank() }
+                .toList()
+            if (diagLines.isNotEmpty()) {
+                outLines += diagLines
+            }
+        }
+
+        return outLines.take(maxOf(maxLines, outLines.size.coerceAtMost(maxLines + 25))).joinToString("\n")
     }
 }
 

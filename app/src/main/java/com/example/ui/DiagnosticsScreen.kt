@@ -55,6 +55,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -64,6 +65,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.DiagnosisItem
 import com.example.usb.DiagnosisSeverity
@@ -141,63 +145,64 @@ fun DiagnosticsScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onClose,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("diagnostics_back_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                        )
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = stringResource(R.string.title_speed_diagnosis),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = diag.phase,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { copyReportAction() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("diagnostics_copy_top_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = stringResource(R.string.action_copy_report),
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-            )
-        },
-    ) { innerPadding ->
+    GlassMeshBackground(modifier = modifier) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_back_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                            )
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = stringResource(R.string.title_speed_diagnosis),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = diag.phase,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = { copyReportAction() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_copy_top_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.action_copy_report),
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = GlassCardFill.copy(alpha = 0.56f),
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    ),
+                )
+            },
+        ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -260,13 +265,12 @@ fun DiagnosticsScreen(
                 }
 
                 item(key = "tx_aggr_toggle_box") {
-                    Card(
+                    GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("diagnostics_tx_aggr_card"),
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        accentBorderAlpha = 0.35f,
                     ) {
                         Column(
                             modifier = Modifier
@@ -371,6 +375,7 @@ fun DiagnosticsScreen(
                 }
             }
         }
+        }
     }
 }
 
@@ -441,13 +446,13 @@ private fun DiagnosisSummaryCard(issues: List<DiagnosisItem>) {
         MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_diagnosis_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = 0.65f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -550,13 +555,12 @@ private fun DiagnosisSummaryCard(issues: List<DiagnosisItem>) {
 
 @Composable
 private fun DiagnosticsSpeedCard(diag: DiagnosticsUiState) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_speed_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -641,13 +645,12 @@ private fun SpeedStatTile(
 
 @Composable
 private fun DiagnosticsPingAndDnsCard(diag: DiagnosticsUiState) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_ping_dns_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -822,13 +825,12 @@ private fun DiagnosticsLinkInfoCard(
     val htEnabledRuntimeText = (session.htRatesEnabledRuntime ?: htRatesEnabledSetting).toString()
     val perRateText = session.perRateTxStats?.takeIf { it.isNotBlank() && it != "none" } ?: telemetry.perRateTxStats
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_link_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -878,13 +880,12 @@ private fun DiagnosticsCountersCard(
     )
     val queueDepthText = "${"%.1f".format(Locale.US, telemetry.queueDepthAvg)} / ${telemetry.queueDepthMax}"
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_counters_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -1022,13 +1023,12 @@ private fun DiagnosticsCountersCard(
 
 @Composable
 private fun DiagnosticsLatencyCard(telemetry: SpeedDebugTelemetry) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diagnostics_latency_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

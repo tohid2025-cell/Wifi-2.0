@@ -3,4 +3,6 @@
     <!-- 0x148F = 5263, 0x2878 = 10360, 0x7601 = 30209 -->
     <usb-device vendor-id="5263" product-id="10360" />
     <usb-device vendor-id="5263" product-id="30209" />
+    <!-- Realtek RTL8188FTV / RTL8188FU Stage-1 stub: 0x0BDA = 3034, 0xF179 = 61817 -->
+    <usb-device vendor-id="3034" product-id="61817" />
 </resources>

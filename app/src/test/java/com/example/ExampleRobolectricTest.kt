@@ -35,9 +35,9 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `app version is v1_39 bundled firmware loads and aggregations default off`() {
-        assertEquals("1.39", BuildConfig.VERSION_NAME)
-        assertEquals(40, BuildConfig.VERSION_CODE)
+    fun `app version is v1_40 bundled firmware loads and aggregations default off`() {
+        assertEquals("1.40", BuildConfig.VERSION_NAME)
+        assertEquals(41, BuildConfig.VERSION_CODE)
         assertEquals(true, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_SKIP_VENDOR_RESET)
         assertEquals(4096, com.example.usb.FirmwareLoaderKnownGood.DEFAULT_CHUNK_PAYLOAD_BYTES)
 
@@ -68,7 +68,7 @@ class ExampleRobolectricTest {
 
         val viewModel = UsbSwitcherViewModel(app)
         val firstLog = viewModel.uiState.value.logs.firstOrNull()
-        assertTrue("First log entry must exist and include v1.39", firstLog != null && firstLog.title.contains("v1.39"))
+        assertTrue("First log entry must exist and include v1.40", firstLog != null && firstLog.title.contains("v1.40"))
         assertEquals(11, viewModel.uiState.value.startupInitState.steps.size)
         assertTrue(viewModel.uiState.value.firmwareState.isBundled)
         assertTrue(viewModel.uiState.value.firmwareState.bundledLicenseText.isNotBlank())
@@ -92,9 +92,9 @@ class ExampleRobolectricTest {
         val lastLogs = viewModel.buildPlainTextLogs(lastN = 40)
         val fullLogs = viewModel.buildFullDetailedTextLogs()
         val summaryLogs = viewModel.buildCopySummaryLogs()
-        assertTrue(keyLogs.contains("v1.39"))
-        assertTrue(lastLogs.contains("v1.39"))
-        assertTrue(fullLogs.contains("v1.39"))
+        assertTrue(keyLogs.contains("v1.40"))
+        assertTrue(lastLogs.contains("v1.40"))
+        assertTrue(fullLogs.contains("v1.40"))
         assertFalse(keyLogs.contains(secretPassphrase))
         assertFalse(lastLogs.contains(secretPassphrase))
         assertFalse(fullLogs.contains(secretPassphrase))

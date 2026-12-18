@@ -29,9 +29,9 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,13 +56,23 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.BuildConfig
 import com.example.R
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassSurface
+import com.example.update.GitHubRepoConfig
+import com.example.update.UpdateErrorKind
+import com.example.update.UpdateUiState
 
 @Composable
 fun SettingsScreen(
     keepRunningInBackground: Boolean,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
+    updateState: UpdateUiState = UpdateUiState(),
+    onCheckUpdatesNow: () -> Unit = {},
+    onSetAutoUpdate: (Boolean) -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -147,12 +157,9 @@ fun SettingsScreen(
                 )
 
                 // Card 1: Background persistence + Battery optimization + App Settings
-                Card(
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -278,14 +285,138 @@ fun SettingsScreen(
                     }
                 }
 
+                // Card 1b: App Updates (Dual-Repo GitHub Releases)
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_updates_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    accentBorderColor = if (updateState.updateAvailable) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    accentBorderAlpha = if (updateState.updateAvailable) 0.65f else 0.36f,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.title_app_updates),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · ${GitHubRepoConfig.TRACKED_REPOS.joinToString(" & ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.label_auto_update_enabled),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                            )
+                            Switch(
+                                checked = updateState.autoCheckEnabled,
+                                onCheckedChange = onSetAutoUpdate,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_auto_update_switch"),
+                            )
+                        }
+
+                        GlassSurface(
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            val statusText = when {
+                                updateState.updateAvailable ->
+                                    "Update available v${updateState.cleanVersionLabel ?: updateState.releaseTag ?: "New"} (${updateState.sourceRepo ?: "GitHub"})"
+                                !updateState.statusMessage.isNullOrBlank() -> updateState.statusMessage
+                                else -> "Tap Check app updates to compare both GitHub Release repos."
+                            }
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when {
+                                    updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
+                                    updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = onCheckUpdatesNow,
+                                enabled = !updateState.isChecking && !updateState.isDownloadingApk,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_check_updates_button"),
+                            ) {
+                                if (updateState.isChecking) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                } else {
+                                    Text(stringResource(R.string.action_updates))
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onOpenUpdateDialog,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_open_updater_button"),
+                            ) {
+                                Text(
+                                    if (updateState.updateAvailable) {
+                                        "Update available"
+                                    } else {
+                                        "Details"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Card 2: Runtime Notification Permission (Android 13+)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    Card(
+                    GlassCard(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        ),
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
@@ -340,18 +471,12 @@ fun SettingsScreen(
                 }
 
                 // Card 3: Xiaomi / MIUI / HyperOS Autostart & Battery Saver hint
-                Card(
+                GlassCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("settings_xiaomi_hint_card"),
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant,
-                    ),
+                    accentBorderAlpha = 0.28f,
                 ) {
                     Row(
                         modifier = Modifier.padding(16.dp),

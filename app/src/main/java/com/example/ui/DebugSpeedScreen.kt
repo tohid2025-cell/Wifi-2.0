@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -61,6 +62,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassMeshBackground
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugSettings
@@ -87,94 +91,96 @@ fun DebugSpeedScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onClose,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("debug_speed_back_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                        )
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = stringResource(R.string.title_debug_speed),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = stringResource(R.string.subtitle_debug_speed),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    TextButton(
-                        onClick = { SpeedDebugController.resetCounters() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("debug_speed_reset_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.RestartAlt,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_reset_counters))
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-            )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            LazyColumn(
+    GlassMeshBackground(modifier = modifier) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = Color.Transparent,
+            topBar = {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("debug_speed_back_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                            )
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = stringResource(R.string.title_debug_speed),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = stringResource(R.string.subtitle_debug_speed),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = { SpeedDebugController.resetCounters() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("debug_speed_reset_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_reset_counters))
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = GlassCardFill.copy(alpha = 0.56f),
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    ),
+                )
+            },
+        ) { innerPadding ->
+            Box(
                 modifier = Modifier
-                    .widthIn(max = 860.dp)
-                    .fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.TopCenter,
             ) {
-                item(key = "telemetry_card") {
-                    LiveTelemetryCard(
-                        telemetry = telemetry,
-                        activeMtu = settings.activeMtu,
-                    )
-                }
+                LazyColumn(
+                    modifier = Modifier
+                        .widthIn(max = 860.dp)
+                        .fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item(key = "telemetry_card") {
+                        LiveTelemetryCard(
+                            telemetry = telemetry,
+                            activeMtu = settings.activeMtu,
+                        )
+                    }
 
-                item(key = "toggles_card") {
-                    OptimizationTogglesCard(settings = settings)
-                }
+                    item(key = "toggles_card") {
+                        OptimizationTogglesCard(settings = settings)
+                    }
 
-                item(key = "speed_test_card") {
-                    BuiltInSpeedTestCard(
-                        settings = settings,
-                        telemetry = telemetry,
-                    )
+                    item(key = "speed_test_card") {
+                        BuiltInSpeedTestCard(
+                            settings = settings,
+                            telemetry = telemetry,
+                        )
+                    }
                 }
             }
         }
@@ -186,13 +192,13 @@ private fun LiveTelemetryCard(
     telemetry: SpeedDebugTelemetry,
     activeMtu: Int,
 ) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("debug_speed_telemetry_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        accentBorderColor = MaterialTheme.colorScheme.primary,
+        accentBorderAlpha = 0.4f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -372,13 +378,12 @@ private fun CounterChipTile(
 
 @Composable
 private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("debug_speed_toggles_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -515,13 +520,12 @@ private fun BuiltInSpeedTestCard(
     telemetry: SpeedDebugTelemetry,
 ) {
     val context = LocalContext.current
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("debug_speed_test_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

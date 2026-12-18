@@ -22,9 +22,12 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
 import com.example.update.GitHubUpdateOutcome
+import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import java.io.File
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -768,6 +771,92 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         triggerOnlineLookupsForUnknownDevices(devices, forceRefresh = false)
         triggerOnlineLookupsForHistory(updatedHistory)
+        assessConnectedChipDrivers(manager = manager, summaries = devices, silent = silent)
+    }
+
+    private fun assessConnectedChipDrivers(
+        manager: UsbManager,
+        summaries: List<UsbDeviceSummary>,
+        silent: Boolean,
+    ) {
+        if (summaries.isEmpty()) {
+            _uiState.update { it.copy(driverAssessmentsByVidPid = emptyMap()) }
+            return
+        }
+        viewModelScope.launch {
+            val assessments = withContext(Dispatchers.IO) {
+                val rawMap = manager.deviceList.values.associateBy { it.deviceName }
+                val logsSnapshot = _uiState.value.logs
+                val lookupSnapshot = _uiState.value.onlineUsbLookupById
+                summaries.associate { summary ->
+                    val vidPid = summary.vidPidHex().uppercase(Locale.US)
+                    val dev = rawMap[summary.deviceName]
+                    val online = lookupSnapshot[vidPid]
+                    val assessment = ChipDriverRegistry.assessDevice(
+                        usbManager = manager,
+                        device = dev,
+                        summary = summary,
+                        onlineState = online,
+                        recentLogs = logsSnapshot,
+                    )
+                    vidPid to assessment
+                }
+            }
+            _uiState.update { cur ->
+                val stage1Fail = assessments.values.firstNotNullOfOrNull { a ->
+                    a.stage1Result as? ChipStage1Result.Failure
+                }
+                cur.copy(
+                    driverAssessmentsByVidPid = assessments,
+                    latestFailureReport = stage1Fail?.failureReport ?: cur.latestFailureReport,
+                )
+            }
+            if (!silent) {
+                assessments.values.forEach { assessment ->
+                    when (val s1 = assessment.stage1Result) {
+                        is ChipStage1Result.Success -> {
+                            if (assessment.supportLevel == ChipDriverSupportLevel.STAGE1_STUB) {
+                                appendLog(
+                                    LogLevel.INFO,
+                                    "Stage-1 probe OK (${assessment.vidPid} · ${s1.info.chipName})",
+                                    "${s1.info.registerSummary} | ${s1.info.endpointsNote}",
+                                )
+                            }
+                        }
+                        is ChipStage1Result.Failure -> {
+                            appendLog(
+                                LogLevel.WARN,
+                                "Stage-1 probe failed (${assessment.vidPid})",
+                                s1.errorText,
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
+
+    fun requestUsbPermissionAndProbeDriver(vidPid: String) {
+        val manager = usbManager ?: run {
+            recordFailureDiagnostic("USB Driver Stage-1 ($vidPid)", "UsbManager unavailable")
+            return
+        }
+        val normalized = vidPid.trim().uppercase(Locale.US)
+        val device = manager.deviceList.values.firstOrNull {
+            formatVidPid(it.vendorId, it.productId).uppercase(Locale.US) == normalized
+        } ?: run {
+            recordFailureDiagnostic("USB Driver Stage-1 ($normalized)", "Device $normalized is not currently attached.")
+            return
+        }
+        if (manager.hasPermission(device)) {
+            refreshDevices(silent = false)
+            return
+        }
+        appendLog(LogLevel.STEP, "Requesting USB permission for $normalized Stage-1 probe...")
+        requestDevicePermission(device) {
+            refreshDevices(silent = false)
+        }
     }
 
     fun deleteDongleHistoryItem(vidPid: String) {
@@ -5700,12 +5789,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     // ==================== GITHUB AUTO-UPDATE ====================
 
     fun checkForAppUpdates(manual: Boolean = true) {
-        if (_uiState.value.updateState.isChecking) return
+        if (_uiState.value.updateState.isChecking || _uiState.value.updateState.isDownloadingApk) return
         _uiState.update {
             it.copy(
                 updateState = it.updateState.copy(
                     isChecking = true,
-                    statusMessage = "Checking ${GitHubRepoConfig.OWNER}/${GitHubRepoConfig.REPO}...",
+                    errorKind = UpdateErrorKind.NONE,
+                    statusMessage = "Checking Wifi- & Wifi-2.0 releases...",
                 ),
             )
         }
@@ -5713,33 +5803,48 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch {
             when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext)) {
                 is GitHubUpdateOutcome.Success -> {
-                    val label = outcome.releaseTag ?: outcome.commitShaShort ?: "latest"
+                    val label = "v${outcome.cleanVersionLabel}"
                     if (manual || outcome.updateAvailable) {
                         appendLog(
                             if (outcome.updateAvailable) LogLevel.SUCCESS else LogLevel.INFO,
                             if (outcome.updateAvailable) {
-                                "App update found on GitHub ($label)"
+                                "Update available $label (${outcome.repoFullName})"
                             } else {
-                                "GitHub update check: up to date ($label)"
+                                "Up to date: installed v${BuildConfig.VERSION_NAME}, latest $label (${outcome.repoFullName})"
                             },
-                            outcome.commitMessage,
+                            outcome.releaseNotes,
                         )
                     }
-                    _uiState.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
+                    val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            latestFailureReport = if (cur.latestFailureReport?.failingItem?.startsWith("GitHub Auto-Update") == true) {
+                                null
+                            } else {
+                                cur.latestFailureReport
+                            },
+                            updateState = cur.updateState.copy(
                                 isChecking = false,
+                                needsUnknownSourcesPermission = !canInstall,
                                 updateAvailable = outcome.updateAvailable,
+                                sourceRepo = outcome.repoFullName,
                                 remoteIdentifier = outcome.remoteIdentifier,
                                 releaseTag = outcome.releaseTag,
-                                commitShaShort = outcome.commitShaShort,
-                                commitMessage = outcome.commitMessage,
+                                cleanVersionLabel = outcome.cleanVersionLabel,
+                                parsedVersionCode = outcome.parsedVersionCode,
+                                commitShaShort = outcome.releaseTag,
+                                commitMessage = outcome.releaseNotes,
                                 publishedAt = outcome.publishedAt,
                                 downloadUrl = outcome.downloadUrl,
+                                hasDirectApkAsset = outcome.hasDirectApkAsset,
+                                apkSizeBytes = outcome.apkSizeBytes,
+                                errorKind = UpdateErrorKind.NONE,
+                                lastHttpStatusCode = null,
+                                rateLimitRemaining = null,
                                 statusMessage = if (outcome.updateAvailable) {
-                                    "New build available: $label"
+                                    "Update available $label (${outcome.repoFullName})"
                                 } else {
-                                    "Latest on GitHub: $label"
+                                    "Up to date (installed v${BuildConfig.VERSION_NAME} · latest $label)"
                                 },
                             ),
                         )
@@ -5750,10 +5855,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     if (manual) {
                         appendLog(LogLevel.WARN, "GitHub update check failed", outcome.message)
                     }
+                    recordFailureDiagnostic(
+                        failingItem = "GitHub Auto-Update",
+                        errorText = outcome.message,
+                        httpStatusCode = outcome.httpStatusCode,
+                        rateLimitRemaining = outcome.rateLimitRemaining,
+                    )
                     _uiState.update {
                         it.copy(
                             updateState = it.updateState.copy(
                                 isChecking = false,
+                                updateAvailable = false,
+                                errorKind = outcome.errorKind,
+                                lastHttpStatusCode = outcome.httpStatusCode,
+                                rateLimitRemaining = outcome.rateLimitRemaining,
                                 statusMessage = outcome.message,
                             ),
                         )
@@ -5774,20 +5889,172 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun setUpdateDialogVisible(visible: Boolean) {
+        val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
         _uiState.update {
-            it.copy(updateState = it.updateState.copy(showUpdateDialog = visible))
+            it.copy(
+                updateState = it.updateState.copy(
+                    showUpdateDialog = visible,
+                    needsUnknownSourcesPermission = !canInstall,
+                ),
+            )
+        }
+    }
+
+    fun refreshInstallPermissionState() {
+        val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(needsUnknownSourcesPermission = !canInstall))
+        }
+    }
+
+    fun openUnknownSourcesSettings() {
+        runCatching {
+            val intent = ApkUpdateInstaller.buildUnknownAppSourcesSettingsIntent(appContext)
+            appContext.startActivity(intent)
+        }.onFailure { err ->
+            val msg = "Unable to open Install unknown apps settings: ${err.message}"
+            appendLog(LogLevel.ERROR, msg)
+            recordFailureDiagnostic("APK Update Install", msg)
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val upd = _uiState.value.updateState
+        if (!upd.updateAvailable || upd.isDownloadingApk) return
+
+        val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+        if (!canInstall) {
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        needsUnknownSourcesPermission = true,
+                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        statusMessage = "Allow 'Install unknown apps' to install updates.",
+                    ),
+                )
+            }
+            recordFailureDiagnostic(
+                failingItem = "APK Update Install",
+                errorText = "Missing REQUEST_INSTALL_PACKAGES ('Install unknown apps') permission.",
+            )
+            openUnknownSourcesSettings()
+            return
+        }
+
+        if (!upd.hasDirectApkAsset) {
+            markUpdateDownloadOpened()
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isDownloadingApk = true,
+                    downloadProgressPercent = 0,
+                    errorKind = UpdateErrorKind.NONE,
+                    statusMessage = "Downloading v${upd.cleanVersionLabel ?: "update"} APK...",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val res = ApkUpdateInstaller.downloadApk(
+                context = appContext,
+                downloadUrl = upd.downloadUrl,
+                versionLabel = upd.cleanVersionLabel ?: upd.releaseTag ?: "update",
+                onProgressPercent = { pct ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateState = cur.updateState.copy(
+                                downloadProgressPercent = pct,
+                                statusMessage = "Downloading APK... $pct%",
+                            ),
+                        )
+                    }
+                },
+            )
+            res.fold(
+                onSuccess = { apkFile ->
+                    appendLog(LogLevel.SUCCESS, "Update APK downloaded (${apkFile.length()} B)", apkFile.name)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateState = cur.updateState.copy(
+                                isDownloadingApk = false,
+                                downloadProgressPercent = 100,
+                                downloadedApkPath = apkFile.absolutePath,
+                                statusMessage = "Downloaded ${apkFile.name}. Launching installer...",
+                            ),
+                        )
+                    }
+                    installApkFile(apkFile)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "APK download failed"
+                    appendLog(LogLevel.ERROR, "APK download failed", errMsg)
+                    recordFailureDiagnostic("APK Update Download", errMsg)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateState = cur.updateState.copy(
+                                isDownloadingApk = false,
+                                errorKind = UpdateErrorKind.DOWNLOAD_FAILED,
+                                statusMessage = errMsg,
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun installDownloadedApk() {
+        val path = _uiState.value.updateState.downloadedApkPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
+            downloadAndInstallUpdate()
+            return
+        }
+        installApkFile(file)
+    }
+
+    private fun installApkFile(apkFile: File) {
+        if (!ApkUpdateInstaller.canRequestPackageInstalls(appContext)) {
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        needsUnknownSourcesPermission = true,
+                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        statusMessage = "Enable 'Install unknown apps' to finish installing.",
+                    ),
+                )
+            }
+            recordFailureDiagnostic(
+                failingItem = "APK Update Install",
+                errorText = "Missing 'Install unknown apps' permission for FileProvider install.",
+            )
+            openUnknownSourcesSettings()
+            return
+        }
+        runCatching {
+            val intent = ApkUpdateInstaller.buildInstallIntent(appContext, apkFile)
+            appContext.startActivity(intent)
+        }.onFailure { err ->
+            val msg = "Package installer failed: ${err.message ?: err::class.java.simpleName}"
+            appendLog(LogLevel.ERROR, msg)
+            recordFailureDiagnostic("APK Update Install", msg)
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        statusMessage = msg,
+                    ),
+                )
+            }
         }
     }
 
     fun markUpdateDownloadOpened() {
-        val remoteId = _uiState.value.updateState.remoteIdentifier ?: return
-        GitHubRepoConfig.setSeenIdentifier(appContext, remoteId)
-        _uiState.update {
-            it.copy(updateState = it.updateState.copy(updateAvailable = false))
-        }
         appendLog(
             LogLevel.INFO,
-            "Opened GitHub APK download link",
+            "Opened GitHub release download link",
             _uiState.value.updateState.downloadUrl,
         )
     }
@@ -5887,7 +6154,60 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             dhcpPingResult = snapshot.mt7601uDhcpPingResult,
             sessionResult = snapshot.mt7601uSessionResult,
             vpnResult = snapshot.mt7601uVpnResult,
+            failureDiagnosticsReport = snapshot.latestFailureReport,
         )
+    }
+
+    fun dismissFailureReport() {
+        _uiState.update { it.copy(latestFailureReport = null) }
+    }
+
+    private fun recordFailureDiagnostic(
+        failingItem: String,
+        errorText: String,
+        httpStatusCode: Int? = null,
+        rateLimitRemaining: Int? = null,
+    ): FailureDiagnosticsReport {
+        val st = _uiState.value
+        val telem = SpeedDebugController.telemetry.value
+        val comReg0Hex = st.firmwareState.lastComReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) }
+        val macCtrlVal = st.mt7601uSessionResult?.macSysCtrlFinal
+            ?: st.mt7601uRxdcCalResult?.macSysCtrlFinal
+            ?: st.mt7601uCalResult?.macSysCtrlValue
+            ?: st.mt7601uRfInitResult?.macSysCtrlValue
+            ?: st.mt7601uBbpInitResult?.macSysCtrlValue
+            ?: st.mt7601uMacInitResult?.macSysCtrlValue
+        val macCtrlHex = macCtrlVal?.let { Mt7601uProtocol.formatU32Hex(it) }
+        val bbpR0ByteVal = st.runAllState.bbpR0Byte
+            ?: st.mt7601uRxdcCalResult?.bbpVersionByte
+            ?: st.mt7601uCalResult?.bbpVersionByte
+            ?: st.mt7601uRfInitResult?.bbpVersionByte
+            ?: st.mt7601uBbpInitResult?.bbpVersionByte
+            ?: st.mt7601uBbpWcidResult?.bbpVersionByte
+        val bbpR0Hex = bbpR0ByteVal?.let { "0x%02X".format(Locale.US, it) }
+        val rateCtlHex = st.sessionSnapshot.activeRateCtlHex ?: telem.activeRateCtlHex
+        val report = FailureDiagnosticsEngine.analyze(
+            FailureDiagnosticInput(
+                failingItem = failingItem,
+                errorText = errorText,
+                comReg0Hex = comReg0Hex,
+                macSysCtrlHex = macCtrlHex,
+                bbpR0Hex = bbpR0Hex,
+                rateCtlHex = rateCtlHex,
+                rssiDbm = st.sessionSnapshot.apRssiDbm,
+                channel = st.sessionSnapshot.channel,
+                txRetries = telem.txRetries,
+                rxErrors = telem.rxErrors,
+                txQueueDrops = telem.txQueueFullDrops,
+                usbTxFailures = telem.usbTxFailuresTotal,
+                usbRxFailures = telem.usbRxFailuresTotal,
+                httpStatusCode = httpStatusCode,
+                rateLimitRemaining = rateLimitRemaining,
+                recentLogs = st.logs,
+            ),
+        )
+        _uiState.update { it.copy(latestFailureReport = report) }
+        return report
     }
 
     fun saveLogsToUri(uri: Uri, onComplete: (Boolean, String) -> Unit) {
@@ -6343,6 +6663,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 errorCode = message,
             )
         }
+        recordFailureDiagnostic(
+            failingItem = message,
+            errorText = listOfNotNull(message, detail).joinToString(" — "),
+        )
         _uiState.update {
             it.copy(
                 showAlternateComposer = it.showAlternateComposer || expandAlternate,
@@ -6725,6 +7049,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     LogLevel.ERROR,
                     "RUN ALL STOPPED at Step $step ($stepName)",
                     summary5,
+                )
+                recordFailureDiagnostic(
+                    failingItem = "Step $step ($stepName)",
+                    errorText = "$fallbackError\n$summary5",
                 )
             }
 
@@ -8876,17 +9204,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 selectedNetworkBssid = network.bssid,
                 selectedNetworkIsSecured = network.isSecured,
                 wpa2Passphrase = if (network.isSecured) savedPass.orEmpty() else "",
-                passwordPromptNetwork = if (network.isSecured && savedPass.isNullOrEmpty()) network else null,
+                passwordPromptNetwork = null,
                 quickConnectStatus = if (it.quickConnectStatus is QuickConnectStatus.Failed) {
                     QuickConnectStatus.Idle
                 } else {
                     it.quickConnectStatus
                 },
             )
-        }
-
-        if (!network.isSecured && !isHidden) {
-            connectFullSequence()
         }
     }
 
@@ -8950,6 +9274,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun reportQuickConnectFailure(reason: String) {
+        recordFailureDiagnostic(
+            failingItem = "Wi-Fi Connect / VPN",
+            errorText = reason,
+        )
         _uiState.update {
             it.copy(
                 isQuickScanOrConnectRunning = false,
@@ -9294,6 +9622,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
             _uiState.update {
                 it.copy(
+                    latestFailureReport = null,
                     isQuickScanOrConnectRunning = true,
                     savedSsids = refreshedSavedSsids,
                     hasSavedEncryptedPassphrase = PassphraseKeystore.hasSavedPassphrase(appContext),

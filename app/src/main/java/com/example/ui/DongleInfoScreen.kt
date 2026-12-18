@@ -66,7 +66,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.theme.FailureDiagnosticsCard
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.ChipDriverSupportLevel
+import com.example.usb.ChipStage1Result
+import com.example.usb.DeviceDriverAssessment
 import com.example.usb.DongleChipCatalog
 import com.example.usb.DongleHistoryEntry
 import com.example.usb.KnownWifiChipEntry
@@ -86,6 +92,8 @@ fun DongleInfoScreen(
     onCopyReport: (String, String) -> Unit = { label, _ -> onCopyVidPid(label) },
     onDeleteHistoryItem: (String) -> Unit = {},
     onClearHistory: () -> Unit = {},
+    onRequestStage1Probe: (String) -> Unit = {},
+    onCopySummaryLogs: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showCatalogTable by rememberSaveable { mutableStateOf(false) }
@@ -121,12 +129,16 @@ fun DongleInfoScreen(
                     val vidPid = device.vidPidHex().uppercase(Locale.US)
                     val builtInChip = DongleChipCatalog.lookupBuiltInChip(device.vendorId, device.productId)
                     val onlineState = if (builtInChip == null) state.onlineUsbLookupById[vidPid] else null
+                    val assessment = state.driverAssessmentsByVidPid[vidPid]
 
                     UsbDongleDetailCard(
                         device = device,
                         builtInChip = builtInChip,
                         onlineState = onlineState,
+                        driverAssessment = assessment,
                         onRetryOnlineLookup = { onRetryOnlineLookup(vidPid) },
+                        onRequestStage1Probe = { onRequestStage1Probe(vidPid) },
+                        onCopySummaryLogs = onCopySummaryLogs,
                         onCopyVidPid = { onCopyVidPid(vidPid) },
                         onCopyReport = { report -> onCopyReport("$vidPid report", report) },
                     )
@@ -182,13 +194,12 @@ private fun DongleInfoHeaderCard(
     isUsbHostSupported: Boolean,
     onRefreshDevices: () -> Unit,
 ) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_info_header_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -298,13 +309,12 @@ private fun DongleInfoHeaderCard(
 private fun EmptyUsbDeviceCard(
     onRefreshDevices: () -> Unit,
 ) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_info_empty_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        accentBorderAlpha = 0.28f,
     ) {
         Column(
             modifier = Modifier
@@ -360,7 +370,10 @@ private fun UsbDongleDetailCard(
     device: UsbDeviceSummary,
     builtInChip: KnownWifiChipEntry?,
     onlineState: OnlineLookupState?,
+    driverAssessment: DeviceDriverAssessment?,
     onRetryOnlineLookup: () -> Unit,
+    onRequestStage1Probe: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
     onCopyVidPid: () -> Unit,
     onCopyReport: (String) -> Unit,
 ) {
@@ -370,19 +383,21 @@ private fun UsbDongleDetailCard(
     }
 
     val borderColor = when {
-        builtInChip?.isSupportedByApp == true -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
-        builtInChip != null -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
-        onlineState is OnlineLookupState.Found -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+        driverAssessment?.supportLevel == ChipDriverSupportLevel.FULL ||
+            builtInChip?.isSupportedByApp == true -> MaterialTheme.colorScheme.tertiary
+        driverAssessment?.supportLevel == ChipDriverSupportLevel.STAGE1_STUB ||
+            builtInChip != null -> MaterialTheme.colorScheme.secondary
+        onlineState is OnlineLookupState.Found -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outline
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_device_card_$vidPid"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = 0.6f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -414,6 +429,18 @@ private fun UsbDongleDetailCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    driverAssessment?.let { assessment ->
+                        val (chipBg, chipFg) = when (assessment.supportLevel) {
+                            ChipDriverSupportLevel.FULL -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f) to MaterialTheme.colorScheme.tertiary
+                            ChipDriverSupportLevel.STAGE1_STUB -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) to MaterialTheme.colorScheme.primary
+                            ChipDriverSupportLevel.UNSUPPORTED -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f) to MaterialTheme.colorScheme.secondary
+                        }
+                        StatusPillChip(
+                            label = assessment.supportLabel,
+                            containerColor = chipBg,
+                            contentColor = chipFg,
+                        )
+                    }
                 }
 
                 IconButton(
@@ -463,6 +490,15 @@ private fun UsbDongleDetailCard(
                 }
             }
 
+            driverAssessment?.stage1Result?.let { stage1 ->
+                Stage1DriverProbeSection(
+                    vidPid = vidPid,
+                    stage1Result = stage1,
+                    onRequestStage1Probe = onRequestStage1Probe,
+                    onCopySummaryLogs = onCopySummaryLogs,
+                )
+            }
+
             if (builtInChip?.isSupportedByApp != true) {
                 val guidance = DongleChipCatalog.buildUnsupportedGuidance(
                     vidPid = vidPid,
@@ -475,19 +511,34 @@ private fun UsbDongleDetailCard(
                 WhatYouNeedCard(
                     vidPid = vidPid,
                     guidance = guidance,
+                    frameworkSteps = driverAssessment?.unsupportedSteps.orEmpty(),
+                    remoteManifestSummary = driverAssessment?.remoteManifestHookSummary,
                     onCopyReport = {
-                        onCopyReport(
-                            DongleChipCatalog.formatGuidanceCopyReport(
-                                vidPid = vidPid,
-                                manufacturerName = device.manufacturerName,
-                                productName = device.productName,
-                                deviceClass = device.usbClassDescription(),
-                                endpointsSummary = endpointsDesc,
-                                usbSpeed = device.usbSpeedDescription(),
-                                builtInChip = builtInChip,
-                                onlineState = onlineState,
-                            ),
+                        val baseReport = DongleChipCatalog.formatGuidanceCopyReport(
+                            vidPid = vidPid,
+                            manufacturerName = device.manufacturerName,
+                            productName = device.productName,
+                            deviceClass = device.usbClassDescription(),
+                            endpointsSummary = endpointsDesc,
+                            usbSpeed = device.usbSpeedDescription(),
+                            builtInChip = builtInChip,
+                            onlineState = onlineState,
                         )
+                        val stage1Extra = when (val s1 = driverAssessment?.stage1Result) {
+                            is ChipStage1Result.Success -> buildString {
+                                appendLine()
+                                appendLine("Stage-1 Driver Probe (${s1.info.driverId}):")
+                                appendLine("  Endpoints: ${s1.info.endpointsNote}")
+                                appendLine("  Registers: ${s1.info.registerSummary}")
+                                s1.info.macAddress?.let { appendLine("  MAC: $it") }
+                                appendLine("  Firmware: ${s1.info.firmwareNote}")
+                            }
+                            is ChipStage1Result.PermissionRequired -> "\nStage-1 Driver Probe: ${s1.note}"
+                            is ChipStage1Result.Failure -> "\n${s1.failureReport.formatForCopyReport()}"
+                            null -> ""
+                        }
+                        val hookExtra = driverAssessment?.remoteManifestHookSummary?.let { "\nManifest hook: $it" }.orEmpty()
+                        onCopyReport(baseReport + stage1Extra + hookExtra)
                     },
                 )
             }
@@ -929,13 +980,12 @@ private fun BuiltInCatalogReferenceCard(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
 ) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("built_in_catalog_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        accentBorderAlpha = 0.28f,
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -1094,15 +1144,136 @@ private fun StatusPillChip(
 }
 
 @Composable
+private fun Stage1DriverProbeSection(
+    vidPid: String,
+    stage1Result: ChipStage1Result,
+    onRequestStage1Probe: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
+) {
+    when (stage1Result) {
+        is ChipStage1Result.Success -> {
+            val info = stage1Result.info
+            GlassSurface(
+                shape = RoundedCornerShape(12.dp),
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f),
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.42f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("stage1_probe_success_$vidPid"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Stage-1 Hardware Probe (${info.driverId})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    DescriptorRow(
+                        label = "Endpoints check",
+                        value = info.endpointsNote,
+                        monospaced = true,
+                    )
+                    DescriptorRow(
+                        label = "Registers",
+                        value = info.registerSummary,
+                        monospaced = true,
+                    )
+                    info.macAddress?.let { mac ->
+                        DescriptorRow(
+                            label = "MAC (eFuse)",
+                            value = mac,
+                            monospaced = true,
+                            boldValue = true,
+                        )
+                    }
+                    DescriptorRow(
+                        label = "Firmware",
+                        value = info.firmwareNote,
+                    )
+                    Text(
+                        text = info.stage1LimitationNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        is ChipStage1Result.PermissionRequired -> {
+            GlassSurface(
+                shape = RoundedCornerShape(12.dp),
+                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("stage1_probe_perm_$vidPid"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stage1Result.note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    FilledTonalButton(
+                        onClick = onRequestStage1Probe,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("stage1_request_probe_button_$vidPid"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Usb,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_run_stage1_probe))
+                    }
+                }
+            }
+        }
+        is ChipStage1Result.Failure -> {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FailureDiagnosticsCard(
+                    report = stage1Result.failureReport,
+                    onCopySummary = onCopySummaryLogs,
+                )
+                OutlinedButton(
+                    onClick = onRequestStage1Probe,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("stage1_retry_probe_button_$vidPid"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Retry Stage-1 Probe")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun WhatYouNeedCard(
     vidPid: String,
     guidance: DongleChipCatalog.UnsupportedChipGuidance,
+    frameworkSteps: List<String> = emptyList(),
+    remoteManifestSummary: String? = null,
     onCopyReport: () -> Unit,
 ) {
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("what_you_need_card_$vidPid"),
@@ -1170,6 +1341,23 @@ private fun WhatYouNeedCard(
                 title = "Missing in this app",
                 detail = guidance.missingInThisApp,
             )
+            if (frameworkSteps.isNotEmpty()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                frameworkSteps.forEach { stepLine ->
+                    Text(
+                        text = stepLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!remoteManifestSummary.isNullOrBlank()) {
+                Text(
+                    text = remoteManifestSummary,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                )
+            }
         }
     }
 }
@@ -1217,13 +1405,12 @@ private fun DongleHistoryHeaderCard(
     historyCount: Int,
     onClearHistory: () -> Unit,
 ) {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_history_header_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        accentBorderAlpha = 0.28f,
     ) {
         Row(
             modifier = Modifier
@@ -1286,13 +1473,12 @@ private fun DongleHistoryHeaderCard(
 
 @Composable
 private fun EmptyDongleHistoryCard() {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_history_empty_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
+        accentBorderAlpha = 0.22f,
     ) {
         Text(
             text = "No USB dongles saved yet. Any plugged-in dongle is recorded automatically.",
@@ -1318,13 +1504,12 @@ private fun DongleHistoryEntryCard(
     val lastSeenText = formatHistoryTimestamp(entry.lastSeenMs)
     val vidPid = entry.vidPid.uppercase(Locale.US)
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("dongle_history_card_$vidPid"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        accentBorderAlpha = 0.28f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

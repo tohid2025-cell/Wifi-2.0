@@ -85,6 +85,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarDefaults
@@ -128,9 +129,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.ui.theme.FailureDiagnosticsCard
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardElevatedFill
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassMeshBackground
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.update.GitHubRepoConfig
+import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import com.example.usb.FailureDiagnosticInput
+import com.example.usb.FailureDiagnosticsEngine
 import com.example.usb.FirmwareUiState
 import com.example.usb.LogEntry
 import com.example.usb.LogLevel
@@ -236,6 +246,11 @@ fun UsbSwitcherScreen(
     onCheckUpdatesNow: () -> Unit,
     onSetAutoUpdate: (Boolean) -> Unit,
     onMarkUpdateDownloadOpened: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onDismissFailureReport: () -> Unit,
+    onRequestDriverStage1Probe: (String) -> Unit,
     onSetKeepRunningInBackground: (Boolean) -> Unit,
     onToggleAppBlocked: (String, Int, Boolean) -> Unit,
     onUnblockAllApps: () -> Unit,
@@ -415,304 +430,325 @@ fun UsbSwitcherScreen(
                 onDismiss = { onOpenUpdateDialog(false) },
                 onCheckNow = onCheckUpdatesNow,
                 onToggleAutoCheck = onSetAutoUpdate,
-                onDownload = { openDownloadUrl(state.updateState.downloadUrl) },
+                onDownloadAndInstall = onDownloadAndInstallUpdate,
+                onInstallDownloadedApk = onInstallDownloadedApk,
+                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                onOpenReleasePage = { openDownloadUrl(state.updateState.downloadUrl) },
+                onCopySummaryLogs = copySummaryWithToast,
             )
         }
 
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isWide = maxWidth >= 760.dp
+        GlassMeshBackground {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isWide = maxWidth >= 760.dp
 
-            Scaffold(
-                modifier = Modifier.fillMaxSize(),
-                contentWindowInsets = WindowInsets.safeDrawing,
-                containerColor = MaterialTheme.colorScheme.background,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-                bottomBar = {
-                    if (!isWide) {
-                        NavigationBar(
-                            windowInsets = NavigationBarDefaults.windowInsets,
-                            containerColor = MaterialTheme.colorScheme.surface,
-                        ) {
-                            NavigationBarItem(
-                                selected = activeDestination == AppDestination.HOME,
-                                onClick = { activeDestination = AppDestination.HOME },
-                                icon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Home,
-                                        contentDescription = stringResource(R.string.nav_home),
-                                    )
-                                },
-                                label = { Text(stringResource(R.string.nav_home)) },
-                                modifier = Modifier.testTag("nav_home_tab"),
-                            )
-                            NavigationBarItem(
-                                selected = activeDestination == AppDestination.ADVANCED,
-                                onClick = { activeDestination = AppDestination.ADVANCED },
-                                icon = {
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    containerColor = Color.Transparent,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    bottomBar = {
+                        if (!isWide) {
+                            NavigationBar(
+                                windowInsets = NavigationBarDefaults.windowInsets,
+                                containerColor = GlassCardFill.copy(alpha = 0.72f),
+                            ) {
+                                NavigationBarItem(
+                                    selected = activeDestination == AppDestination.HOME,
+                                    onClick = { activeDestination = AppDestination.HOME },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Home,
+                                            contentDescription = stringResource(R.string.nav_home),
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_home)) },
+                                    modifier = Modifier.testTag("nav_home_tab"),
+                                )
+                                NavigationBarItem(
+                                    selected = activeDestination == AppDestination.ADVANCED,
+                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                val blockedCount = state.appsSnapshot.blockedPackages.size
+                                                if (blockedCount > 0) {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                        Text("$blockedCount")
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Tune,
+                                                contentDescription = stringResource(R.string.nav_advanced),
+                                            )
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.nav_advanced)) },
+                                    modifier = Modifier.testTag("nav_advanced_tab"),
+                                )
+                            }
+                        }
+                    },
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier
+                                        .clickable(
+                                            interactionSource = titleTapInteraction,
+                                            indication = null,
+                                        ) {
+                                            val now = System.currentTimeMillis()
+                                            titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
+                                            lastTitleTapMs = now
+                                            if (titleTapCount >= 5) {
+                                                titleTapCount = 0
+                                                showHiddenDebugSpeed = true
+                                            }
+                                        }
+                                        .testTag("top_bar_title_area"),
+                                ) {
+                                    GlassSurface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Usb,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .padding(7.dp)
+                                                .size(20.dp),
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = stringResource(R.string.app_name),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (activeDestination == AppDestination.HOME) {
+                                                "MT7601U · v${BuildConfig.VERSION_NAME}"
+                                            } else {
+                                                "Advanced · 148F:2878 -> 148F:7601"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                if (activeDestination == AppDestination.ADVANCED) {
+                                    IconButton(
+                                        onClick = { showDiagnosticsScreen = true },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("speed_diagnosis_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Speed,
+                                            contentDescription = stringResource(R.string.action_speed_diagnosis),
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onOpenUpdateDialog(true) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("update_dialog_button"),
+                                ) {
                                     BadgedBox(
                                         badge = {
-                                            val blockedCount = state.appsSnapshot.blockedPackages.size
-                                            if (blockedCount > 0) {
-                                                Badge(containerColor = MaterialTheme.colorScheme.error) {
-                                                    Text("$blockedCount")
-                                                }
+                                            if (state.updateState.updateAvailable) {
+                                                Badge(containerColor = MaterialTheme.colorScheme.tertiary)
                                             }
                                         },
                                     ) {
                                         Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = stringResource(R.string.action_updates),
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onRefreshDevices,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("refresh_devices_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = stringResource(R.string.action_refresh),
+                                    )
+                                }
+                                if (activeDestination == AppDestination.ADVANCED &&
+                                    advancedSection == AdvancedSection.CONTROLS_AND_LOGS
+                                ) {
+                                    IconButton(
+                                        onClick = onClearLogs,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("clear_logs_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteSweep,
+                                            contentDescription = stringResource(R.string.action_clear_logs),
+                                        )
+                                    }
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = GlassCardFill.copy(alpha = 0.56f),
+                                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                        )
+                    },
+                ) { innerPadding ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                    ) {
+                        if (isWide) {
+                            NavigationRail(containerColor = GlassCardFill.copy(alpha = 0.68f)) {
+                                NavigationRailItem(
+                                    selected = activeDestination == AppDestination.HOME,
+                                    onClick = { activeDestination = AppDestination.HOME },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Home,
+                                            contentDescription = stringResource(R.string.nav_home),
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_home)) },
+                                    modifier = Modifier.testTag("rail_home_tab"),
+                                )
+                                NavigationRailItem(
+                                    selected = activeDestination == AppDestination.ADVANCED,
+                                    onClick = { activeDestination = AppDestination.ADVANCED },
+                                    icon = {
+                                        Icon(
                                             imageVector = Icons.Rounded.Tune,
                                             contentDescription = stringResource(R.string.nav_advanced),
                                         )
-                                    }
-                                },
-                                label = { Text(stringResource(R.string.nav_advanced)) },
-                                modifier = Modifier.testTag("nav_advanced_tab"),
-                            )
+                                    },
+                                    label = { Text(stringResource(R.string.nav_advanced)) },
+                                    modifier = Modifier.testTag("rail_advanced_tab"),
+                                )
+                            }
                         }
-                    }
-                },
-                topBar = {
-                    TopAppBar(
-                        title = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier
-                                    .clickable(
-                                        interactionSource = titleTapInteraction,
-                                        indication = null,
-                                    ) {
-                                        val now = System.currentTimeMillis()
-                                        titleTapCount = if (now - lastTitleTapMs > 1200L) 1 else titleTapCount + 1
-                                        lastTitleTapMs = now
-                                        if (titleTapCount >= 5) {
-                                            titleTapCount = 0
-                                            showHiddenDebugSpeed = true
-                                        }
-                                    }
-                                    .testTag("top_bar_title_area"),
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Usb,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier
-                                            .padding(7.dp)
-                                            .size(20.dp),
-                                    )
-                                }
-                                Column {
-                                    Text(
-                                        text = stringResource(R.string.app_name),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = if (activeDestination == AppDestination.HOME) {
-                                            "MT7601U · v${BuildConfig.VERSION_NAME}"
-                                        } else {
-                                            "Advanced · 148F:2878 -> 148F:7601"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+
+                        if (activeDestination == AppDestination.HOME) {
+                            val handleBannerUpdateClick: () -> Unit = {
+                                when {
+                                    state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                    state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                    else -> onOpenUpdateDialog(true)
                                 }
                             }
-                        },
-                        actions = {
-                            if (activeDestination == AppDestination.ADVANCED) {
-                                IconButton(
-                                    onClick = { showDiagnosticsScreen = true },
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("speed_diagnosis_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Speed,
-                                        contentDescription = stringResource(R.string.action_speed_diagnosis),
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { onOpenUpdateDialog(true) },
+                            HomeScreenContent(
+                                state = state,
+                                isBaseOtherUsbBusy = isBaseOtherUsbBusy,
+                                onScanWifi = onScanWifi,
+                                onSelectNetwork = onSelectScannedNetwork,
+                                onOpenPasswordPrompt = onOpenPasswordPrompt,
+                                onDismissPasswordPrompt = onDismissPasswordPrompt,
+                                onSubmitPasswordPrompt = onSubmitPasswordPrompt,
+                                onUpdateTargetSsid = onUpdateTargetSsid,
+                                onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
+                                onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
+                                onQuickConnectAll = onQuickConnectAll,
+                                onQuickDisconnectAll = onQuickDisconnectAll,
+                                onReportQuickConnectFailure = onReportQuickConnectFailure,
+                                onDownloadUpdate = handleBannerUpdateClick,
+                                onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                onCopySummaryLogs = copySummaryWithToast,
+                                onDismissFailureReport = onDismissFailureReport,
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("update_dialog_button"),
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             ) {
-                                BadgedBox(
-                                    badge = {
-                                        if (state.updateState.updateAvailable) {
-                                            Badge(containerColor = MaterialTheme.colorScheme.tertiary)
+                                AdvancedSectionBar(
+                                    currentSection = advancedSection,
+                                    connectedDeviceCount = state.connectedDevices.size,
+                                    blockedAppCount = state.appsSnapshot.blockedPackages.size,
+                                    onSelectSection = { section ->
+                                        advancedSection = section
+                                        when (section) {
+                                            AdvancedSection.APPS -> onRefreshAppsTraffic()
+                                            AdvancedSection.DONGLE_INFO -> onRefreshDevices()
+                                            else -> Unit
                                         }
                                     },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.SystemUpdate,
-                                        contentDescription = stringResource(R.string.action_updates),
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = onRefreshDevices,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("refresh_devices_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = stringResource(R.string.action_refresh),
+                                    onOpenDiagnostics = { showDiagnosticsScreen = true },
+                                    onOpenSpeedDebug = { showHiddenDebugSpeed = true },
                                 )
-                            }
-                            if (activeDestination == AppDestination.ADVANCED &&
-                                advancedSection == AdvancedSection.CONTROLS_AND_LOGS
-                            ) {
-                                IconButton(
-                                    onClick = onClearLogs,
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("clear_logs_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteSweep,
-                                        contentDescription = stringResource(R.string.action_clear_logs),
-                                    )
-                                }
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            titleContentColor = MaterialTheme.colorScheme.onBackground,
-                        ),
-                    )
-                },
-            ) { innerPadding ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                ) {
-                    if (isWide) {
-                        NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
-                            NavigationRailItem(
-                                selected = activeDestination == AppDestination.HOME,
-                                onClick = { activeDestination = AppDestination.HOME },
-                                icon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Home,
-                                        contentDescription = stringResource(R.string.nav_home),
-                                    )
-                                },
-                                label = { Text(stringResource(R.string.nav_home)) },
-                                modifier = Modifier.testTag("rail_home_tab"),
-                            )
-                            NavigationRailItem(
-                                selected = activeDestination == AppDestination.ADVANCED,
-                                onClick = { activeDestination = AppDestination.ADVANCED },
-                                icon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Tune,
-                                        contentDescription = stringResource(R.string.nav_advanced),
-                                    )
-                                },
-                                label = { Text(stringResource(R.string.nav_advanced)) },
-                                modifier = Modifier.testTag("rail_advanced_tab"),
-                            )
-                        }
-                    }
 
-                    if (activeDestination == AppDestination.HOME) {
-                        HomeScreenContent(
-                            state = state,
-                            isBaseOtherUsbBusy = isBaseOtherUsbBusy,
-                            onScanWifi = onScanWifi,
-                            onSelectNetwork = onSelectScannedNetwork,
-                            onOpenPasswordPrompt = onOpenPasswordPrompt,
-                            onDismissPasswordPrompt = onDismissPasswordPrompt,
-                            onSubmitPasswordPrompt = onSubmitPasswordPrompt,
-                            onUpdateTargetSsid = onUpdateTargetSsid,
-                            onUpdateWpa2Passphrase = onUpdateWpa2Passphrase,
-                            onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                            onQuickConnectAll = onQuickConnectAll,
-                            onQuickDisconnectAll = onQuickDisconnectAll,
-                            onReportQuickConnectFailure = onReportQuickConnectFailure,
-                            onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
-                            onOpenFastComError = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        ) {
-                            AdvancedSectionBar(
-                                currentSection = advancedSection,
-                                connectedDeviceCount = state.connectedDevices.size,
-                                blockedAppCount = state.appsSnapshot.blockedPackages.size,
-                                onSelectSection = { section ->
-                                    advancedSection = section
-                                    when (section) {
-                                        AdvancedSection.APPS -> onRefreshAppsTraffic()
-                                        AdvancedSection.DONGLE_INFO -> onRefreshDevices()
-                                        else -> Unit
-                                    }
-                                },
-                                onOpenDiagnostics = { showDiagnosticsScreen = true },
-                                onOpenSpeedDebug = { showHiddenDebugSpeed = true },
-                            )
-
-                            when (advancedSection) {
-                                AdvancedSection.APPS -> Mt7601uAppsTab(
-                                    snapshot = state.appsSnapshot,
-                                    onToggleBlockApp = onToggleAppBlocked,
-                                    onUnblockAll = onUnblockAllApps,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                )
-                                AdvancedSection.DONGLE_INFO -> DongleInfoScreen(
-                                    state = state,
-                                    onRefreshDevices = onRefreshDevices,
-                                    onRetryOnlineLookup = onRetryDongleLookup,
-                                    onCopyVidPid = copyUsbIdWithNotice,
-                                    onCopyReport = copyToClipboardWithNotice,
-                                    onDeleteHistoryItem = onDeleteHistoryItem,
-                                    onClearHistory = onClearHistory,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                )
-                                AdvancedSection.SETTINGS -> SettingsScreen(
-                                    keepRunningInBackground = state.keepRunningInBackground,
-                                    onSetKeepRunningInBackground = onSetKeepRunningInBackground,
-                                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                )
-                                AdvancedSection.CONTROLS_AND_LOGS -> {
-                                    if (isWide) {
-                                        Row(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                        ) {
-                                            Column(
+                                when (advancedSection) {
+                                    AdvancedSection.APPS -> Mt7601uAppsTab(
+                                        snapshot = state.appsSnapshot,
+                                        onToggleBlockApp = onToggleAppBlocked,
+                                        onUnblockAll = onUnblockAllApps,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.DONGLE_INFO -> DongleInfoScreen(
+                                        state = state,
+                                        onRefreshDevices = onRefreshDevices,
+                                        onRetryOnlineLookup = onRetryDongleLookup,
+                                        onCopyVidPid = copyUsbIdWithNotice,
+                                        onCopyReport = copyToClipboardWithNotice,
+                                        onDeleteHistoryItem = onDeleteHistoryItem,
+                                        onClearHistory = onClearHistory,
+                                        onRequestStage1Probe = onRequestDriverStage1Probe,
+                                        onCopySummaryLogs = copySummaryWithToast,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.SETTINGS -> SettingsScreen(
+                                        keepRunningInBackground = state.keepRunningInBackground,
+                                        onSetKeepRunningInBackground = onSetKeepRunningInBackground,
+                                        onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        updateState = state.updateState,
+                                        onCheckUpdatesNow = onCheckUpdatesNow,
+                                        onSetAutoUpdate = onSetAutoUpdate,
+                                        onOpenUpdateDialog = { onOpenUpdateDialog(true) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                    )
+                                    AdvancedSection.CONTROLS_AND_LOGS -> {
+                                        if (isWide) {
+                                            Row(
                                                 modifier = Modifier
-                                                    .weight(0.46f)
-                                                    .fillMaxHeight()
-                                                    .verticalScroll(rememberScrollState()),
-                                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                                    .weight(1f)
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(16.dp),
                                             ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .weight(0.46f)
+                                                        .fillMaxHeight()
+                                                        .verticalScroll(rememberScrollState()),
+                                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                                ) {
                                                 ControlPaneContent(
                                                     state = state,
                                                     onRunAll = onRunAll,
@@ -761,7 +797,15 @@ fun UsbSwitcherScreen(
                                                     onStartVpn = onStartVpn,
                                                     onStopVpn = onStopVpn,
                                                     onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                                                    onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
+                                                    onDownloadUpdate = {
+                                                        when {
+                                                            state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                                            state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                                            else -> onOpenUpdateDialog(true)
+                                                        }
+                                                    },
+                                                    onCopySummaryLogs = copySummaryWithToast,
+                                                    onDismissFailureReport = onDismissFailureReport,
                                                 )
                                             }
 
@@ -852,7 +896,15 @@ fun UsbSwitcherScreen(
                                                     onStartVpn = onStartVpn,
                                                     onStopVpn = onStopVpn,
                                                     onSetSavePassphraseEncrypted = onSetSavePassphraseEncrypted,
-                                                    onDownloadUpdate = { openDownloadUrl(state.updateState.downloadUrl) },
+                                                    onDownloadUpdate = {
+                                                        when {
+                                                            state.updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                                                            state.updateState.hasDirectApkAsset -> onDownloadAndInstallUpdate()
+                                                            else -> onOpenUpdateDialog(true)
+                                                        }
+                                                    },
+                                                    onCopySummaryLogs = copySummaryWithToast,
+                                                    onDismissFailureReport = onDismissFailureReport,
                                                 )
                                             }
 
@@ -885,6 +937,7 @@ fun UsbSwitcherScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1051,6 +1104,8 @@ private fun ControlPaneContent(
     onStopVpn: () -> Unit,
     onSetSavePassphraseEncrypted: (Boolean) -> Unit,
     onDownloadUpdate: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
+    onDismissFailureReport: () -> Unit,
 ) {
     val isBaseOtherUsbBusy = state.runAllState.isRunning ||
         state.phase is SwitchPhase.UploadingFirmware ||
@@ -1138,6 +1193,14 @@ private fun ControlPaneContent(
 
     if (state.phase is SwitchPhase.Failed) {
         ErrorBanner(phase = state.phase)
+    }
+
+    state.latestFailureReport?.let { report ->
+        FailureDiagnosticsCard(
+            report = report,
+            onCopySummary = onCopySummaryLogs,
+            onDismiss = onDismissFailureReport,
+        )
     }
 
     PrimaryActionControls(
@@ -1304,51 +1367,92 @@ internal fun UpdateAvailableBanner(
     updateState: UpdateUiState,
     onDownload: () -> Unit,
 ) {
-    Surface(
+    val versionDisplay = updateState.cleanVersionLabel?.let { "v$it" }
+        ?: updateState.releaseTag
+        ?: updateState.commitShaShort
+        ?: "Latest"
+
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("update_available_banner"),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)),
+        shape = RoundedCornerShape(14.dp),
+        accentBorderColor = MaterialTheme.colorScheme.tertiary,
+        accentBorderAlpha = 0.65f,
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.56f),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "New GitHub Build Ready",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                )
-                Text(
-                    text = updateState.releaseTag ?: updateState.commitShaShort ?: "Latest APK",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = onDownload,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("banner_download_update_button"),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                ),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Update available $versionDisplay",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                    val repoLine = listOfNotNull(
+                        updateState.sourceRepo,
+                        updateState.parsedVersionCode?.let { "build $it" },
+                    ).joinToString(" · ")
+                    Text(
+                        text = if (repoLine.isNotBlank()) repoLine else "New GitHub Release ready",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.86f),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onDownload,
+                    enabled = !updateState.isDownloadingApk,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("banner_download_update_button"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.tertiary,
+                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                    ),
+                ) {
+                    if (updateState.isDownloadingApk) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onTertiary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            updateState.isDownloadingApk -> "${updateState.downloadProgressPercent}%"
+                            updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
+                            updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
+                            updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)
+                            else -> "View Release"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+            if (updateState.isDownloadingApk) {
+                LinearProgressIndicator(
+                    progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.tertiary,
                 )
-                Spacer(Modifier.width(6.dp))
-                Text(text = "Download", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -1398,13 +1502,13 @@ private fun DeviceStatusCard(state: UsbSwitcherUiState) {
         label = "status_accent",
     )
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("device_status_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+        accentBorderColor = accentColor,
+        accentBorderAlpha = 0.55f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -1903,13 +2007,12 @@ private fun AlternateMessageComposer(
     val isBusy = state.phase is SwitchPhase.Switching ||
         state.phase is SwitchPhase.RequestingPermission
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("alternate_composer_card"),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        containerColor = GlassCardElevatedFill.copy(alpha = 0.65f),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2025,20 +2128,17 @@ private fun Mt7601uFirmwareCard(
     val cached = firmwareState.cachedFirmware
     val isBusyAny = firmwareState.isDownloading || firmwareState.isUploading || isUsbBusy
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("firmware_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (firmwareState.firmwareRunning == true) {
-                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
-            },
-        ),
+        accentBorderColor = if (firmwareState.firmwareRunning == true) {
+            MaterialTheme.colorScheme.tertiary
+        } else {
+            MaterialTheme.colorScheme.outline
+        },
+        accentBorderAlpha = 0.6f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2461,20 +2561,17 @@ private fun Mt7601uEepromCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val eepromResult = state.mt7601uEepromResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("eeprom_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (eepromResult != null) {
-                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
-            },
-        ),
+        accentBorderColor = if (eepromResult != null) {
+            MaterialTheme.colorScheme.tertiary
+        } else {
+            MaterialTheme.colorScheme.outline
+        },
+        accentBorderAlpha = 0.6f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2616,10 +2713,35 @@ private fun GitHubUpdateDialog(
     onDismiss: () -> Unit,
     onCheckNow: () -> Unit,
     onToggleAutoCheck: (Boolean) -> Unit,
-    onDownload: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
 ) {
+    val updateErrorReport = remember(
+        updateState.errorKind,
+        updateState.statusMessage,
+        updateState.lastHttpStatusCode,
+        updateState.rateLimitRemaining,
+    ) {
+        if (updateState.errorKind != UpdateErrorKind.NONE && !updateState.statusMessage.isNullOrBlank()) {
+            FailureDiagnosticsEngine.analyze(
+                FailureDiagnosticInput(
+                    failingItem = "GitHub Releases Update",
+                    errorText = updateState.statusMessage,
+                    httpStatusCode = updateState.lastHttpStatusCode,
+                    rateLimitRemaining = updateState.rateLimitRemaining,
+                ),
+            )
+        } else {
+            null
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = GlassCardFill.copy(alpha = 0.94f),
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2631,22 +2753,44 @@ private fun GitHubUpdateDialog(
                     tint = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "GitHub Auto-Update",
+                    text = stringResource(R.string.title_app_updates),
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
-                    text = "Repo: ${GitHubRepoConfig.OWNER}/${GitHubRepoConfig.REPO}",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = "Tracked repos: ${GitHubRepoConfig.TRACKED_REPOS.joinToString(" & ")}",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                    text = "Installed: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (updateState.releaseTag != null) {
+                    val vLabel = updateState.cleanVersionLabel?.let { "v$it" } ?: updateState.releaseTag
+                    val codePart = updateState.parsedVersionCode?.let { " (code $it)" }.orEmpty()
+                    val repoPart = updateState.sourceRepo?.let { " from $it" }.orEmpty()
+                    Text(
+                        text = if (updateState.updateAvailable) {
+                            "Update available $vLabel$codePart$repoPart"
+                        } else {
+                            "Newest release: $vLabel$codePart$repoPart"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (updateState.updateAvailable) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2654,19 +2798,21 @@ private fun GitHubUpdateDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Auto-check on launch",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = stringResource(R.string.label_auto_update_enabled),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                     )
                     Switch(
                         checked = updateState.autoCheckEnabled,
                         onCheckedChange = onToggleAutoCheck,
-                        modifier = Modifier.testTag("auto_update_switch"),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("auto_update_switch"),
                     )
                 }
 
-                Surface(
+                GlassSurface(
                     shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -2674,14 +2820,21 @@ private fun GitHubUpdateDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = updateState.statusMessage ?: "Tap Check Now to query GitHub",
+                            text = updateState.statusMessage ?: "Tap Check Now to query both GitHub Release APIs.",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (updateState.updateAvailable) {
-                                MaterialTheme.colorScheme.tertiary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
+                            color = when {
+                                updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
+                                updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.onSurface
                             },
                         )
+                        if (updateState.apkSizeBytes > 0L) {
+                            Text(
+                                text = "APK size: ${"%.2f".format(Locale.US, updateState.apkSizeBytes / (1024.0 * 1024.0))} MB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (!updateState.commitMessage.isNullOrBlank()) {
                             Text(
                                 text = updateState.commitMessage,
@@ -2691,46 +2844,128 @@ private fun GitHubUpdateDialog(
                         }
                         if (!updateState.publishedAt.isNullOrBlank()) {
                             Text(
-                                text = updateState.publishedAt,
+                                text = "Published: ${updateState.publishedAt}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        if (updateState.isDownloadingApk) {
+                            LinearProgressIndicator(
+                                progress = { (updateState.downloadProgressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                            )
+                            Text(
+                                text = "Downloading APK: ${updateState.downloadProgressPercent}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+
+                if (updateErrorReport != null) {
+                    FailureDiagnosticsCard(
+                        report = updateErrorReport,
+                        onCopySummary = onCopySummaryLogs,
+                    )
+                }
+
+                if (updateState.updateAvailable && updateState.needsUnknownSourcesPermission) {
+                    OutlinedButton(
+                        onClick = onOpenUnknownSourcesSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_allow_install_apps_button"),
+                    ) {
+                        Text(stringResource(R.string.action_allow_unknown_apps))
+                    }
+                }
+
+                if (updateState.updateAvailable) {
+                    OutlinedButton(
+                        onClick = onOpenReleasePage,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_open_release_page_button"),
+                    ) {
+                        Text("Open Release in Browser")
                     }
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = onDownload,
-                modifier = Modifier.testTag("dialog_download_apk_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Download APK")
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TextButton(
+            if (updateState.updateAvailable) {
+                Button(
+                    onClick = {
+                        when {
+                            updateState.downloadedApkPath != null -> onInstallDownloadedApk()
+                            updateState.needsUnknownSourcesPermission -> onOpenUnknownSourcesSettings()
+                            updateState.hasDirectApkAsset -> onDownloadAndInstall()
+                            else -> onOpenReleasePage()
+                        }
+                    },
+                    enabled = !updateState.isDownloadingApk,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_download_apk_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when {
+                            updateState.isDownloadingApk -> "Downloading ${updateState.downloadProgressPercent}%"
+                            updateState.downloadedApkPath != null -> stringResource(R.string.action_install_apk)
+                            updateState.needsUnknownSourcesPermission -> stringResource(R.string.action_allow_unknown_apps)
+                            updateState.hasDirectApkAsset -> stringResource(R.string.action_download_install_update)
+                            else -> "Open Release"
+                        },
+                    )
+                }
+            } else {
+                Button(
                     onClick = onCheckNow,
                     enabled = !updateState.isChecking,
-                    modifier = Modifier.testTag("dialog_check_update_button"),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("dialog_check_update_button"),
                 ) {
                     if (updateState.isChecking) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
                         )
                         Spacer(Modifier.width(6.dp))
                     }
                     Text("Check Now")
                 }
-                TextButton(onClick = onDismiss) {
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (updateState.updateAvailable) {
+                    TextButton(
+                        onClick = onCheckNow,
+                        enabled = !updateState.isChecking && !updateState.isDownloadingApk,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("dialog_check_update_button"),
+                    ) {
+                        Text("Recheck")
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
                     Text("Close")
                 }
             }
@@ -2757,11 +2992,9 @@ private fun LiveLogPanel(
         }
     }
 
-    Card(
+    GlassCard(
         modifier = modifier.testTag("live_log_panel"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
@@ -3043,13 +3276,13 @@ private fun RunAllControlAndSummaryCard(
         else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("run_all_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = 0.65f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

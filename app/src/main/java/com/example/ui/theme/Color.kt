@@ -32,3 +32,15 @@ val MatrixCodeBg = Color(0xFF030A06)
 val MatrixCodeBright = Color(0xFF00FF7F)
 val MatrixCodeTail = Color(0xFF16A34A)
 
+// Glassmorphism Design Tokens
+val GlassBgDeep = Color(0xFF060D1A)
+val GlassBgMid = Color(0xFF0A1628)
+val GlassCardFill = Color(0xFF13223A)
+val GlassCardElevatedFill = Color(0xFF1A2D4A)
+val GlassCardBorderBright = Color(0xFF93C5FD)
+val GlassCardBorderSoft = Color(0xFF475569)
+val GlassOrbCyan = Color(0xFF0EA5E9)
+val GlassOrbViolet = Color(0xFF7C3AED)
+val GlassOrbEmerald = Color(0xFF10B981)
+
+

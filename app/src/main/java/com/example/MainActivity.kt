@@ -100,6 +100,11 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdatesNow = { viewModel.checkForAppUpdates(manual = true) },
                     onSetAutoUpdate = viewModel::setAutoUpdateEnabled,
                     onMarkUpdateDownloadOpened = viewModel::markUpdateDownloadOpened,
+                    onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                    onInstallDownloadedApk = viewModel::installDownloadedApk,
+                    onOpenUnknownSourcesSettings = viewModel::openUnknownSourcesSettings,
+                    onDismissFailureReport = viewModel::dismissFailureReport,
+                    onRequestDriverStage1Probe = viewModel::requestUsbPermissionAndProbeDriver,
                     onSetKeepRunningInBackground = viewModel::setKeepRunningInBackground,
                     onToggleAppBlocked = viewModel::toggleAppBlocked,
                     onUnblockAllApps = viewModel::unblockAllApps,
@@ -107,6 +112,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshInstallPermissionState()
     }
 
     override fun onNewIntent(intent: Intent) {

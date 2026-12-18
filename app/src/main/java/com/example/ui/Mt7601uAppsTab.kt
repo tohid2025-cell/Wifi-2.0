@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import com.example.R
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardFill
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.AppTrafficEntry
 import com.example.usb.AppsTrafficSnapshot
@@ -145,13 +147,12 @@ private fun AppsTrafficHeaderCard(
     val totalTx = snapshot.entries.sumOf { it.txBytes }
     val totalRx = snapshot.entries.sumOf { it.rxBytes }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("apps_traffic_header_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        accentBorderAlpha = 0.35f,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -295,13 +296,12 @@ private fun AppsTrafficHeaderCard(
 
 @Composable
 private fun AppsTrafficEmptyCard() {
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("apps_traffic_empty_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        accentBorderAlpha = 0.28f,
     ) {
         Column(
             modifier = Modifier
@@ -360,19 +360,22 @@ private fun AppTrafficEntryCard(
         MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("app_traffic_card_${entry.packageName}"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (entry.isBlocked) {
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.14f)
-            } else {
-                MaterialTheme.colorScheme.surface
-            },
-        ),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = if (entry.isBlocked) {
+            MaterialTheme.colorScheme.error
+        } else {
+            MaterialTheme.colorScheme.outline
+        },
+        accentBorderAlpha = if (entry.isBlocked) 0.55f else 0.28f,
+        containerColor = if (entry.isBlocked) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.26f)
+        } else {
+            GlassCardFill.copy(alpha = 0.66f)
+        },
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

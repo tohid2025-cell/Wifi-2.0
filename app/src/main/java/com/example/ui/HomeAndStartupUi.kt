@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,18 +37,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.VpnLock
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -64,9 +70,11 @@ import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -77,10 +85,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.ui.theme.FailureDiagnosticsCard
+import com.example.ui.theme.GlassCard
+import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MatrixCodeBg
 import com.example.ui.theme.MatrixCodeBright
 import com.example.ui.theme.MatrixCodeTail
+import com.example.usb.ChipDriverSupportLevel
+import com.example.usb.QuickConnectStatus
 import com.example.usb.ScannedWifiNetwork
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
@@ -125,10 +139,11 @@ fun StartupInitScreen(
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+            GlassCard(
+                shape = RoundedCornerShape(18.dp),
+                accentBorderColor = MaterialTheme.colorScheme.tertiary,
+                accentBorderAlpha = 0.55f,
+                containerColor = GlassCardFill.copy(alpha = 0.78f),
             ) {
                 Row(
                     modifier = Modifier
@@ -137,10 +152,10 @@ fun StartupInitScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Surface(
+                    GlassSurface(
                         shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                        borderColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Usb,
@@ -287,7 +302,6 @@ private fun MatrixCodeRainBackground(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
-        // Keep tick read so DrawScope invalidates only when running updates frame state
         val frameSalt = tick
         val colCount = ((w / colSpacingPx).toInt()).coerceIn(8, 72)
         if (columnsRef.size != colCount) {
@@ -329,24 +343,25 @@ private fun MatrixCodeRainBackground(
 @Composable
 private fun StartupStepCard(step: StartupInitStep) {
     val borderColor = when (step.status) {
-        StartupStepStatus.DONE -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.9f)
-        StartupStepStatus.RUNNING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
-        StartupStepStatus.PENDING -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+        StartupStepStatus.DONE -> MaterialTheme.colorScheme.tertiary
+        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.error
+        StartupStepStatus.RUNNING -> MaterialTheme.colorScheme.primary
+        StartupStepStatus.PENDING -> MaterialTheme.colorScheme.outline
     }
     val containerColor = when (step.status) {
-        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.82f)
-        StartupStepStatus.DONE -> MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
-        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
+        StartupStepStatus.ERROR -> Color(0xFF33141E).copy(alpha = 0.80f)
+        StartupStepStatus.DONE -> GlassCardFill.copy(alpha = 0.78f)
+        else -> GlassCardFill.copy(alpha = 0.70f)
     }
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("startup_step_${step.id}"),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
+        accentBorderColor = borderColor,
+        accentBorderAlpha = if (step.status == StartupStepStatus.PENDING) 0.25f else 0.72f,
+        containerColor = containerColor,
     ) {
         Row(
             modifier = Modifier
@@ -359,7 +374,7 @@ private fun StartupStepCard(step: StartupInitStep) {
                 modifier = Modifier
                     .size(30.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
                 contentAlignment = Alignment.Center,
             ) {
                 when (step.status) {
@@ -456,20 +471,22 @@ fun HomeScreenContent(
     onReportQuickConnectFailure: (String) -> Unit,
     onDownloadUpdate: () -> Unit,
     onOpenFastComError: (String) -> Unit,
+    onCopySummaryLogs: () -> Unit,
+    onDismissFailureReport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 680.dp)
                 .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (state.updateState.updateAvailable) {
                 UpdateAvailableBanner(
@@ -479,9 +496,10 @@ fun HomeScreenContent(
             }
 
             if (!state.isUsbHostSupported) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(12.dp),
+                GlassSurface(
+                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                    borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -491,6 +509,19 @@ fun HomeScreenContent(
                         modifier = Modifier.padding(12.dp),
                     )
                 }
+            }
+
+            HomeConnectedHeroCard(
+                state = state,
+                onDisconnectAll = onQuickDisconnectAll,
+            )
+
+            state.latestFailureReport?.let { report ->
+                FailureDiagnosticsCard(
+                    report = report,
+                    onCopySummary = onCopySummaryLogs,
+                    onDismiss = onDismissFailureReport,
+                )
             }
 
             Mt7601uQuickConnectCard(
@@ -514,7 +545,264 @@ fun HomeScreenContent(
                 onOpenFastComError = onOpenFastComError,
             )
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun HomeConnectedHeroCard(
+    state: UsbSwitcherUiState,
+    onDisconnectAll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val snap = state.sessionSnapshot
+    val vpn = state.vpnSnapshot
+    val qStatus = state.quickConnectStatus
+    val telem by SpeedDebugController.telemetry.collectAsStateWithLifecycle()
+
+    val isConnected = snap.state == SessionConnectionState.CONNECTED || qStatus is QuickConnectStatus.Connected
+    val isConnecting = snap.state == SessionConnectionState.CONNECTING ||
+        snap.state == SessionConnectionState.RECONNECTING ||
+        qStatus is QuickConnectStatus.Connecting
+    val isFailed = qStatus is QuickConnectStatus.Failed || vpn.state == VpnBridgeState.FAIL_CLOSED
+
+    val accentColor = when {
+        isFailed -> MaterialTheme.colorScheme.error
+        isConnected -> MaterialTheme.colorScheme.tertiary
+        isConnecting -> MaterialTheme.colorScheme.primary
+        state.targetWifiDevice != null -> MaterialTheme.colorScheme.primary
+        state.targetMassStorageDevice != null -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    val fullSsidName = when {
+        !snap.ssid.isNullOrBlank() -> snap.ssid
+        qStatus is QuickConnectStatus.Connected -> qStatus.ssid
+        state.openAuthAssocTargetSsid.isNotBlank() && isConnecting -> state.openAuthAssocTargetSsid.trim()
+        else -> null
+    }
+
+    val vpnLabel = when (vpn.state) {
+        VpnBridgeState.ACTIVE -> "VPN Active${vpn.tunAddress?.let { " ($it)" }.orEmpty()}"
+        VpnBridgeState.STARTING -> "VPN Starting"
+        VpnBridgeState.STOPPING -> "VPN Stopping"
+        VpnBridgeState.FAIL_CLOSED -> "VPN Fail-Closed"
+        VpnBridgeState.IDLE -> if (isConnected) "VPN Off (Session Only)" else "VPN Idle"
+    }
+
+    val stage1OnlyChip = state.driverAssessmentsByVidPid.values.firstOrNull {
+        it.supportLevel == ChipDriverSupportLevel.STAGE1_STUB
+    }
+
+    GlassCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("home_connected_hero_card"),
+        accentBorderColor = accentColor,
+        accentBorderAlpha = if (isConnected || isFailed) 0.72f else 0.42f,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                GlassSurface(
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = accentColor.copy(alpha = 0.16f),
+                    borderColor = accentColor.copy(alpha = 0.45f),
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isConnected -> Icons.Rounded.Wifi
+                            isConnecting -> Icons.Rounded.Sensors
+                            state.targetWifiDevice != null || state.targetMassStorageDevice != null -> Icons.Rounded.Usb
+                            else -> Icons.Rounded.WifiOff
+                        },
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier
+                            .padding(10.dp)
+                            .size(24.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = when {
+                            isConnected -> "CONNECTED VIA USB WI-FI"
+                            isConnecting -> "ESTABLISHING USB WI-FI LINK"
+                            state.targetWifiDevice != null -> "MT7601U WI-FI ADAPTER READY"
+                            state.targetMassStorageDevice != null -> "DONGLE IN STORAGE MODE (148F:2878)"
+                            stage1OnlyChip != null -> "${stage1OnlyChip.knownChip?.chipName ?: stage1OnlyChip.vidPid} (STAGE-1)"
+                            else -> "NO USB WI-FI DONGLE CONNECTED"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor,
+                    )
+
+                    // Full connected SSID — NO truncation or ellipsis
+                    Text(
+                        text = when {
+                            fullSsidName != null -> fullSsidName
+                            state.targetWifiDevice != null -> state.targetWifiDevice.productName ?: "MediaTek MT7601U (148F:7601)"
+                            state.targetMassStorageDevice != null -> state.targetMassStorageDevice.productName ?: "Tap Scan Wi-Fi to switch & scan"
+                            stage1OnlyChip != null -> stage1OnlyChip.knownChip?.chipName ?: stage1OnlyChip.vidPid
+                            else -> "Plug in MT7601U dongle via OTG"
+                        },
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("home_hero_ssid_text"),
+                    )
+
+                    if (!isConnected && qStatus is QuickConnectStatus.Failed) {
+                        Text(
+                            text = qStatus.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    } else if (isConnecting) {
+                        Text(
+                            text = snap.statusText.ifBlank { "Connecting..." },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                if (isConnected || isConnecting) {
+                    OutlinedButton(
+                        onClick = onDisconnectAll,
+                        enabled = snap.state != SessionConnectionState.DISCONNECTING &&
+                            vpn.state != VpnBridgeState.STOPPING,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("hero_disconnect_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(text = stringResource(R.string.action_quick_disconnect))
+                    }
+                }
+            }
+
+            if (isConnected || snap.leasedIp != null || snap.apRssiDbm != null) {
+                val rssiValue = snap.apRssiDbm?.let { "$it dBm" } ?: "— dBm"
+                val channelValue = snap.channel?.let { "Ch $it" } ?: "Ch —"
+                val rateMbps = snap.currentTxRateMbps ?: telem.activeRateMbps
+                val phyMode = snap.currentPhyMode ?: telem.activePhyLabel
+                val linkValue = "$rateMbps Mbps · $phyMode"
+                val ipValue = snap.leasedIp ?: vpn.tunAddress ?: "DHCP pending"
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HeroMetricPill(
+                        icon = Icons.Rounded.SignalWifi4Bar,
+                        label = "Signal",
+                        value = rssiValue,
+                        accent = if ((snap.apRssiDbm ?: -99) >= -70) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.secondary
+                        },
+                    )
+                    HeroMetricPill(
+                        icon = Icons.Rounded.Sensors,
+                        label = "Channel",
+                        value = channelValue,
+                        accent = MaterialTheme.colorScheme.primary,
+                    )
+                    HeroMetricPill(
+                        icon = Icons.Rounded.Speed,
+                        label = "Link / PHY",
+                        value = linkValue,
+                        accent = MaterialTheme.colorScheme.primary,
+                    )
+                    HeroMetricPill(
+                        icon = Icons.Rounded.Lan,
+                        label = "IP",
+                        value = ipValue,
+                        accent = MaterialTheme.colorScheme.onSurface,
+                    )
+                    HeroMetricPill(
+                        icon = Icons.Rounded.VpnLock,
+                        label = "VPN",
+                        value = vpnLabel,
+                        accent = if (vpn.state == VpnBridgeState.ACTIVE) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else if (vpn.state == VpnBridgeState.FAIL_CLOSED) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.secondary
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroMetricPill(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    accent: Color,
+) {
+    GlassSurface(
+        shape = RoundedCornerShape(10.dp),
+        containerColor = GlassCardFill.copy(alpha = 0.56f),
+        borderColor = accent.copy(alpha = 0.30f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accent,
+                modifier = Modifier.size(14.dp),
+            )
+            Column {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
     }
 }
@@ -541,16 +829,15 @@ fun HomeSpeedCard(
     val dongleVpnReady = state.sessionSnapshot.state == SessionConnectionState.CONNECTED &&
         state.vpnSnapshot.state == VpnBridgeState.ACTIVE
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("home_speed_card"),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)),
+        accentBorderColor = if (dongleVpnReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+        accentBorderAlpha = if (dongleVpnReady) 0.55f else 0.30f,
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -571,19 +858,25 @@ fun HomeSpeedCard(
                     Text(
                         text = "Speed",
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
                 val linkBadge = if (dongleVpnReady) {
-                    "VPN Active · ${state.sessionSnapshot.currentTxRateMbps ?: 0} Mbps"
+                    "Live · ${state.sessionSnapshot.currentTxRateMbps ?: 0} Mbps"
                 } else {
-                    "Disconnected"
+                    "Idle"
                 }
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (dongleVpnReady) {
-                        MaterialTheme.colorScheme.tertiaryContainer
+                GlassSurface(
+                    shape = RoundedCornerShape(8.dp),
+                    containerColor = if (dongleVpnReady) {
+                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
                     } else {
-                        MaterialTheme.colorScheme.surfaceVariant
+                        GlassCardFill.copy(alpha = 0.5f)
+                    },
+                    borderColor = if (dongleVpnReady) {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                     },
                 ) {
                     Text(
@@ -599,19 +892,18 @@ fun HomeSpeedCard(
                 }
             }
 
-            // Live throughput tiles
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 HomeSpeedTile(
-                    label = "Live Download",
+                    label = "Download",
                     value = formatHomeMbps(telemetry.rxMbps),
                     sub = "Test: ${formatHomeMbps(telemetry.speedTestDownloadMbps)}",
                     modifier = Modifier.weight(1f),
                 )
                 HomeSpeedTile(
-                    label = "Live Upload",
+                    label = "Upload",
                     value = formatHomeMbps(telemetry.txMbps),
                     sub = "Test: ${formatHomeMbps(telemetry.speedTestUploadMbps)}",
                     modifier = Modifier.weight(1f),
@@ -711,10 +1003,11 @@ private fun HomeSpeedTile(
     sub: String,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    GlassSurface(
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(12.dp),
+        containerColor = GlassCardFill.copy(alpha = 0.52f),
+        borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

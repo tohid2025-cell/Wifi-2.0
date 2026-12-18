@@ -120,4 +120,12 @@
     <string name="action_skip_startup">Skip</string>
     <string name="title_bundled_firmware_license">Bundled Firmware &amp; License</string>
     <string name="empty_apps_traffic_body">Connect Wi-Fi &amp; VPN to monitor live per-app upload/download speeds, top domains, and block specific apps from sending or receiving packets.</string>
+    <string name="action_hidden_network">Hidden network</string>
+    <string name="action_download_install_update">Download &amp; Install</string>
+    <string name="action_install_apk">Install APK</string>
+    <string name="action_allow_unknown_apps">Allow Install Apps</string>
+    <string name="label_auto_update_enabled">Auto-check GitHub releases on start</string>
+    <string name="title_app_updates">App Updates (GitHub Releases)</string>
+    <string name="title_failure_diagnostics">Possible Causes &amp; Fixes</string>
+    <string name="action_run_stage1_probe">Run Stage-1 Probe</string>
 </resources>

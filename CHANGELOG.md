@@ -4,6 +4,34 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.40] - 2026-12-18
+
+### Added — Dual-Repo GitHub Releases Auto-Updater & APK Installer (`GitHubUpdateChecker.kt`, `AndroidManifest.xml`, `file_paths.xml`, `SettingsScreen.kt`)
+- **Dual-Repository Version Resolution:** Queries GitHub Releases API (`releases/latest`) across **both** `tohid2025-cell/Wifi-` and `tohid2025-cell/Wifi-2.0`, parses semver tags and `versionCode` hints, picks the newest candidate, compares strictly against the installed APK (`BuildConfig.VERSION_CODE` / `VERSION_NAME`), and only notifies (`"Update available vX"`) when strictly newer.
+- **Direct APK Download & Installation:** Added `ApkUpdateInstaller` with progress tracking, `REQUEST_INSTALL_PACKAGES` manifest permission + runtime `"Allow from this source"` check (`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`), and `FileProvider` (`apk_updates/` via `res/xml/file_paths.xml`).
+- **Auto-Update Controls & Error Handling:** Added an **Auto-check GitHub releases on start** toggle and manual **Check app updates** card in **Advanced → Settings**, with graceful handling for offline states and HTTP `403`/`429` API rate limits.
+
+### Added — Ranked Failure Diagnostics Engine (`FailureDiagnosticsEngine.kt`, `GlassTheme.kt`, `CompactLogProcessor.kt`)
+- Added `FailureDiagnosticsEngine.analyze()` across 13 failure families (WPA2 MIC/wrong password, MCU timeouts, `0x8000` / `COM_REG0` firmware boot errors, USB/OTG brownouts & loose cables, `148F:2878` storage replug state, weak RSSI, router band/security mismatches, BBP/RF/RXDC calibration convergence, DHCP/ARP timeouts, GitHub rate limits, offline/DNS, unknown-app installer blocks, and USB permission / Stage-1 stub errors) ranked `HIGH` / `MEDIUM` / `LOW` with suggested fixes and register/log evidence.
+- Automatically captures diagnostics on failed steps, calibrations, connections, Stage-1 probes, or update checks, renders `FailureDiagnosticsCard` on UI screens, and appends `=== FAILURE DIAGNOSTICS REPORT ===` to **Copy Summary** and **Dongle Info → Copy report** (never leaking Wi-Fi passphrases).
+
+### Added — Multi-Dongle Driver Framework & Realtek `0BDA:F179` Stage-1 Stub (`ChipDriverFramework.kt`, `DongleInfoScreen.kt`, `usb_device_filter.xml`)
+- Introduced `WifiChipDriver` and `ChipDriverRegistry`: wraps the MT7601U stack passively (`Mt7601uChipDriver`, `FULL`) without changing any MT7601U driver, auth/assoc, WPA2, reconnect, `FirmwareLoaderKnownGood.kt`, TX/RX, or VPN behavior.
+- Added `Rtl8188ftvStubDriver` for `0BDA:F179` (Realtek RTL8188FTV / RTL8188FU) and registered `0BDA:F179` in `usb_device_filter.xml`: validates expected bulk endpoints (`IN` + `2x OUT`) and performs read-only EP0 register reads (`REG_SYS_CFG 0x00F0`, `REG_CR 0x0100`, `REG_MACID 0x0610`) with a **Run Stage-1 Probe** action in **Dongle Info** (scan/connect/TX/RX remain disabled).
+- Displays detected chip stage, endpoint inspection, required firmware, step-by-step bring-up checklists for unsupported chips, and a future GitHub chip manifest/firmware URL architecture hook (disabled by default).
+
+### Changed — App-Wide Glassmorphism UI & Decluttered Home (`Color.kt`, `Theme.kt`, `GlassTheme.kt`, `HomeAndStartupUi.kt`, `Mt7601uQuickConnectCard.kt`, `UsbSwitcherScreen.kt`, `DiagnosticsScreen.kt`, `DebugSpeedScreen.kt`, `Mt7601uAppsTab.kt`)
+- Applied `GlassMeshBackground`, translucent frosted `GlassCard` / `GlassSurface` containers, luminous hairline gradient borders, and translucent dark `Theme.kt` surfaces across every screen and dialog.
+- Simplified **Home** to status hero card, inline expandable Wi-Fi list, and Speed card while keeping logs, diagnostics, Step 1–17b manual controls, Dongle Info, Apps Firewall, and Settings under **Advanced**.
+- Upgraded the top of **Home** (`HomeConnectedHeroCard`) to display the **full connected Wi-Fi SSID (untruncated)** plus **signal dBm**, **channel**, **link speed / PHY mode**, **IPv4 address**, and **VPN status**.
+- Replaced always-visible SSID/password boxes on **Home** with `ExpandableScannedNetworkRow`: tapping a scanned network smoothly expands only that row inline to reveal the password input, Save credentials switch, and Connect button, plus a **Hidden network** modal trigger.
+
+### Version, Tests & Docs
+- Bumped `versionCode` to `41` and `versionName` to `"1.40"` in `app/build.gradle.kts`.
+- Updated `README.md`, `CHANGELOG.md`, and `ExampleRobolectricTest.kt`; added unit tests `GitHubUpdateCheckerTest.kt`, `FailureDiagnosticsEngineTest.kt`, and `ChipDriverFrameworkTest.kt`.
+
+---
+
 ## [1.39] - 2026-12-17
 
 ### Fixed — TX/RX Bottlenecks, USB TX Failures, Queue Drops & Ping
