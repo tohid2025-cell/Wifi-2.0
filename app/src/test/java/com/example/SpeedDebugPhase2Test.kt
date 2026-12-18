@@ -399,4 +399,41 @@ class SpeedDebugPhase2Test {
         assertTrue((regs[2] and (1 shl 16)) != 0)
         assertTrue((regs[4] and (1 shl 16)) != 0)
     }
+
+    @Test
+    fun parseSessionRxBuffer_extractsLiveApRssiFromBeacon() {
+        val apBssid = byteArrayOf(0x70, 0x4F, 0x57, 0x55, 0x6E, 0x88.toByte())
+        val chipMac = byteArrayOf(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+        val mpdu = ByteArray(40)
+        mpdu[0] = 0x80.toByte() // Mgmt Beacon
+        mpdu[1] = 0x00
+        apBssid.copyInto(mpdu, destinationOffset = 10)
+        apBssid.copyInto(mpdu, destinationOffset = 16)
+
+        val mpduPadded = (mpdu.size + 3) and 3.inv()
+        val rxwiSize = com.example.usb.Mt7601uPassiveScanner.MT_RXWI_SIZE
+        val segLen = 4 + rxwiSize + mpduPadded + 4
+        val dmaLen = segLen - 8
+        val urb = ByteArray(segLen)
+        Mt7601uProtocol.writeLe32(urb, 0, dmaLen and 0xFFFF)
+        Mt7601uProtocol.writeLe32(urb, 8, (mpdu.size and 0xFFF) shl 16)
+        // Populate RXWI rate/gain bytes at rxwiOffset (4) + 10, 17, 18
+        urb[4 + 10] = 0x07
+        urb[4 + 11] = 0x80.toByte() // HT PHY rate word
+        urb[4 + 17] = 0x10 // ant
+        urb[4 + 18] = 0x20 // gain
+        mpdu.copyInto(urb, destinationOffset = 4 + rxwiSize)
+
+        val res = Mt7601uSessionFrames.parseSessionRxBuffer(
+            buffer = urb,
+            length = urb.size,
+            chipMac = chipMac,
+            apBssid = apBssid,
+            ourIpBytes = null,
+            lnaGain = 30,
+            rssiOffset0 = -2,
+        )
+        assertEquals(1, res.apBeaconCount)
+        assertNotNull(res.latestApRssiDbm)
+    }
 }

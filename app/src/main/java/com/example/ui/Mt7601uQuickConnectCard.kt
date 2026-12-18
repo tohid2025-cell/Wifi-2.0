@@ -195,8 +195,8 @@ fun Mt7601uQuickConnectCard(
         border = BorderStroke(1.dp, borderColor),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Header + Hardware badge
             Row(
@@ -222,8 +222,8 @@ fun Mt7601uQuickConnectCard(
 
                 val hwChipText = when {
                     state.firmwareState.lastComReg0Value == 1 && state.mt7601uRxdcCalResult != null -> "Adapter Ready"
-                    state.targetWifiDevice != null -> "148F:7601"
-                    state.targetMassStorageDevice != null -> "148F:2878"
+                    state.targetWifiDevice != null -> "USB Wi-Fi Ready"
+                    state.targetMassStorageDevice != null -> "Storage Mode"
                     else -> "No Dongle"
                 }
                 Surface(
@@ -363,7 +363,10 @@ fun Mt7601uQuickConnectCard(
                     )
                 },
                 trailingIcon = {
-                    IconButton(onClick = { showInlinePassword = !showInlinePassword }) {
+                    IconButton(
+                        onClick = { showInlinePassword = !showInlinePassword },
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    ) {
                         Icon(
                             imageVector = if (showInlinePassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                             contentDescription = if (showInlinePassword) "Hide password" else "Show password",
@@ -584,9 +587,9 @@ private fun ScannedNetworkRow(
         },
         modifier = Modifier
             .fillMaxWidth()
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .minimumInteractiveComponentSize()
             .testTag("network_row_${network.bssid}"),
     ) {
         Row(
@@ -742,7 +745,10 @@ private fun WifiPasswordPromptDialog(
                         autoCorrectEnabled = false,
                     ),
                     trailingIcon = {
-                        IconButton(onClick = { showPass = !showPass }) {
+                        IconButton(
+                            onClick = { showPass = !showPass },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
                             Icon(
                                 imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                 contentDescription = if (showPass) "Hide password" else "Show password",
@@ -757,6 +763,7 @@ private fun WifiPasswordPromptDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
                         .clickable { rememberChecked = !rememberChecked },
                 ) {
                     Checkbox(
@@ -774,13 +781,18 @@ private fun WifiPasswordPromptDialog(
             Button(
                 onClick = { onConfirmConnect(ssidInput.trim(), passInput, rememberChecked) },
                 enabled = canConnect,
-                modifier = Modifier.testTag("dialog_connect_button"),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("dialog_connect_button"),
             ) {
                 Text(stringResource(R.string.action_quick_connect))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
                 Text("Cancel")
             }
         },

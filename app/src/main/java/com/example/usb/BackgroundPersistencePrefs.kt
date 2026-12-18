@@ -83,6 +83,20 @@ object BackgroundPersistencePolicy {
         val text = "$phyPart · $ratePart$dropSuffix"
         return title to text
     }
+
+    fun signalBarsForRssi(
+        rssiDbm: Int?,
+        state: SessionConnectionState,
+    ): Int {
+        if (state != SessionConnectionState.CONNECTED) return 0
+        val rssi = rssiDbm ?: return 3
+        return when {
+            rssi >= -55 -> 4
+            rssi >= -67 -> 3
+            rssi >= -78 -> 2
+            else -> 1
+        }
+    }
 }
 
 /**

@@ -886,26 +886,68 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val initialSteps = listOf(
             StartupInitStep(
                 id = "usb_host",
-                title = "USB Host & Device Scan",
-                detail = "Checking Android USB Host & attached hardware...",
+                title = "1. USB Host & OTG Controller",
+                detail = "Checking Android UsbManager & OTG capability...",
                 status = StartupStepStatus.RUNNING,
             ),
             StartupInitStep(
-                id = "firmware",
-                title = "MT7601U Firmware & License",
-                detail = "Loading bundled mt7601u.bin from APK assets...",
+                id = "firmware_asset",
+                title = "2. MT7601U Firmware Asset",
+                detail = "Validating bundled assets/mt7601u.bin image...",
                 status = StartupStepStatus.PENDING,
             ),
             StartupInitStep(
-                id = "vault",
-                title = "Encrypted Vault & Preferences",
-                detail = "Loading saved Wi-Fi networks & firewall rules...",
+                id = "license_asset",
+                title = "3. Firmware License Verification",
+                detail = "Loading MediaTek/Ralink redistribution license...",
                 status = StartupStepStatus.PENDING,
             ),
             StartupInitStep(
-                id = "adapter_ready",
-                title = "Driver & Tunnel Readiness",
-                detail = "Checking MT7601U radio & active VPN bridge...",
+                id = "keystore_vault",
+                title = "4. Android Keystore Wi-Fi Vault",
+                detail = "Decrypting stored network credentials...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "app_firewall",
+                title = "5. Per-App VPN Firewall Store",
+                detail = "Initializing BlockedAppsStore & traffic rules...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "chip_catalog",
+                title = "6. USB Chip Catalog & History",
+                detail = "Loading VID:PID chip table & dongle log...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "usb_scan",
+                title = "7. USB Bus Enumeration",
+                detail = "Scanning connected USB adapters...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "speed_policy",
+                title = "8. TX/RX Aggregation & MTU Policy",
+                detail = "Applying low-latency queue & rate defaults...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "notification_bg",
+                title = "9. Foreground Service & Channel",
+                detail = "Registering notification channel & persistence...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "hardware_probe",
+                title = "10. MT7601U Hardware MCU Probe",
+                detail = "Inspecting USB radio state (COM_REG0)...",
+                status = StartupStepStatus.PENDING,
+            ),
+            StartupInitStep(
+                id = "vpn_bridge",
+                title = "11. VPN Interface & Session Check",
+                detail = "Verifying Android VpnService readiness...",
                 status = StartupStepStatus.PENDING,
             ),
         )
@@ -934,40 +976,31 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
 
-            // Step 1: Real USB Host & device enumeration check
-            delay(120L)
-            refreshDevices(silent = true)
-            val snap1 = _uiState.value
+            // Step 1: Real USB Host & UsbManager check
             val usbMgr = usbManager
-            if (!snap1.isUsbHostSupported || usbMgr == null) {
-                updateStep(
-                    "usb_host",
-                    StartupStepStatus.ERROR,
-                    if (usbMgr == null) "Android UsbManager unavailable" else "USB Host (OTG) not supported on this device",
-                )
+            val hasUsbFeature = _uiState.value.isUsbHostSupported
+            if (usbMgr == null) {
+                updateStep("usb_host", StartupStepStatus.ERROR, "Android UsbManager system service unavailable")
                 return@launch
             }
-            val usbSummaryDetail = when {
-                snap1.targetWifiDevice != null -> "MT7601U Wi-Fi ready (${snap1.targetWifiDevice.vidPidHex()})"
-                snap1.targetMassStorageDevice != null -> "Dongle detected in storage mode (${snap1.targetMassStorageDevice.vidPidHex()})"
-                snap1.connectedDevices.isNotEmpty() -> "${snap1.connectedDevices.size} USB device(s) attached"
-                else -> "USB Host ready · waiting for dongle plug-in"
-            }
-            updateStep("usb_host", StartupStepStatus.DONE, usbSummaryDetail)
+            updateStep(
+                "usb_host",
+                StartupStepStatus.DONE,
+                if (hasUsbFeature) "UsbManager active · FEATURE_USB_HOST advertised" else "UsbManager active · OTG feature flag unadvertised",
+            )
 
-            // Step 2: Real bundled firmware & license load from APK assets
-            updateStep("firmware", StartupStepStatus.RUNNING, "Verifying bundled mt7601u.bin & license...")
-            delay(140L)
+            // Step 2: Real bundled mt7601u.bin load & checksum validation
+            updateStep("firmware_asset", StartupStepStatus.RUNNING, "Reading bundled mt7601u.bin from APK assets...")
             val fwResult = withContext(Dispatchers.IO) {
                 Mt7601uFirmwareStorage.loadBundledOrCachedFirmware(appContext)
             }
-            val licenseText = withContext(Dispatchers.IO) {
-                Mt7601uFirmwareStorage.loadBundledLicenseText(appContext)
-            }
             val fwState = fwResult.getOrNull()
             if (fwState == null) {
-                val errMsg = fwResult.exceptionOrNull()?.message ?: "Bundled mt7601u.bin invalid or missing"
-                updateStep("firmware", StartupStepStatus.ERROR, errMsg)
+                updateStep(
+                    "firmware_asset",
+                    StartupStepStatus.ERROR,
+                    fwResult.exceptionOrNull()?.message ?: "Bundled mt7601u.bin missing or invalid",
+                )
                 return@launch
             }
             val isBundledSource = fwState.sourceLabel.contains("Bundled", ignoreCase = true)
@@ -975,37 +1008,132 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 it.copy(
                     firmwareState = it.firmwareState.copy(
                         cachedFirmware = fwState,
-                        bundledLicenseText = licenseText.orEmpty(),
                         isBundled = isBundledSource,
                         statusNote = "Ready: ${fwState.sourceLabel} (${fwState.image.totalSize} B)",
                     ),
                 )
             }
             updateStep(
-                "firmware",
+                "firmware_asset",
                 StartupStepStatus.DONE,
-                "${fwState.sourceLabel} (${fwState.image.totalSize} B)" +
-                    if (!licenseText.isNullOrBlank()) " · License included" else "",
+                "${fwState.sourceLabel} · ${fwState.image.totalSize} B (ILM ${fwState.image.ilmLen} B + DLM ${fwState.image.dlmLen} B)",
             )
 
-            // Step 3: Real encrypted vault & blocked apps initialization
-            updateStep("vault", StartupStepStatus.RUNNING, "Unlocking encrypted Wi-Fi vault...")
-            delay(120L)
-            val savedCount = _uiState.value.savedSsids.size
-            val blockedCount = _uiState.value.appsSnapshot.blockedPackages.size
+            // Step 3: Real firmware redistribution license asset load
+            updateStep("license_asset", StartupStepStatus.RUNNING, "Reading LICENCE.ralink-a-mediatek-company-firmware...")
+            val licenseText = withContext(Dispatchers.IO) {
+                Mt7601uFirmwareStorage.loadBundledLicenseText(appContext)
+            }.orEmpty()
+            if (licenseText.isBlank()) {
+                updateStep("license_asset", StartupStepStatus.ERROR, "Firmware redistribution license asset missing")
+                return@launch
+            }
+            _uiState.update {
+                it.copy(firmwareState = it.firmwareState.copy(bundledLicenseText = licenseText))
+            }
+            updateStep("license_asset", StartupStepStatus.DONE, "Bundled license verified (${licenseText.length} chars)")
+
+            // Step 4: Real Android Keystore encrypted Wi-Fi credentials vault
+            updateStep("keystore_vault", StartupStepStatus.RUNNING, "Unlocking encrypted Wi-Fi credential store...")
+            val vaultResult = withContext(Dispatchers.IO) {
+                runCatching { PassphraseKeystore.loadSavedVault(appContext) }
+            }
+            val vault = vaultResult.getOrNull()
+            if (vault == null) {
+                updateStep(
+                    "keystore_vault",
+                    StartupStepStatus.ERROR,
+                    vaultResult.exceptionOrNull()?.message ?: "Keystore vault initialization failed",
+                )
+                return@launch
+            }
+            val savedCredCount = vault.credentialsBySsid.size
             updateStep(
-                "vault",
+                "keystore_vault",
                 StartupStepStatus.DONE,
-                "$savedCount saved network(s) · $blockedCount blocked app(s)",
+                "Keystore unlocked · $savedCredCount saved credential(s)",
             )
 
-            // Step 4: Real dongle / session / VPN probe
-            updateStep("adapter_ready", StartupStepStatus.RUNNING, "Probing MT7601U MCU & active tunnel...")
-            delay(140L)
+            // Step 5: Real Per-App Firewall store & UID snapshot
+            updateStep("app_firewall", StartupStepStatus.RUNNING, "Loading blocked-app firewall rules...")
+            val firewallResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    BlockedAppsStore.ensureInitialized(appContext)
+                    Mt7601uVpnController.refreshAppsSnapshot(appContext)
+                    _uiState.value.appsSnapshot.blockedPackages.size
+                }
+            }
+            val blockedCount = firewallResult.getOrNull()
+            if (blockedCount == null) {
+                updateStep(
+                    "app_firewall",
+                    StartupStepStatus.ERROR,
+                    firewallResult.exceptionOrNull()?.message ?: "Failed to load per-app firewall state",
+                )
+                return@launch
+            }
+            updateStep("app_firewall", StartupStepStatus.DONE, "Firewall ready · $blockedCount blocked app(s)")
+
+            // Step 6: Real USB chip lookup database & history load
+            updateStep("chip_catalog", StartupStepStatus.RUNNING, "Checking built-in USB Wi-Fi chip table & history...")
+            val historyCount = withContext(Dispatchers.IO) {
+                runCatching { DongleHistoryRepository.loadAll(appContext).size }.getOrNull()
+            }
+            if (historyCount == null) {
+                updateStep("chip_catalog", StartupStepStatus.ERROR, "Unable to read local dongle history")
+                return@launch
+            }
+            updateStep(
+                "chip_catalog",
+                StartupStepStatus.DONE,
+                "${DongleChipCatalog.totalChipEntriesCount} known USB IDs · $historyCount recorded dongle(s)",
+            )
+
+            // Step 7: Real USB bus device enumeration
+            updateStep("usb_scan", StartupStepStatus.RUNNING, "Enumerating USB devices on host bus...")
+            refreshDevices(silent = true)
+            val snapAfterScan = _uiState.value
+            val usbScanDetail = when {
+                snapAfterScan.targetWifiDevice != null ->
+                    "MT7601U Wi-Fi attached (${snapAfterScan.targetWifiDevice.vidPidHex()})"
+                snapAfterScan.targetMassStorageDevice != null ->
+                    "MT7601U storage mode attached (${snapAfterScan.targetMassStorageDevice.vidPidHex()})"
+                snapAfterScan.connectedDevices.isNotEmpty() ->
+                    "${snapAfterScan.connectedDevices.size} USB device(s) enumerated"
+                else -> "USB bus ready · awaiting dongle plug-in"
+            }
+            updateStep("usb_scan", StartupStepStatus.DONE, usbScanDetail)
+
+            // Step 8: Real Speed & Aggregation Policy verification
+            updateStep("speed_policy", StartupStepStatus.RUNNING, "Verifying default TX/RX aggregation & rate policy...")
+            val speedCfg = SpeedDebugController.currentSettings()
+            updateStep(
+                "speed_policy",
+                StartupStepStatus.DONE,
+                "HT=${if (speedCfg.htRatesEnabled) "ON" else "OFF"} · TX Agg=${if (speedCfg.txAggregationEnabled) "ON" else "OFF"} · RX Agg=${if (speedCfg.rxAggregationEnabled) "ON" else "OFF"} · MTU=${speedCfg.activeMtu}",
+            )
+
+            // Step 9: Real Foreground Notification Channel & persistence prefs
+            updateStep("notification_bg", StartupStepStatus.RUNNING, "Configuring notification channel & background mode...")
+            val notifOk = runCatching {
+                Mt7601uSessionService.ensureNotificationChannel(appContext)
+                BackgroundPersistencePrefs.isKeepRunningInBackground(appContext)
+            }
+            if (notifOk.isFailure) {
+                updateStep(
+                    "notification_bg",
+                    StartupStepStatus.ERROR,
+                    notifOk.exceptionOrNull()?.message ?: "Notification channel setup failed",
+                )
+                return@launch
+            }
+            val bgMode = if (notifOk.getOrDefault(true)) "Persistent ON" else "Foreground Standard"
+            updateStep("notification_bg", StartupStepStatus.DONE, "Channel '${BackgroundPersistencePolicy.NOTIFICATION_CHANNEL_NAME}' · $bgMode")
+
+            // Step 10: Real MT7601U MCU COM_REG0 hardware probe (when permitted Wi-Fi dongle is attached)
+            updateStep("hardware_probe", StartupStepStatus.RUNNING, "Probing MT7601U MCU firmware register...")
             val wifiDev = findTargetWifiUsbDevice()
-            val adapterDetail = when {
-                Mt7601uSessionController.isDataPathReady() && Mt7601uVpnController.isActive() ->
-                    "Active Wi-Fi + VPN tunnel restored (${_uiState.value.sessionSnapshot.ssid ?: "connected"})"
+            val probeDetail = when {
                 wifiDev != null && usbMgr.hasPermission(wifiDev) -> {
                     val probe = withContext(Dispatchers.IO) {
                         Mt7601uUsbRecoveryHelper.probeAdapterState(usbMgr, wifiDev, ::appendLog)
@@ -1019,18 +1147,30 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     if (probe.firmwareRunning) {
-                        "MT7601U firmware running (COM_REG0=1)"
+                        "MT7601U MCU running (COM_REG0=1)"
                     } else {
-                        "MT7601U attached · ready to upload firmware & connect"
+                        "MT7601U ready · awaiting firmware upload on Connect"
                     }
                 }
-                wifiDev != null -> "MT7601U attached (USB permission requested on Connect)"
-                _uiState.value.targetMassStorageDevice != null -> "MT7601U in 148F:2878 mode · auto-switches on Connect"
-                else -> "Ready — plug MT7601U dongle & open Home"
+                wifiDev != null -> "MT7601U attached · permission requested on Connect"
+                snapAfterScan.targetMassStorageDevice != null -> "MT7601U storage ID 148F:2878 · switches on Connect"
+                else -> "Standby · probe runs when MT7601U connects"
             }
-            updateStep("adapter_ready", StartupStepStatus.DONE, adapterDetail)
+            updateStep("hardware_probe", StartupStepStatus.DONE, probeDetail)
 
-            delay(480L)
+            // Step 11: Real VPN consent & active tunnel bridge check
+            updateStep("vpn_bridge", StartupStepStatus.RUNNING, "Checking VpnService interface & tunnel bridge...")
+            val vpnPrepareIntent = runCatching { VpnService.prepare(appContext) }.getOrNull()
+            val vpnActive = Mt7601uVpnController.isActive()
+            val dataReady = Mt7601uSessionController.isDataPathReady()
+            val vpnDetail = when {
+                dataReady && vpnActive ->
+                    "Active Wi-Fi + VPN tunnel live (${_uiState.value.sessionSnapshot.ssid ?: "connected"})"
+                vpnPrepareIntent == null -> "VPN consent granted · TUN bridge ready"
+                else -> "VPN bridge ready · system consent requested on first Connect"
+            }
+            updateStep("vpn_bridge", StartupStepStatus.DONE, vpnDetail)
+
             _uiState.update {
                 if (!it.startupInitState.hasError) {
                     it.copy(startupInitState = it.startupInitState.copy(completed = true))

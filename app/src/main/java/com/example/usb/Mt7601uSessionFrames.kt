@@ -63,6 +63,9 @@ object Mt7601uSessionFrames {
     const val MT_RXD_PKT_INFO_IP_ERR = 1 shl 18
     const val MT_RXD_PKT_INFO_L3L4_DONE = 1 shl 20
     const val MT_TXD_PKT_INFO_NEXT_VLD = 1 shl 16
+
+    private val IV_SHIFTS_PROTECTED = intArrayOf(8, 0)
+    private val IV_SHIFTS_NONE = intArrayOf(0)
     const val DEFAULT_TX_AGGR_MAX_BYTES = 16384
     const val MT_TXWI_FLAGS_AMPDU = 1 shl 4
     const val MT_TXWI_FLAGS_MPDU_DENSITY_SHIFT = 5
@@ -1006,6 +1009,7 @@ object Mt7601uSessionFrames {
         val fragReassembled: Int = 0,
         val fragDrops: Int = 0,
         val dupDrops: Int = 0,
+        val latestApRssiDbm: Int? = null,
     )
 
     /**
@@ -1164,6 +1168,8 @@ object Mt7601uSessionFrames {
         ourIpBytes: ByteArray?,
         fragTracker: RxFragAndDupTracker? = null,
         allowUnencryptedData: Boolean = false,
+        lnaGain: Int = 0,
+        rssiOffset0: Int = 0,
     ): SessionRxUrbResult {
         require(chipMac.size == 6) { "chipMac must be 6 bytes" }
         require(apBssid.size == 6) { "apBssid must be 6 bytes" }
@@ -1189,6 +1195,7 @@ object Mt7601uSessionFrames {
         var notDecryptedDrops = 0
         var echoedMulticastDrops = 0
         var apBeacons = 0
+        var latestApRssiDbm: Int? = null
         var checksumErrors = 0
         var checksumHwFlagged = 0
         var checksumHwFalsePositives = 0
@@ -1201,6 +1208,18 @@ object Mt7601uSessionFrames {
         var dupDrops = 0
         val events = mutableListOf<SessionRxEvent>()
         val tunIpv4Packets = mutableListOf<TunIpv4Candidate>()
+        val csumListener = CsumEvalCollector { verdict ->
+            checksumHwFlagged++
+            if (verdict.isCorrupt) {
+                checksumSwCorruptDrops++
+                checksumErrors++
+            } else {
+                checksumHwFalsePositives++
+            }
+            if (checksumSamples.size < 4) {
+                checksumSamples += verdict.sampleLine
+            }
+        }
 
         while (remaining >= Mt7601uPassiveScanner.MT_RX_MIN_SEG_LEN) {
             val dmaLen = Mt7601uProtocol.decodeLe16(buffer, offset)
@@ -1281,6 +1300,16 @@ object Mt7601uSessionFrames {
                         (isFromApTa || bytesEqual(buffer, mpduOffset + 16, apBssid))
                     ) {
                         apBeacons++
+                        val rxRate = Mt7601uProtocol.decodeLe16(buffer, rxwiOffset + 10)
+                        val rxAnt = buffer[rxwiOffset + 17].toInt() and 0xFF
+                        val rxGain = buffer[rxwiOffset + 18].toInt() and 0xFF
+                        latestApRssiDbm = Mt7601uPassiveScanner.calculateRssi(
+                            rate = rxRate,
+                            antByte = rxAnt,
+                            gainByte = rxGain,
+                            lnaGain = lnaGain,
+                            rssiOffset0 = rssiOffset0,
+                        )
                     } else if (fType == Mt7601uWpa2Frames.IEEE80211_FTYPE_DATA) {
                         val flags = Mt7601uWpa2CompleteFrames.decodeRxFlags(rxinfo, trueLen)
                         if (flags.icvErr) icvErrors++
@@ -1298,6 +1327,18 @@ object Mt7601uSessionFrames {
                         }
 
                         if (isFromApTa && (isToUs || isMulticastOrBroadcast) && (fSubtype and 0x04) == 0 && !flags.icvErr && !flags.micErr) {
+                            if (isToUs) {
+                                val rxRate = Mt7601uProtocol.decodeLe16(buffer, rxwiOffset + 10)
+                                val rxAnt = buffer[rxwiOffset + 17].toInt() and 0xFF
+                                val rxGain = buffer[rxwiOffset + 18].toInt() and 0xFF
+                                latestApRssiDbm = Mt7601uPassiveScanner.calculateRssi(
+                                    rate = rxRate,
+                                    antByte = rxAnt,
+                                    gainByte = rxGain,
+                                    lnaGain = lnaGain,
+                                    rssiOffset0 = rssiOffset0,
+                                )
+                            }
                             val isEchoedFromUs = (fc and 0x0300) == 0x0200 && bytesEqual(buffer, mpduOffset + 16, chipMac)
                             if (isEchoedFromUs) {
                                 echoedMulticastDrops++
@@ -1339,40 +1380,11 @@ object Mt7601uSessionFrames {
                                     val isAmsdu = (rxinfo and MT_RXINFO_AMSDU) != 0 || qosAmsduPresent
                                     val effectiveDecryptOk = flags.decrypt || (allowUnencryptedData && !isProtected)
 
-                                    val csumListener = CsumEvalCollector { verdict ->
-                                        checksumHwFlagged++
-                                        if (verdict.isCorrupt) {
-                                            checksumSwCorruptDrops++
-                                            checksumErrors++
-                                        } else {
-                                            checksumHwFalsePositives++
-                                        }
-                                        if (checksumSamples.size < 4) {
-                                            checksumSamples += verdict.sampleLine
-                                        }
-                                    }
-
-                                    fun recordOutcome(outcome: PayloadParseOutcome) {
-                                        when (outcome) {
-                                            is PayloadParseOutcome.MatchedEvent -> {
-                                                events += outcome.event
-                                                outcome.tunCandidate?.let { tunIpv4Packets += it }
-                                            }
-                                            is PayloadParseOutcome.TunIpv4Only -> {
-                                                tunIpv4Packets += outcome.tunCandidate
-                                            }
-                                            PayloadParseOutcome.DropIpv6 -> ipv6Drops++
-                                            PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
-                                            PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
-                                            PayloadParseOutcome.DropBadChecksum -> badIpv4Drops++
-                                        }
-                                    }
-
                                     if (isAmsdu) {
                                         if (!effectiveDecryptOk) {
                                             notDecryptedDrops++
                                         } else {
-                                            val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                                            val ivShifts = if (flags.pnLen != 0 && isProtected) IV_SHIFTS_PROTECTED else IV_SHIFTS_NONE
                                             var subframesCount = 0
                                             for (shift in ivShifts) {
                                                 val subRes = parseAmsduBody(
@@ -1389,7 +1401,21 @@ object Mt7601uSessionFrames {
                                                     rxInfo = rxinfo,
                                                     fceInfo = fceInfo,
                                                     csumCollector = csumListener,
-                                                    onOutcome = ::recordOutcome,
+                                                    onOutcome = { outcome ->
+                                                        when (outcome) {
+                                                            is PayloadParseOutcome.MatchedEvent -> {
+                                                                events += outcome.event
+                                                                outcome.tunCandidate?.let { tunIpv4Packets += it }
+                                                            }
+                                                            is PayloadParseOutcome.TunIpv4Only -> {
+                                                                tunIpv4Packets += outcome.tunCandidate
+                                                            }
+                                                            PayloadParseOutcome.DropIpv6 -> ipv6Drops++
+                                                            PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
+                                                            PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                                            PayloadParseOutcome.DropBadChecksum -> badIpv4Drops++
+                                                        }
+                                                    },
                                                 )
                                                 if (subRes > 0) {
                                                     subframesCount = subRes
@@ -1455,14 +1481,26 @@ object Mt7601uSessionFrames {
                                                             csumCollector = csumListener,
                                                         )
                                                         if (outcome != null) {
-                                                            recordOutcome(outcome)
+                                                            when (outcome) {
+                                                                is PayloadParseOutcome.MatchedEvent -> {
+                                                                    events += outcome.event
+                                                                    outcome.tunCandidate?.let { tunIpv4Packets += it }
+                                                                }
+                                                                is PayloadParseOutcome.TunIpv4Only -> {
+                                                                    tunIpv4Packets += outcome.tunCandidate
+                                                                }
+                                                                PayloadParseOutcome.DropIpv6 -> ipv6Drops++
+                                                                PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
+                                                                PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                                                PayloadParseOutcome.DropBadChecksum -> badIpv4Drops++
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
                                     } else {
-                                        val ivShifts = if (flags.pnLen != 0 && isProtected) intArrayOf(8, 0) else intArrayOf(0)
+                                        val ivShifts = if (flags.pnLen != 0 && isProtected) IV_SHIFTS_PROTECTED else IV_SHIFTS_NONE
                                         var matchedAny = false
                                         for (shift in ivShifts) {
                                             val off = baseBodyOffset + shift
@@ -1486,7 +1524,19 @@ object Mt7601uSessionFrames {
                                             )
                                             if (outcome != null) {
                                                 matchedAny = true
-                                                recordOutcome(outcome)
+                                                when (outcome) {
+                                                    is PayloadParseOutcome.MatchedEvent -> {
+                                                        events += outcome.event
+                                                        outcome.tunCandidate?.let { tunIpv4Packets += it }
+                                                    }
+                                                    is PayloadParseOutcome.TunIpv4Only -> {
+                                                        tunIpv4Packets += outcome.tunCandidate
+                                                    }
+                                                    PayloadParseOutcome.DropIpv6 -> ipv6Drops++
+                                                    PayloadParseOutcome.DropOtherProto -> otherProtoDrops++
+                                                    PayloadParseOutcome.DropBadIpv4 -> badIpv4Drops++
+                                                    PayloadParseOutcome.DropBadChecksum -> badIpv4Drops++
+                                                }
                                                 break
                                             }
                                         }
@@ -1532,6 +1582,7 @@ object Mt7601uSessionFrames {
             fragReassembled = fragReassembled,
             fragDrops = fragDrops,
             dupDrops = dupDrops,
+            latestApRssiDbm = latestApRssiDbm,
         )
     }
 
@@ -1542,7 +1593,7 @@ object Mt7601uSessionFrames {
         hasPnSlot: Boolean,
     ): Int {
         if (!hasPnSlot) return 0
-        for (shift in intArrayOf(8, 0)) {
+        for (shift in IV_SHIFTS_PROTECTED) {
             val off = baseBodyOffset + shift
             if (off >= 0 && off + 6 <= buffer.size && baseBodyLen - shift >= 8) {
                 if (buffer[off] == 0xAA.toByte() &&

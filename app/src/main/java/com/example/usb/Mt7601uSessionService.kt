@@ -351,6 +351,14 @@ class Mt7601uSessionService : Service() {
             }
         }
 
+        internal fun signalIconRes(signalBars: Int): Int = when (signalBars) {
+            1 -> R.drawable.ic_wifi_signal_1
+            2 -> R.drawable.ic_wifi_signal_2
+            3 -> R.drawable.ic_wifi_signal_3
+            4 -> R.drawable.ic_wifi_signal_4
+            else -> R.drawable.ic_wifi_signal_disconnected
+        }
+
         internal fun postStandaloneFinalNotification(context: Context, title: String, text: String) {
             ensureNotificationChannel(context)
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -361,7 +369,7 @@ class Mt7601uSessionService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_wifi_signal_disconnected)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -566,7 +574,8 @@ class Mt7601uSessionService : Service() {
             vpnActive = vSnap.state == VpnBridgeState.ACTIVE,
             lastDropReason = Mt7601uSessionController.lastDropReason.value,
         )
-        updateNotification(title, text, ongoing = true)
+        val signalBars = BackgroundPersistencePolicy.signalBarsForRssi(sSnap.apRssiDbm, sSnap.state)
+        updateNotification(title, text, ongoing = true, signalBars = signalBars)
     }
 
     private fun acquireConnectionLocks() {
@@ -888,12 +897,22 @@ class Mt7601uSessionService : Service() {
         stopSelf()
     }
 
-    private fun updateNotification(title: String, contentText: String, ongoing: Boolean) {
+    private fun updateNotification(
+        title: String,
+        contentText: String,
+        ongoing: Boolean,
+        signalBars: Int = 0,
+    ) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        runCatching { nm.notify(NOTIFICATION_ID, buildNotification(title, contentText, ongoing)) }
+        runCatching { nm.notify(NOTIFICATION_ID, buildNotification(title, contentText, ongoing, signalBars)) }
     }
 
-    private fun buildNotification(title: String, contentText: String, ongoing: Boolean): Notification {
+    private fun buildNotification(
+        title: String,
+        contentText: String,
+        ongoing: Boolean,
+        signalBars: Int = 0,
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -901,7 +920,7 @@ class Mt7601uSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(signalIconRes(signalBars))
             .setContentTitle(title)
             .setContentText(contentText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))

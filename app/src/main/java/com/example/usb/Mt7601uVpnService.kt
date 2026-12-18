@@ -170,7 +170,7 @@ class Mt7601uVpnService : VpnService() {
         const val ACTION_START_VPN = "com.example.usb.ACTION_START_MT7601U_VPN"
         const val ACTION_STOP_VPN = "com.example.usb.ACTION_STOP_MT7601U_VPN"
         const val VPN_HARD_CAP_MS = 600_000L // 10-minute hard cap
-        private const val TX_QUEUE_CAPACITY = 64
+        private const val TX_QUEUE_CAPACITY = 128
         private const val RX_TO_TUN_QUEUE_CAPACITY = 384
         private const val CHANNEL_ID = "mt7601u_vpn_channel"
         private const val NOTIFICATION_ID = 1702
@@ -665,7 +665,7 @@ class Mt7601uVpnService : VpnService() {
         }
         val reader = Thread({
             val inStream = FileInputStream(pfd.fileDescriptor)
-            val buf = ByteArray(2048)
+            val buf = ByteArray(Mt7601uVpnPackets.FAST_LOOP_READ_BUFFER_BYTES)
             var prevReadAtNs = 0L
             while (!stopRequested.get()) {
                 val readStartNs = System.nanoTime()
@@ -761,10 +761,10 @@ class Mt7601uVpnService : VpnService() {
                         continue
                     }
 
-                    val dstIp = pkt.copyOfRange(16, 20)
                     when (
-                        val res = Mt7601uVpnPackets.resolveIpv4DestMac(
-                            dstIpBytes = dstIp,
+                        val res = Mt7601uVpnPackets.resolveIpv4DestMacFromPacket(
+                            packet = pkt,
+                            dstIpOffset = 16,
                             ourIpBytes = link.leasedIpBytes,
                             subnetMaskBytes = link.subnetMaskBytes,
                             routerIpBytes = link.routerIpBytes,

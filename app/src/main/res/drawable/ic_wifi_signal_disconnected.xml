@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Outer arc -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.30"
+        android:pathData="M12,4.5C7.31,4.5 3.07,6.39 0,9.45L2.12,11.57C4.65,9.05 8.14,7.5 12,7.5C15.86,7.5 19.35,9.05 21.88,11.57L24,9.45C20.93,6.39 16.69,4.5 12,4.5Z" />
+    <!-- Middle arc -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.30"
+        android:pathData="M12,9.5C8.69,9.5 5.69,10.84 3.52,13.02L5.64,15.14C7.27,13.51 9.52,12.5 12,12.5C14.48,12.5 16.73,13.51 18.36,15.14L20.48,13.02C18.31,10.84 15.31,9.5 12,9.5Z" />
+    <!-- Inner arc -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.30"
+        android:pathData="M12,14.5C10.07,14.5 8.32,15.28 7.05,16.55L9.17,18.67C9.9,17.95 10.9,17.5 12,17.5C13.1,17.5 14.1,17.95 14.83,18.67L16.95,16.55C15.68,15.28 13.93,14.5 12,14.5Z" />
+    <!-- Bottom center dot -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.30"
+        android:pathData="M12,19A1.5,1.5 0 1,0 12,22A1.5,1.5 0 1,0 12,19Z" />
+    <!-- Diagonal disconnect slash -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="1.0"
+        android:pathData="M3.2,4.6L4.6,3.2L20.8,19.4L19.4,20.8Z" />
+</vector>

@@ -142,4 +142,17 @@ class BackgroundPersistenceTest {
             ),
         )
     }
+
+    @Test
+    fun signalBarsForRssi_mapsConnectedRssiAndDisconnectedState() {
+        assertEquals(0, BackgroundPersistencePolicy.signalBarsForRssi(-45, SessionConnectionState.IDLE))
+        assertEquals(0, BackgroundPersistencePolicy.signalBarsForRssi(-50, SessionConnectionState.CONNECTING))
+        assertEquals(0, BackgroundPersistencePolicy.signalBarsForRssi(-55, SessionConnectionState.RECONNECTING))
+        assertEquals(0, BackgroundPersistencePolicy.signalBarsForRssi(-60, SessionConnectionState.DISCONNECTING))
+        assertEquals(3, BackgroundPersistencePolicy.signalBarsForRssi(null, SessionConnectionState.CONNECTED))
+        assertEquals(4, BackgroundPersistencePolicy.signalBarsForRssi(-50, SessionConnectionState.CONNECTED))
+        assertEquals(3, BackgroundPersistencePolicy.signalBarsForRssi(-62, SessionConnectionState.CONNECTED))
+        assertEquals(2, BackgroundPersistencePolicy.signalBarsForRssi(-74, SessionConnectionState.CONNECTED))
+        assertEquals(1, BackgroundPersistencePolicy.signalBarsForRssi(-85, SessionConnectionState.CONNECTED))
+    }
 }

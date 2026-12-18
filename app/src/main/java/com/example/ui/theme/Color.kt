@@ -26,3 +26,9 @@ val RoseDeep = Color(0xFFBE123C)
 val VioletTx = Color(0xFFA78BFA)
 val SlateMutedDark = Color(0xFF94A3B8)
 val SlateMutedLight = Color(0xFF475569)
+
+// Matrix Startup Background Tokens
+val MatrixCodeBg = Color(0xFF030A06)
+val MatrixCodeBright = Color(0xFF00FF7F)
+val MatrixCodeTail = Color(0xFF16A34A)
+

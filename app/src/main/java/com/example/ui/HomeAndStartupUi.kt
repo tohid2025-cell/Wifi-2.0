@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.content.Intent
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,12 +56,19 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +78,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.MatrixCodeBg
+import com.example.ui.theme.MatrixCodeBright
+import com.example.ui.theme.MatrixCodeTail
 import com.example.usb.ScannedWifiNetwork
 import com.example.usb.SessionConnectionState
 import com.example.usb.SpeedDebugController
@@ -78,7 +91,9 @@ import com.example.usb.StartupStepStatus
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.VpnBridgeState
 import java.util.Locale
+import kotlin.random.Random
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 @Composable
 fun StartupInitScreen(
@@ -87,66 +102,88 @@ fun StartupInitScreen(
     onContinueToHome: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bgBrush = Brush.verticalGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.background,
-            MaterialTheme.colorScheme.surface,
-            MaterialTheme.colorScheme.background,
-        ),
-    )
+    val animationActive = !startupState.completed
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(bgBrush)
+            .background(MatrixCodeBg)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .testTag("startup_init_screen"),
         contentAlignment = Alignment.Center,
     ) {
+        MatrixCodeRainBackground(
+            running = animationActive,
+            modifier = Modifier.fillMaxSize(),
+        )
+
         Column(
             modifier = Modifier
                 .widthIn(max = 520.dp)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Usb,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Usb,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier
+                                .padding(10.dp)
+                                .size(24.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Text(
+                            text = "${stringResource(R.string.title_startup_init)} · v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onContinueToHome,
                         modifier = Modifier
-                            .padding(12.dp)
-                            .size(28.dp),
-                    )
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = "${stringResource(R.string.title_startup_init)} · v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                            .minimumInteractiveComponentSize()
+                            .testTag("startup_skip_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_skip_startup),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 startupState.steps.forEachIndexed { index, step ->
                     val shouldReveal = index == 0 ||
                         step.status != StartupStepStatus.PENDING ||
@@ -180,6 +217,10 @@ fun StartupInitScreen(
                             .minimumInteractiveComponentSize()
                             .testTag("startup_retry_button"),
                         shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -199,20 +240,86 @@ fun StartupInitScreen(
                         Text(text = stringResource(R.string.action_continue_home))
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    OutlinedButton(
-                        onClick = onContinueToHome,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("startup_skip_button"),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text(text = stringResource(R.string.action_continue_home))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatrixCodeRainBackground(
+    running: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val glyphSizePx = remember(density) { with(density) { 14.dp.toPx() } }
+    val colSpacingPx = remember(density) { with(density) { 18.dp.toPx() } }
+    val paint = remember(glyphSizePx) {
+        Paint().apply {
+            isAntiAlias = true
+            typeface = Typeface.MONOSPACE
+            textSize = glyphSizePx
+        }
+    }
+    val charset = remember { "01MT7601UABCDEFXYZ#*%+=-" }
+    val brightArgb = MatrixCodeBright.toArgb()
+    val tailArgb = MatrixCodeTail.toArgb()
+    val columnsRef = remember { mutableListOf<Float>() }
+    val speedsRef = remember { mutableListOf<Float>() }
+    var tick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(running) {
+        if (!running) return@LaunchedEffect
+        var lastMs = 0L
+        while (running && isActive) {
+            withFrameMillis { nowMs ->
+                val dtSec = if (lastMs == 0L) 0.016f else ((nowMs - lastMs).coerceIn(1L, 64L)) / 1000f
+                lastMs = nowMs
+                for (i in 0 until columnsRef.size) {
+                    columnsRef[i] = columnsRef[i] + speedsRef[i] * dtSec
+                }
+                tick++
+            }
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        drawRect(color = MatrixCodeBg)
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        // Keep tick read so DrawScope invalidates only when running updates frame state
+        val frameSalt = tick
+        val colCount = ((w / colSpacingPx).toInt()).coerceIn(8, 72)
+        if (columnsRef.size != colCount) {
+            columnsRef.clear()
+            speedsRef.clear()
+            for (c in 0 until colCount) {
+                columnsRef += Random.nextFloat() * h
+                speedsRef += 140f + Random.nextFloat() * 190f
+            }
+        }
+        val trailLen = 10
+        drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            for (c in 0 until colCount) {
+                var headY = columnsRef[c]
+                if (headY - trailLen * glyphSizePx > h) {
+                    headY = -Random.nextFloat() * (h * 0.25f)
+                    columnsRef[c] = headY
+                }
+                val x = c * colSpacingPx + 4f
+                for (stepIdx in 0 until trailLen) {
+                    val y = headY - stepIdx * glyphSizePx
+                    if (y < -glyphSizePx || y > h + glyphSizePx) continue
+                    val alpha = if (stepIdx == 0) {
+                        220
+                    } else {
+                        ((1f - stepIdx.toFloat() / trailLen.toFloat()) * 145f).toInt().coerceIn(18, 160)
                     }
+                    paint.color = if (stepIdx == 0) brightArgb else tailArgb
+                    paint.alpha = alpha
+                    val ch = charset[((c * 13 + stepIdx * 7 + (frameSalt / 3)) and 0x7FFFFFFF) % charset.length]
+                    native.drawText(ch.toString(), x, y, paint)
                 }
             }
         }
@@ -222,15 +329,15 @@ fun StartupInitScreen(
 @Composable
 private fun StartupStepCard(step: StartupInitStep) {
     val borderColor = when (step.status) {
-        StartupStepStatus.DONE -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
-        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.85f)
-        StartupStepStatus.RUNNING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        StartupStepStatus.DONE -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.9f)
+        StartupStepStatus.RUNNING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
         StartupStepStatus.PENDING -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
     }
     val containerColor = when (step.status) {
-        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
-        StartupStepStatus.DONE -> MaterialTheme.colorScheme.surface
-        else -> MaterialTheme.colorScheme.surface
+        StartupStepStatus.ERROR -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.82f)
+        StartupStepStatus.DONE -> MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
     }
 
     Card(
@@ -244,13 +351,13 @@ private fun StartupStepCard(step: StartupInitStep) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(30.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
@@ -263,21 +370,21 @@ private fun StartupStepCard(step: StartupInitStep) {
                             .background(MaterialTheme.colorScheme.outline),
                     )
                     StartupStepStatus.RUNNING -> CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     StartupStepStatus.DONE -> Icon(
                         imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = "Done",
+                        contentDescription = "Access granted",
                         tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                     StartupStepStatus.ERROR -> Icon(
                         imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = "Error",
+                        contentDescription = "Access denied",
                         tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -299,6 +406,34 @@ private fun StartupStepCard(step: StartupInitStep) {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+            }
+            if (step.status == StartupStepStatus.DONE || step.status == StartupStepStatus.ERROR) {
+                val isDone = step.status == StartupStepStatus.DONE
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isDone) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.errorContainer
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isDone) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text(
+                        text = if (isDone) "ACCESS GRANTED" else "ACCESS DENIED",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDone) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -327,14 +462,14 @@ fun HomeScreenContent(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 680.dp)
                 .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             if (state.updateState.updateAvailable) {
                 UpdateAvailableBanner(
@@ -439,7 +574,7 @@ fun HomeSpeedCard(
                     )
                 }
                 val linkBadge = if (dongleVpnReady) {
-                    "${state.sessionSnapshot.currentPhyMode ?: "Link"} · ${state.sessionSnapshot.currentTxRateMbps ?: 0} Mbps"
+                    "VPN Active · ${state.sessionSnapshot.currentTxRateMbps ?: 0} Mbps"
                 } else {
                     "Disconnected"
                 }

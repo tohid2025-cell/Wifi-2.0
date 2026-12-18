@@ -159,6 +159,9 @@ object DongleChipCatalog {
     private val byVidPid: Map<String, KnownWifiChipEntry> =
         entriesList.associateBy { it.vidPid.uppercase(Locale.US) }
 
+    val totalChipEntriesCount: Int
+        get() = entriesList.size
+
     val chipFamilySummaries: List<KnownWifiChipEntry> = listOf(
         byVidPid.getValue("148F:7601"),
         byVidPid.getValue("148F:2878"),

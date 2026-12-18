@@ -68,12 +68,14 @@ class Mt7601uSessionEngine(
         const val BEACON_LOSS_TIMEOUT_MS = 10_000L
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
-        const val TX_QUEUE_CAPACITY = 64
-        const val TX_URGENT_QUEUE_CAPACITY = 96
-        const val TX_URB_IN_FLIGHT_COUNT = 4
-        const val TX_VO_URB_IN_FLIGHT_COUNT = 2
+        const val TX_QUEUE_CAPACITY = 128
+        const val TX_URGENT_QUEUE_CAPACITY = 128
+        const val TX_URB_IN_FLIGHT_COUNT = 16
+        const val TX_VO_URB_IN_FLIGHT_COUNT = 8
         const val TX_URB_BUFFER_BYTES = 16384
         const val TX_VO_URB_BUFFER_BYTES = 4096
+        const val MT_EDCA_CFG_AC0 = 0x1300
+        const val MT_EDCA_AC0_TXOP = 0x60
         const val PING_COUNT_17A = 10
         const val PING_PAYLOAD_BYTES_17A = 1000
         const val PING_WAIT_MS = 1200L
@@ -161,6 +163,7 @@ class Mt7601uSessionEngine(
         var skeyMode0: Int? = null,
         var agcSave: Int? = null,
         var maxLenCfg: Int? = null,
+        var edcaCfgAc0: Int? = null,
     )
 
     private val trimmedSsid = targetSsid.trim()
@@ -232,6 +235,10 @@ class Mt7601uSessionEngine(
     private var pmkBytes: ByteArray? = null
     @Volatile
     private var currentAp: Mt7601uWpa2Frames.Wpa2ApCandidate? = null
+    @Volatile
+    private var liveApRssiDbm: Int? = null
+    @Volatile
+    private var cachedVpnLinkInfo: VpnSessionLinkInfo? = null
     @Volatile
     private var leasedIpBytes: ByteArray? = null
     @Volatile
@@ -449,12 +456,21 @@ class Mt7601uSessionEngine(
             routerMacBytes != null
 
     fun currentVpnLinkInfo(): VpnSessionLinkInfo? {
+        val readyNow = isDataPathReady()
+        val ampduNow = ampduTxActive &&
+            SpeedDebugController.currentSettings().ampduAggregationEnabled &&
+            rateController.isUsingHt()
+        cachedVpnLinkInfo?.let { cached ->
+            if (cached.connected == readyNow && cached.useAmpduQos == ampduNow) {
+                return cached
+            }
+        }
         val ap = currentAp ?: return null
         val ipBytes = leasedIpBytes ?: return null
         val ipStr = leasedIpStr ?: return null
         val rtrMac = routerMacBytes ?: return null
         if (!::txPowerCfg.isInitialized) return null
-        return VpnSessionLinkInfo(
+        val built = VpnSessionLinkInfo(
             ssid = ap.ssid,
             leasedIpBytes = ipBytes.copyOf(),
             leasedIpStr = ipStr,
@@ -465,12 +481,12 @@ class Mt7601uSessionEngine(
             dnsServers = dnsServersList.toList(),
             apBssidBytes = ap.bssidBytes.copyOf(),
             chipMacBytes = txPowerCfg.chipMac.copyOf(),
-            connected = isDataPathReady(),
+            connected = readyNow,
             isOpenNetwork = isOpenSession,
-            useAmpduQos = ampduTxActive &&
-                SpeedDebugController.currentSettings().ampduAggregationEnabled &&
-                rateController.isUsingHt(),
+            useAmpduQos = ampduNow,
         )
+        cachedVpnLinkInfo = built
+        return built
     }
 
     fun currentVpnTelemetry(): VpnSessionTelemetry = VpnSessionTelemetry(
@@ -819,6 +835,7 @@ class Mt7601uSessionEngine(
         savedRegs.skeyMode0 = readReg(conn, Mt7601uWpa2Connector.skeyModeAddr(Mt7601uWpa2Connector.VIF_IDX_0))
         savedRegs.agcSave = readBbpSerial(conn, 66)
         savedRegs.maxLenCfg = readReg(conn, Mt7601uMacInitializer.MT_MAX_LEN_CFG)
+        savedRegs.edcaCfgAc0 = readReg(conn, MT_EDCA_CFG_AC0)
     }
 
     private suspend fun runSessionLifecycleLoop() {
@@ -894,6 +911,7 @@ class Mt7601uSessionEngine(
             ?: throw SessionFailException("ROUTER_ARP", "Router ARP timed out for ${routerIpStr}")
         routerMacBytes = learnedRouterMac
         routerMacStr = Mt7601uDhcpPingFrames.formatMac(learnedRouterMac)
+        cachedVpnLinkInfo = null
 
         if (connectEstablishedAtMs == null) {
             connectEstablishedAtMs = System.currentTimeMillis()
@@ -1376,6 +1394,7 @@ class Mt7601uSessionEngine(
         val computedT1 = (ack.t1RenewalSec ?: (lease / 2L)).coerceAtLeast(MIN_T1_RENEW_SEC)
         t1Sec = computedT1
         nextRenewAtMs = System.currentTimeMillis() + (computedT1 * 1000L)
+        cachedVpnLinkInfo = null
     }
 
     private suspend fun resolveArpMac(
@@ -1634,12 +1653,12 @@ class Mt7601uSessionEngine(
                     if (!dataTxRunning || disconnectRequested.get()) return@scheduleWithFixedDelay
                     if (txStatsDirty.getAndSet(false)) {
                         synchronized(ctrlLock) {
-                            runCatching { drainTxStatLocked("data", maxReads = 16) }
+                            runCatching { drainTxStatLocked("data", maxReads = 24) }
                         }
                     }
                 },
-                15L,
-                15L,
+                30L,
+                30L,
                 TimeUnit.MILLISECONDS,
             )
 
@@ -1999,6 +2018,8 @@ class Mt7601uSessionEngine(
             ourIpBytes = leasedIpBytes,
             fragTracker = rxFragTracker,
             allowUnencryptedData = isOpenSession,
+            lnaGain = eeCalParams.lnaGain,
+            rssiOffset0 = eeCalParams.rssiOffset0,
         )
         val rxNow = System.currentTimeMillis()
         if (parsed.framesInUrb > 0) {
@@ -2006,6 +2027,9 @@ class Mt7601uSessionEngine(
         }
         if (parsed.apBeaconCount > 0) {
             lastApBeaconAtMs = rxNow
+        }
+        if (parsed.latestApRssiDbm != null) {
+            liveApRssiDbm = parsed.latestApRssiDbm
         }
         rxTotalFrames.addAndGet(parsed.framesInUrb)
         if (parsed.crcErrors > 0) rxCrcErrors.addAndGet(parsed.crcErrors)
@@ -2294,9 +2318,9 @@ class Mt7601uSessionEngine(
 
     private fun startParallelRxUrbThreads() {
         val ap = currentAp ?: return
-        val urbCount = 8
+        val urbCount = 12
         val urbSize = rxBuffer.size
-        val poolCapacity = 48
+        val poolCapacity = 64
         val freePool = ArrayBlockingQueue<ByteBuffer>(poolCapacity)
         repeat(poolCapacity) {
             freePool.offer(ByteBuffer.wrap(ByteArray(urbSize)))
@@ -2634,6 +2658,8 @@ class Mt7601uSessionEngine(
                 baseAuto and Mt7601uWpa2Authenticator.MT_AUTO_RSP_PREAMB_SHORT.inv()
             }
             writeReg32(stepConn, Mt7601uWpa2Authenticator.MT_AUTO_RSP_CFG, newAuto)
+            val baseEdcaAc0 = savedRegs.edcaCfgAc0 ?: 0x00004320
+            writeReg32(stepConn, MT_EDCA_CFG_AC0, (baseEdcaAc0 and 0xFFFFFF00.toInt()) or MT_EDCA_AC0_TXOP)
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_MAC_SYS_CTRL, Mt7601uActiveScanner.MT_MAC_SYS_CTRL_ENABLE_TX)
             waitWpdmaIdle(stepConn, "sta-en-tx", 200)
             writeReg32(stepConn, Mt7601uPassiveScanner.MT_RX_FILTR_CFG, Mt7601uWpa2Authenticator.RX_FILTER_STA)
@@ -2932,6 +2958,8 @@ class Mt7601uSessionEngine(
         isOpenSession = false
         ptkInstalled = false
         gtkInstalled = false
+        liveApRssiDbm = null
+        cachedVpnLinkInfo = null
         ampduTxActive = false
         ampduTxWindow = 0
         ampduRxActive = false
@@ -2946,6 +2974,8 @@ class Mt7601uSessionEngine(
     }
 
     private fun performHardwareCleanup() {
+        cachedVpnLinkInfo = null
+        liveApRssiDbm = null
         vpnListener?.onLinkStateChanged(false)
         if (!::stepConn.isInitialized) return
         if (!deviceDetached) {
@@ -3062,6 +3092,7 @@ class Mt7601uSessionEngine(
             put(Mt7601uWpa2Authenticator.MT_AUTO_RSP_CFG, savedRegs.autoRspCfg)
             put(Mt7601uPassiveScanner.MT_RX_FILTR_CFG, savedRegs.rxFilter)
             put(Mt7601uMacInitializer.MT_MAX_LEN_CFG, savedRegs.maxLenCfg)
+            put(MT_EDCA_CFG_AC0, savedRegs.edcaCfgAc0)
             savedRegs.agcSave?.let { agc -> runCatching { writeBbpSerial(stepConn, 66, agc) } }
         }
     }
@@ -3418,7 +3449,7 @@ class Mt7601uSessionEngine(
                 ssid = currentAp?.ssid ?: trimmedSsid,
                 apBssid = currentAp?.bssidString,
                 channel = currentAp?.channel,
-                apRssiDbm = currentAp?.rssiDbm,
+                apRssiDbm = liveApRssiDbm ?: currentAp?.rssiDbm,
                 leasedIp = leasedIpStr,
                 subnetMask = subnetMaskStr,
                 routerIp = routerIpStr,
