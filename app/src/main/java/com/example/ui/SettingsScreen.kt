@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -33,12 +34,14 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -73,6 +76,7 @@ fun SettingsScreen(
     onCheckUpdatesNow: () -> Unit = {},
     onSetAutoUpdate: (Boolean) -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
+    onDismissUpdateNotice: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -354,22 +358,52 @@ fun SettingsScreen(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
+                            val hasVisibleError = updateState.errorKind != UpdateErrorKind.NONE && !updateState.isNoticeDismissed
                             val statusText = when {
                                 updateState.updateAvailable ->
                                     "Update available v${updateState.cleanVersionLabel ?: updateState.releaseTag ?: "New"} (${updateState.sourceRepo ?: "GitHub"})"
+                                updateState.errorKind != UpdateErrorKind.NONE && updateState.isNoticeDismissed ->
+                                    "Tap Check app updates to compare both GitHub Release repos."
                                 !updateState.statusMessage.isNullOrBlank() -> updateState.statusMessage
                                 else -> "Tap Check app updates to compare both GitHub Release repos."
                             }
-                            Text(
-                                text = statusText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = when {
-                                    updateState.errorKind != UpdateErrorKind.NONE -> MaterialTheme.colorScheme.error
-                                    updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = if (hasVisibleError) 4.dp else 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = when {
+                                        hasVisibleError -> MaterialTheme.colorScheme.error
+                                        updateState.updateAvailable -> MaterialTheme.colorScheme.tertiary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 6.dp),
+                                )
+                                if (hasVisibleError) {
+                                    IconButton(
+                                        onClick = onDismissUpdateNotice,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("settings_dismiss_update_notice"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Dismiss update notice",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         Row(

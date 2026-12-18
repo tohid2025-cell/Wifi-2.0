@@ -15,6 +15,8 @@ data class SpeedDebugSettings(
     val txAggregationEnabled: Boolean = false,
     val rxAggregationEnabled: Boolean = false,
     val ampduAggregationEnabled: Boolean = false,
+    val blockDnsAaaaEnabled: Boolean = true,
+    val dropQuicUdp443: Boolean = false,
     val speedTestTargetUrl: String = DEFAULT_SPEED_TEST_URL,
 ) {
     val activeMtu: Int
@@ -117,6 +119,16 @@ data class SpeedDebugTelemetry(
     val dnsFailCount: Long = 0L,
     val tcpResetOrTimeoutCount: Long = 0L,
     val ipv6RejectedCount: Long = 0L,
+    val dnsAaaaBlockedCount: Long = 0L,
+    val dnsAaaaStrippedCount: Long = 0L,
+    val txQuicDropped: Long = 0L,
+    val tcpTxRstCount: Long = 0L,
+    val tcpRxRstCount: Long = 0L,
+    val tcpSynTimeoutCount: Long = 0L,
+    val tcpDataTimeoutCount: Long = 0L,
+    val tcpFinTimeoutCount: Long = 0L,
+    val tcpFailPortsSummary: String = "none",
+    val tcpFailSizesSummary: String = "none",
     val ampduTxActive: Boolean = false,
     val ampduTxWindow: Int = 0,
     val ampduRxActive: Boolean = false,
@@ -274,6 +286,19 @@ object SpeedDebugController {
     private val dnsFailTotalCount = AtomicLong(0L)
     private val tcpResetOrTimeoutTotalCount = AtomicLong(0L)
     private val ipv6RejectedTotalCount = AtomicLong(0L)
+    private val dnsAaaaBlockedTotalCount = AtomicLong(0L)
+    private val dnsAaaaStrippedTotalCount = AtomicLong(0L)
+    private val txQuicDroppedTotalCount = AtomicLong(0L)
+    private val tcpTxRstTotalCount = AtomicLong(0L)
+    private val tcpRxRstTotalCount = AtomicLong(0L)
+    private val tcpSynTimeoutTotalCount = AtomicLong(0L)
+    private val tcpDataTimeoutTotalCount = AtomicLong(0L)
+    private val tcpFinTimeoutTotalCount = AtomicLong(0L)
+
+    @Volatile
+    private var currentTcpFailPortsSummary: String = "none"
+    @Volatile
+    private var currentTcpFailSizesSummary: String = "none"
 
     @Volatile
     private var currentAmpduTxActive: Boolean = false
@@ -392,6 +417,14 @@ object SpeedDebugController {
 
     fun setAmpduAggregationEnabled(enabled: Boolean) {
         _settings.update { it.copy(ampduAggregationEnabled = enabled) }
+    }
+
+    fun setBlockDnsAaaaEnabled(enabled: Boolean) {
+        _settings.update { it.copy(blockDnsAaaaEnabled = enabled) }
+    }
+
+    fun setDropQuicUdp443(enabled: Boolean) {
+        _settings.update { it.copy(dropQuicUdp443 = enabled) }
     }
 
     fun setSpeedTestTargetUrl(url: String) {
@@ -553,6 +586,63 @@ object SpeedDebugController {
         if (count <= 0L) return
         val total = ipv6RejectedTotalCount.addAndGet(count)
         _telemetry.update { it.copy(ipv6RejectedCount = total) }
+    }
+
+    fun recordDnsAaaaBlocked(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = dnsAaaaBlockedTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(dnsAaaaBlockedCount = total) }
+    }
+
+    fun recordDnsAaaaStripped(count: Long = 1L) {
+        if (count <= 0L) return
+        val total = dnsAaaaStrippedTotalCount.addAndGet(count)
+        _telemetry.update { it.copy(dnsAaaaStrippedCount = total) }
+    }
+
+    fun recordTxQuicDropped(count: Long = 1L) {
+        if (count <= 0L) return
+        val totalDropped = txQuicDroppedTotalCount.addAndGet(count)
+        val totalDrops = dropCount.addAndGet(count)
+        _telemetry.update {
+            it.copy(
+                txQuicDropped = totalDropped,
+                drops = totalDrops,
+            )
+        }
+    }
+
+    fun recordTcpFailureBreakdown(
+        txRst: Long = 0L,
+        rxRst: Long = 0L,
+        synTimeouts: Long = 0L,
+        dataTimeouts: Long = 0L,
+        finTimeouts: Long = 0L,
+        portSummary: String? = null,
+        sizeSummary: String? = null,
+    ) {
+        val totalTxRst = if (txRst > 0L) tcpTxRstTotalCount.addAndGet(txRst) else tcpTxRstTotalCount.get()
+        val totalRxRst = if (rxRst > 0L) tcpRxRstTotalCount.addAndGet(rxRst) else tcpRxRstTotalCount.get()
+        val totalSynTo = if (synTimeouts > 0L) tcpSynTimeoutTotalCount.addAndGet(synTimeouts) else tcpSynTimeoutTotalCount.get()
+        val totalDataTo = if (dataTimeouts > 0L) tcpDataTimeoutTotalCount.addAndGet(dataTimeouts) else tcpDataTimeoutTotalCount.get()
+        val totalFinTo = if (finTimeouts > 0L) tcpFinTimeoutTotalCount.addAndGet(finTimeouts) else tcpFinTimeoutTotalCount.get()
+        if (!portSummary.isNullOrBlank()) currentTcpFailPortsSummary = portSummary
+        if (!sizeSummary.isNullOrBlank()) currentTcpFailSizesSummary = sizeSummary
+        if (txRst > 0L || rxRst > 0L || synTimeouts > 0L || dataTimeouts > 0L || finTimeouts > 0L ||
+            !portSummary.isNullOrBlank() || !sizeSummary.isNullOrBlank()
+        ) {
+            _telemetry.update {
+                it.copy(
+                    tcpTxRstCount = totalTxRst,
+                    tcpRxRstCount = totalRxRst,
+                    tcpSynTimeoutCount = totalSynTo,
+                    tcpDataTimeoutCount = totalDataTo,
+                    tcpFinTimeoutCount = totalFinTo,
+                    tcpFailPortsSummary = currentTcpFailPortsSummary,
+                    tcpFailSizesSummary = currentTcpFailSizesSummary,
+                )
+            }
+        }
     }
 
     fun updateAmpduStatus(
@@ -915,6 +1005,16 @@ object SpeedDebugController {
                 dnsFailCount = dnsFailTotalCount.get(),
                 tcpResetOrTimeoutCount = tcpResetOrTimeoutTotalCount.get(),
                 ipv6RejectedCount = ipv6RejectedTotalCount.get(),
+                dnsAaaaBlockedCount = dnsAaaaBlockedTotalCount.get(),
+                dnsAaaaStrippedCount = dnsAaaaStrippedTotalCount.get(),
+                txQuicDropped = txQuicDroppedTotalCount.get(),
+                tcpTxRstCount = tcpTxRstTotalCount.get(),
+                tcpRxRstCount = tcpRxRstTotalCount.get(),
+                tcpSynTimeoutCount = tcpSynTimeoutTotalCount.get(),
+                tcpDataTimeoutCount = tcpDataTimeoutTotalCount.get(),
+                tcpFinTimeoutCount = tcpFinTimeoutTotalCount.get(),
+                tcpFailPortsSummary = currentTcpFailPortsSummary,
+                tcpFailSizesSummary = currentTcpFailSizesSummary,
                 ampduTxActive = currentAmpduTxActive,
                 ampduTxWindow = currentAmpduTxWindow,
                 ampduRxActive = currentAmpduRxActive,
@@ -1011,6 +1111,16 @@ object SpeedDebugController {
         dnsFailTotalCount.set(0L)
         tcpResetOrTimeoutTotalCount.set(0L)
         ipv6RejectedTotalCount.set(0L)
+        dnsAaaaBlockedTotalCount.set(0L)
+        dnsAaaaStrippedTotalCount.set(0L)
+        txQuicDroppedTotalCount.set(0L)
+        tcpTxRstTotalCount.set(0L)
+        tcpRxRstTotalCount.set(0L)
+        tcpSynTimeoutTotalCount.set(0L)
+        tcpDataTimeoutTotalCount.set(0L)
+        tcpFinTimeoutTotalCount.set(0L)
+        currentTcpFailPortsSummary = "none"
+        currentTcpFailSizesSummary = "none"
         _telemetry.update {
             SpeedDebugTelemetry(
                 activePhyLabel = currentPhyLabel,

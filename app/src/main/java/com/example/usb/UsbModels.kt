@@ -101,6 +101,24 @@ data class UsbDeviceSummary(
         DongleChipCatalog.lookupBuiltInChip(vendorId, productId) == null
 }
 
+/**
+ * Cleans USB product/manufacturer descriptors from broken devices (e.g. 148F:2878 returning
+ * garbled UTF-16LE glyphs such as Cyrillic 'Љ' U+0409 or replacement chars).
+ */
+fun sanitizeUsbDescriptorText(raw: String?): String? {
+    if (raw.isNullOrBlank()) return null
+    val trimmed = raw.trim()
+    if (trimmed.any { it == '\uFFFD' || it.code > 0x00FF }) {
+        return null
+    }
+    val asciiOnly = buildString(trimmed.length) {
+        for (ch in trimmed) {
+            if (ch.code in 0x20..0x7E) append(ch)
+        }
+    }.replace(Regex("\\s+"), " ").trim()
+    return asciiOnly.takeIf { it.length >= 2 }
+}
+
 data class SwitchMessagePreset(
     val id: String,
     val name: String,
@@ -1023,8 +1041,20 @@ data class StartupInitState(
     val hasError: Boolean = false,
 )
 
+data class BringupOverlayState(
+    val visible: Boolean = false,
+    val title: String = "Initializing USB Adapter",
+    val steps: List<StartupInitStep> = emptyList(),
+    val completed: Boolean = false,
+    val hasError: Boolean = false,
+    val errorMessage: String? = null,
+    val errorReport: FailureDiagnosticsReport? = null,
+    val canRetry: Boolean = false,
+)
+
 data class UsbSwitcherUiState(
     val startupInitState: StartupInitState = StartupInitState(),
+    val bringupOverlay: BringupOverlayState = BringupOverlayState(),
     val isUsbHostSupported: Boolean = true,
     val connectedDevices: List<UsbDeviceSummary> = emptyList(),
     val targetMassStorageDevice: UsbDeviceSummary? = null,

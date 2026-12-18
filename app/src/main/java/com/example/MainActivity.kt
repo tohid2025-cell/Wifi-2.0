@@ -109,6 +109,9 @@ class MainActivity : ComponentActivity() {
                     onToggleAppBlocked = viewModel::toggleAppBlocked,
                     onUnblockAllApps = viewModel::unblockAllApps,
                     onRefreshAppsTraffic = viewModel::refreshAppsTraffic,
+                    onDismissUpdateNotice = viewModel::dismissUpdateNotice,
+                    onRetryBringupOverlay = viewModel::retryBringupOverlay,
+                    onDismissBringupOverlay = viewModel::dismissBringupOverlay,
                 )
             }
         }

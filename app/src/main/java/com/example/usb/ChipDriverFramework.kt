@@ -173,6 +173,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
     const val VID_PID = "0BDA:F179"
     private const val RTL_USB_VENQT_READ = 0xC0 // DIR_IN | VENDOR | DEVICE
     private const val RTL_USB_REQ_REGISTER = 0x05
+    private const val REG_EFUSE_CTRL = 0x0030
     private const val REG_SYS_CFG = 0x00F0
     private const val REG_CR = 0x0100
     private const val REG_MACID = 0x0610
@@ -254,6 +255,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
                         failingItem = "USB Driver Stage-1 ($vidPid)",
                         errorText = errMsg,
                         recentLogs = recentLogs,
+                        domain = DiagnosticDomain.USB_STAGE1,
                     ),
                 ),
             )
@@ -269,6 +271,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
                         failingItem = "USB Driver Stage-1 ($vidPid)",
                         errorText = errMsg,
                         recentLogs = recentLogs,
+                        domain = DiagnosticDomain.USB_STAGE1,
                     ),
                 ),
             )
@@ -289,6 +292,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
                                 failingItem = "USB Driver Stage-1 ($vidPid)",
                                 errorText = errMsg,
                                 recentLogs = recentLogs,
+                                domain = DiagnosticDomain.USB_STAGE1,
                             ),
                         ),
                     )
@@ -339,6 +343,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
                         failingItem = "USB Driver Stage-1 ($vidPid)",
                         errorText = errMsg,
                         recentLogs = recentLogs,
+                        domain = DiagnosticDomain.USB_STAGE1,
                     ),
                 ),
             )
@@ -346,6 +351,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
         val sysCfgVal = parseLe32(sysCfgBytes)
         val chipRev = (sysCfgVal ushr 12) and 0x0F
         val crVal = readVendorBytes(REG_CR, 4).getOrNull()?.let { parseLe32(it) }
+        val efuseCtrlVal = readVendorBytes(REG_EFUSE_CTRL, 4).getOrNull()?.let { parseLe32(it) }
         val macBytes = readVendorBytes(REG_MACID, 6).getOrNull()
         val macText = macBytes
             ?.takeIf { bytes -> bytes.any { it != 0.toByte() } }
@@ -355,6 +361,9 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
             append("REG_SYS_CFG(0x00F0)=0x%08X (rev=%d)".format(Locale.US, sysCfgVal, chipRev))
             if (crVal != null) {
                 append(" · REG_CR(0x0100)=0x%08X".format(Locale.US, crVal))
+            }
+            if (efuseCtrlVal != null) {
+                append(" · REG_EFUSE_CTRL(0x0030)=0x%08X".format(Locale.US, efuseCtrlVal))
             }
         }
 

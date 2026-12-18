@@ -94,6 +94,7 @@ class ChipDriverFrameworkTest {
 
         val probeSuccess = Rtl8188ftvStubDriver.probeStage1WithTransport(summary) { regAddr, _ ->
             when (regAddr) {
+                0x0030 -> Result.success(byteArrayOf(0xDD.toByte(), 0xCC.toByte(), 0xBB.toByte(), 0xAA.toByte()))
                 0x00F0 -> Result.success(byteArrayOf(0x12, 0x34, 0x56, 0x78))
                 0x0100 -> Result.success(byteArrayOf(0xFF.toByte(), 0x00, 0x00, 0x00))
                 0x0610 -> Result.success(
@@ -107,13 +108,17 @@ class ChipDriverFrameworkTest {
         assertTrue(info.endpointsMatched)
         assertEquals("00:E0:4C:11:22:33", info.macAddress)
         assertTrue(info.registerSummary.contains("0x78563412"))
+        assertTrue(info.registerSummary.contains("REG_EFUSE_CTRL(0x0030)=0xAABBCCDD"))
         assertTrue(info.stage1LimitationNote.contains("Stage-1"))
 
         val probeFail = Rtl8188ftvStubDriver.probeStage1WithTransport(summary) { regAddr, _ ->
             Result.failure(IllegalStateException("controlTransfer timeout reg=$regAddr"))
         }
         assertTrue(probeFail is ChipStage1Result.Failure)
-        assertTrue((probeFail as ChipStage1Result.Failure).failureReport.rankedCauses.isNotEmpty())
+        val failReport = (probeFail as ChipStage1Result.Failure).failureReport
+        assertTrue(failReport.rankedCauses.isNotEmpty())
+        assertFalse(failReport.rankedCauses.any { it.id == "apk_install_permission" })
+        assertFalse(failReport.registerCounterSummary.contains("rate_ctl="))
     }
 
     @Test

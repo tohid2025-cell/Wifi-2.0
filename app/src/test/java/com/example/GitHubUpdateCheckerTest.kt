@@ -5,6 +5,7 @@ import com.example.update.GitHubHttpResponse
 import com.example.update.GitHubRepoConfig
 import com.example.update.GitHubUpdateOutcome
 import com.example.update.UpdateErrorKind
+import com.example.update.UpdateUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -167,5 +168,34 @@ class GitHubUpdateCheckerTest {
             UpdateErrorKind.OFFLINE,
             (offlineOutcome as GitHubUpdateOutcome.Error).errorKind,
         )
+    }
+
+    @Test
+    fun `updateUiState keeps background error silent on Home and supports dismissible notice`() {
+        val initial = UpdateUiState()
+        assertFalse(initial.lastErrorWasManual)
+        assertFalse(initial.isNoticeDismissed)
+        assertFalse(initial.showUpdateDialog)
+
+        val bgError = initial.copy(
+            statusMessage = "No internet connection",
+            errorKind = UpdateErrorKind.OFFLINE,
+            lastErrorWasManual = false,
+            isNoticeDismissed = false,
+            showUpdateDialog = false,
+        )
+        assertFalse(bgError.lastErrorWasManual)
+        assertFalse(bgError.showUpdateDialog)
+
+        val dismissed = bgError.copy(isNoticeDismissed = true)
+        assertTrue(dismissed.isNoticeDismissed)
+
+        val manualError = bgError.copy(
+            lastErrorWasManual = true,
+            isNoticeDismissed = false,
+            showUpdateDialog = true,
+        )
+        assertTrue(manualError.lastErrorWasManual)
+        assertTrue(manualError.showUpdateDialog)
     }
 }

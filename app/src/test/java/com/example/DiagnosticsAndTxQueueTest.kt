@@ -4,6 +4,7 @@ import com.example.usb.DiagnosisSeverity
 import com.example.usb.DiagnosticsAnalyzer
 import com.example.usb.DiagnosticsDnsResult
 import com.example.usb.DiagnosticsPingLine
+import com.example.usb.DiagnosticsRunner
 import com.example.usb.DiagnosticsUiState
 import com.example.usb.Mt7601uMgmtFrames
 import com.example.usb.Mt7601uPassiveScanner
@@ -19,6 +20,12 @@ import com.example.usb.SpeedDebugController
 import com.example.usb.SpeedDebugTelemetry
 import com.example.usb.SpeedTestRunner
 import com.example.usb.VpnBridgeState
+import com.example.usb.WebHealthSiteResult
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -969,5 +976,73 @@ class DiagnosticsAndTxQueueTest {
         }
         assertEquals(0, dropped)
         assertEquals(512, urgentQueue.size())
+    }
+
+    @Test
+    fun webHealthProbeAndCopyReport_captureSiteStatusTcpBreakdownAndDefaultToggles() {
+        SpeedDebugController.resetSettingsToDefaults()
+        val defaults = SpeedDebugController.currentSettings()
+        assertTrue(defaults.blockDnsAaaaEnabled)
+        assertFalse(defaults.dropQuicUdp443)
+        assertFalse(defaults.txAggregationEnabled)
+        assertFalse(defaults.rxAggregationEnabled)
+        assertFalse(defaults.ampduAggregationEnabled)
+
+        val mockWebResults = runBlocking {
+            DiagnosticsRunner.probeWebHealthSites { url ->
+                val code = if (url.host.contains("youtube") && url.path.contains("results")) 500 else 204
+                object : HttpURLConnection(url) {
+                    override fun disconnect() {}
+                    override fun usingProxy(): Boolean = false
+                    override fun connect() {}
+                    override fun getResponseCode(): Int = code
+                    override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                    override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                }
+            }
+        }
+        assertEquals(4, mockWebResults.size)
+        assertEquals(PingTargetStatus.PASS, mockWebResults.first { it.label == "Google" }.status)
+        assertEquals(PingTargetStatus.FAIL, mockWebResults.first { it.label == "YouTube Search" }.status)
+
+        val diag = DiagnosticsUiState(
+            phase = "Completed",
+            routerPing = DiagnosticsPingLine("Router", "192.168.1.1", 5, 5, 0.0, 2.0, 3.0, 4.0, PingTargetStatus.PASS),
+            cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1", 5, 5, 0.0, 12.0, 15.0, 19.0, PingTargetStatus.PASS),
+            googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8", 5, 5, 0.0, 14.0, 16.0, 21.0, PingTargetStatus.PASS),
+            dnsResult = DiagnosticsDnsResult(PingTargetStatus.PASS, "resolved"),
+            webHealthResults = mockWebResults,
+        )
+        val telemetry = SpeedDebugTelemetry(
+            dnsAaaaBlockedCount = 19L,
+            dnsAaaaStrippedCount = 4L,
+            txQuicDropped = 3L,
+            tcpTxRstCount = 1L,
+            tcpRxRstCount = 2L,
+            tcpSynTimeoutCount = 1L,
+            tcpDataTimeoutCount = 1L,
+            tcpFailPortsSummary = "443x5",
+            tcpFailSizesSummary = "<=80Bx3, >1200Bx2",
+            activeRateMbps = 65,
+            activePhyLabel = "HT MCS7",
+        )
+        val session = Mt7601uSessionSnapshot(
+            state = SessionConnectionState.CONNECTED,
+            ssid = "Tawhid",
+            apRssiDbm = -52,
+            currentTxRateMbps = 65,
+            currentPhyMode = "HT MCS7",
+        )
+        val vpn = Mt7601uVpnSnapshot(state = VpnBridgeState.ACTIVE)
+        val issues = DiagnosticsAnalyzer.analyze(diag, session, vpn, telemetry)
+        assertTrue(issues.any { it.id == "web_health_partial" })
+
+        val report = DiagnosticsAnalyzer.formatCopyReport(diag, session, vpn, telemetry, issues, defaults)
+        assertTrue(report.contains("3b. Web Health (VPN HTTPS)"))
+        assertTrue(report.contains("Google: PASS"))
+        assertTrue(report.contains("YouTube Search: FAIL"))
+        assertTrue(report.contains("TCP breakdown: txRst=1 | rxRst=2 | synTO=1 | dataTO=1 | finTO=0 | ports=443x5"))
+        assertTrue(report.contains("DNS AAAA blk/strip=19/4"))
+        assertTrue(report.contains("QUIC(443) tx/rx=0/0 drop=3 (blkAAAA=true, drop443=false)"))
     }
 }

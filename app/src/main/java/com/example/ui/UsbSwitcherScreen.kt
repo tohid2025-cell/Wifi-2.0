@@ -139,6 +139,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.update.GitHubRepoConfig
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
+import com.example.usb.DiagnosticDomain
 import com.example.usb.FailureDiagnosticInput
 import com.example.usb.FailureDiagnosticsEngine
 import com.example.usb.FirmwareUiState
@@ -255,6 +256,9 @@ fun UsbSwitcherScreen(
     onToggleAppBlocked: (String, Int, Boolean) -> Unit,
     onUnblockAllApps: () -> Unit,
     onRefreshAppsTraffic: () -> Unit,
+    onDismissUpdateNotice: () -> Unit = {},
+    onRetryBringupOverlay: () -> Unit = {},
+    onDismissBringupOverlay: () -> Unit = {},
 ) {
     if (!state.startupInitState.completed) {
         StartupInitScreen(
@@ -729,6 +733,7 @@ fun UsbSwitcherScreen(
                                         onCheckUpdatesNow = onCheckUpdatesNow,
                                         onSetAutoUpdate = onSetAutoUpdate,
                                         onOpenUpdateDialog = { onOpenUpdateDialog(true) },
+                                        onDismissUpdateNotice = onDismissUpdateNotice,
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth(),
@@ -935,9 +940,16 @@ fun UsbSwitcherScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
-            }
+                BringupMatrixOverlay(
+                    overlayState = state.bringupOverlay,
+                    onRetry = onRetryBringupOverlay,
+                    onDismiss = onDismissBringupOverlay,
+                    onCopySummaryLogs = copySummaryWithToast,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -2719,17 +2731,34 @@ private fun GitHubUpdateDialog(
     onOpenReleasePage: () -> Unit,
     onCopySummaryLogs: () -> Unit,
 ) {
+    val showUpdateDiagnostics = updateState.errorKind != UpdateErrorKind.NONE &&
+        !updateState.statusMessage.isNullOrBlank() &&
+        (updateState.lastErrorWasManual ||
+            updateState.errorKind == UpdateErrorKind.INSTALLER_PERMISSION ||
+            updateState.errorKind == UpdateErrorKind.DOWNLOAD_FAILED)
     val updateErrorReport = remember(
+        showUpdateDiagnostics,
         updateState.errorKind,
         updateState.statusMessage,
         updateState.lastHttpStatusCode,
         updateState.rateLimitRemaining,
     ) {
-        if (updateState.errorKind != UpdateErrorKind.NONE && !updateState.statusMessage.isNullOrBlank()) {
+        if (showUpdateDiagnostics) {
+            val errDomain = when (updateState.errorKind) {
+                UpdateErrorKind.INSTALLER_PERMISSION,
+                UpdateErrorKind.DOWNLOAD_FAILED,
+                -> DiagnosticDomain.APK_INSTALL
+                else -> DiagnosticDomain.UPDATE_CHECK
+            }
             FailureDiagnosticsEngine.analyze(
                 FailureDiagnosticInput(
-                    failingItem = "GitHub Releases Update",
-                    errorText = updateState.statusMessage,
+                    failingItem = if (errDomain == DiagnosticDomain.APK_INSTALL) {
+                        "APK Update Install"
+                    } else {
+                        "GitHub Releases Update"
+                    },
+                    errorText = updateState.statusMessage!!,
+                    domain = errDomain,
                     httpStatusCode = updateState.lastHttpStatusCode,
                     rateLimitRemaining = updateState.rateLimitRemaining,
                 ),

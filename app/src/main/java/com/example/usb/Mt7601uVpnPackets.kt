@@ -26,6 +26,8 @@ object Mt7601uVpnPackets {
     const val META_DROP_NON_IPV4 = -1
     const val META_DROP_BAD_LEN = -2
 
+    fun effectiveTcpMssForMtu(mtu: Int): Int = (mtu - 80).coerceIn(536, 1460)
+
     class PacketBufferPool(
         capacity: Int = 128,
         private val bufferSize: Int = 2048,
@@ -515,6 +517,426 @@ object Mt7601uVpnPackets {
         icmp[22] = ((icmpSum ushr 8) and 0xFF).toByte()
         icmp[23] = (icmpSum and 0xFF).toByte()
         return icmp
+    }
+
+    /**
+     * Synthesizes an ICMP Type 3 Code 3 (Port Unreachable) packet directed back to the local socket
+     * when optional QUIC (UDP port 443) fallback is enabled, so browsers fall back to TCP HTTPS immediately.
+     */
+    fun buildIcmpPortUnreachablePacket(
+        originalIpv4Packet: ByteArray,
+        offset: Int = 0,
+        len: Int = originalIpv4Packet.size - offset,
+    ): ByteArray? {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > originalIpv4Packet.size) return null
+        if (((originalIpv4Packet[offset].toInt() ushr 4) and 0x0F) != 4) return null
+        val origIhl = (originalIpv4Packet[offset].toInt() and 0x0F) * 4
+        if (origIhl < MIN_IPV4_HDR_LEN || origIhl > len) return null
+        val flagsFrag = ((originalIpv4Packet[offset + 6].toInt() and 0xFF) shl 8) or (originalIpv4Packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x1FFF) != 0) return null
+        val dst0 = originalIpv4Packet[offset + 16].toInt() and 0xFF
+        val dstAll = ipv4ToKey(
+            byteArrayOf(
+                originalIpv4Packet[offset + 16],
+                originalIpv4Packet[offset + 17],
+                originalIpv4Packet[offset + 18],
+                originalIpv4Packet[offset + 19],
+            ),
+        )
+        if (dstAll == 0 || dstAll == -1 || (dst0 and 0xF0) == 0xE0) return null
+        val origProto = originalIpv4Packet[offset + 9].toInt() and 0xFF
+        if (origProto == 1 && len >= origIhl + 1) {
+            val icmpType = originalIpv4Packet[offset + origIhl].toInt() and 0xFF
+            if (icmpType == 3 || icmpType == 4 || icmpType == 5 || icmpType == 11 || icmpType == 12) return null
+        }
+
+        val quotedLen = minOf(len, origIhl + 8)
+        val totalLen = 20 + 8 + quotedLen
+        val icmp = ByteArray(totalLen)
+        icmp[0] = 0x45
+        icmp[1] = 0x00
+        icmp[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        icmp[3] = (totalLen and 0xFF).toByte()
+        icmp[4] = 0x00
+        icmp[5] = 0x01
+        icmp[6] = 0x00
+        icmp[7] = 0x00
+        icmp[8] = 64
+        icmp[9] = 1 // ICMP
+        System.arraycopy(originalIpv4Packet, offset + 16, icmp, 12, 4)
+        System.arraycopy(originalIpv4Packet, offset + 12, icmp, 16, 4)
+        val ipSum = computeInternetChecksum(icmp, 0, 20)
+        icmp[10] = ((ipSum ushr 8) and 0xFF).toByte()
+        icmp[11] = (ipSum and 0xFF).toByte()
+
+        icmp[20] = 3 // Destination Unreachable
+        icmp[21] = 3 // Port Unreachable
+        System.arraycopy(originalIpv4Packet, offset, icmp, 28, quotedLen)
+        val icmpSum = computeInternetChecksum(icmp, 20, 8 + quotedLen)
+        icmp[22] = ((icmpSum ushr 8) and 0xFF).toByte()
+        icmp[23] = (icmpSum and 0xFF).toByte()
+        return icmp
+    }
+
+    fun isQuicUdp443Ipv4(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): Boolean {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN + 8 || offset + len > packet.size) return false
+        if (((packet[offset].toInt() ushr 4) and 0x0F) != 4) return false
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || len < ihl + 8) return false
+        if ((packet[offset + 9].toInt() and 0xFF) != 17) return false
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x1FFF) != 0) return false
+        val udpOff = offset + ihl
+        val dstPort = ((packet[udpOff + 2].toInt() and 0xFF) shl 8) or (packet[udpOff + 3].toInt() and 0xFF)
+        return dstPort == 443
+    }
+
+    private fun skipDnsName(pkt: ByteArray, start: Int, end: Int): Int {
+        var pos = start
+        var steps = 0
+        while (pos < end && steps < 128) {
+            steps++
+            val labelLen = pkt[pos].toInt() and 0xFF
+            when {
+                labelLen == 0 -> return pos + 1
+                (labelLen and 0xC0) == 0xC0 -> return if (pos + 2 <= end) pos + 2 else -1
+                (labelLen and 0xC0) != 0 -> return -1
+                else -> {
+                    val next = pos + 1 + labelLen
+                    if (next > end) return -1
+                    pos = next
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun expandDnsNameToWire(
+        pkt: ByteArray,
+        dnsStart: Int,
+        dnsEnd: Int,
+        startPos: Int,
+    ): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(64)
+        var pos = startPos
+        var hops = 0
+        var totalLabels = 0
+        while (pos in dnsStart until dnsEnd && hops < 16 && totalLabels < 128) {
+            val b = pkt[pos].toInt() and 0xFF
+            if (b == 0) {
+                out.write(0)
+                return out.toByteArray()
+            }
+            if ((b and 0xC0) == 0xC0) {
+                if (pos + 1 >= dnsEnd) return null
+                val ptrOff = ((b and 0x3F) shl 8) or (pkt[pos + 1].toInt() and 0xFF)
+                val target = dnsStart + ptrOff
+                if (target !in dnsStart until dnsEnd || target == pos) return null
+                pos = target
+                hops++
+            } else if ((b and 0xC0) == 0) {
+                val endLabel = pos + 1 + b
+                if (endLabel > dnsEnd || out.size() + 1 + b > 255) return null
+                out.write(pkt, pos, 1 + b)
+                pos = endLabel
+                totalLabels++
+            } else {
+                return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns true when [packet] is an IPv4 UDP port-53 DNS query whose first Question asks for QTYPE=AAAA (28).
+     */
+    fun isDnsAaaaQueryIpv4(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): Boolean {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN + 8 + 12 || offset + len > packet.size) return false
+        if (((packet[offset].toInt() ushr 4) and 0x0F) != 4) return false
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || len < ihl + 8 + 12) return false
+        val ipTotalLen = (((packet[offset + 2].toInt() and 0xFF) shl 8) or (packet[offset + 3].toInt() and 0xFF)).coerceAtMost(len)
+        if (ipTotalLen < ihl + 8 + 12) return false
+        if ((packet[offset + 9].toInt() and 0xFF) != 17) return false
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x1FFF) != 0) return false
+
+        val udpOff = offset + ihl
+        val dstPort = ((packet[udpOff + 2].toInt() and 0xFF) shl 8) or (packet[udpOff + 3].toInt() and 0xFF)
+        if (dstPort != 53) return false
+
+        val udpLen = ((packet[udpOff + 4].toInt() and 0xFF) shl 8) or (packet[udpOff + 5].toInt() and 0xFF)
+        val ipEnd = offset + ipTotalLen
+        val dnsOff = udpOff + 8
+        val dnsEnd = if (udpLen >= 20) minOf(ipEnd, udpOff + udpLen) else ipEnd
+        if (dnsEnd - dnsOff < 12) return false
+
+        val flags = ((packet[dnsOff + 2].toInt() and 0xFF) shl 8) or (packet[dnsOff + 3].toInt() and 0xFF)
+        if ((flags and 0x8000) != 0) return false // must be query (QR=0)
+        val qdCount = ((packet[dnsOff + 4].toInt() and 0xFF) shl 8) or (packet[dnsOff + 5].toInt() and 0xFF)
+        if (qdCount < 1) return false
+
+        val qnameEnd = skipDnsName(packet, dnsOff + 12, dnsEnd)
+        if (qnameEnd < 0 || qnameEnd + 4 > dnsEnd) return false
+        val qType = ((packet[qnameEnd].toInt() and 0xFF) shl 8) or (packet[qnameEnd + 1].toInt() and 0xFF)
+        return qType == 28
+    }
+
+    /**
+     * Synthesizes an immediate empty IPv4/UDP DNS NOERROR (RCODE=0, ANCOUNT=0) reply for a DNS AAAA query
+     * so Android resolves the IPv4 A record cleanly without stalling on IPv6 DNS or NXDOMAIN fallbacks.
+     */
+    fun buildEmptyDnsNoErrorReplyIpv4(
+        queryPacket: ByteArray,
+        offset: Int = 0,
+        len: Int = queryPacket.size - offset,
+    ): ByteArray? {
+        if (!isDnsAaaaQueryIpv4(queryPacket, offset, len)) return null
+        val ihl = (queryPacket[offset].toInt() and 0x0F) * 4
+        val ipTotalLen = (((queryPacket[offset + 2].toInt() and 0xFF) shl 8) or (queryPacket[offset + 3].toInt() and 0xFF)).coerceAtMost(len)
+        val udpOff = offset + ihl
+        val udpLen = ((queryPacket[udpOff + 4].toInt() and 0xFF) shl 8) or (queryPacket[udpOff + 5].toInt() and 0xFF)
+        val dnsOff = udpOff + 8
+        val dnsEnd = if (udpLen >= 20) minOf(offset + ipTotalLen, udpOff + udpLen) else offset + ipTotalLen
+        val qnameEnd = skipDnsName(queryPacket, dnsOff + 12, dnsEnd)
+        if (qnameEnd < 0 || qnameEnd + 4 > dnsEnd) return null
+        val questionBytesLen = (qnameEnd + 4) - (dnsOff + 12)
+
+        val outDnsLen = 12 + questionBytesLen
+        val outUdpLen = 8 + outDnsLen
+        val outTotalLen = 20 + outUdpLen
+        val reply = ByteArray(outTotalLen)
+
+        // IPv4 header (swapped src/dst)
+        reply[0] = 0x45
+        reply[2] = ((outTotalLen ushr 8) and 0xFF).toByte()
+        reply[3] = (outTotalLen and 0xFF).toByte()
+        reply[4] = queryPacket[offset + 4]
+        reply[5] = queryPacket[offset + 5]
+        reply[8] = 64
+        reply[9] = 17
+        System.arraycopy(queryPacket, offset + 16, reply, 12, 4)
+        System.arraycopy(queryPacket, offset + 12, reply, 16, 4)
+        val ipSum = computeInternetChecksum(reply, 0, 20)
+        reply[10] = ((ipSum ushr 8) and 0xFF).toByte()
+        reply[11] = (ipSum and 0xFF).toByte()
+
+        // UDP header (swapped ports)
+        reply[20] = queryPacket[udpOff + 2]
+        reply[21] = queryPacket[udpOff + 3]
+        reply[22] = queryPacket[udpOff]
+        reply[23] = queryPacket[udpOff + 1]
+        reply[24] = ((outUdpLen ushr 8) and 0xFF).toByte()
+        reply[25] = (outUdpLen and 0xFF).toByte()
+
+        // DNS header: same TxID, QR=1, preserve RD, RA=1, RCODE=0, QDCOUNT=1, others=0
+        val outDnsOff = 28
+        reply[outDnsOff] = queryPacket[dnsOff]
+        reply[outDnsOff + 1] = queryPacket[dnsOff + 1]
+        val rdBit = (queryPacket[dnsOff + 2].toInt() and 0x01)
+        reply[outDnsOff + 2] = (0x80 or rdBit).toByte()
+        reply[outDnsOff + 3] = 0x80.toByte() // RA=1, RCODE=0
+        reply[outDnsOff + 4] = 0x00
+        reply[outDnsOff + 5] = 0x01 // QDCOUNT=1
+        System.arraycopy(queryPacket, dnsOff + 12, reply, outDnsOff + 12, questionBytesLen)
+
+        val udpCsum = computeIpv4UdpChecksum(reply, ipOff = 0, udpOff = 20, udpLen = outUdpLen)
+        reply[26] = ((udpCsum ushr 8) and 0xFF).toByte()
+        reply[27] = (udpCsum and 0xFF).toByte()
+        return reply
+    }
+
+    /**
+     * Strips AAAA (TYPE=28) resource records from the Answer section of an IPv4/UDP DNS response packet,
+     * expanding compressed owner/target names cleanly and recomputing IPv4 + UDP checksums.
+     * Returns null when the packet is not a DNS response with AAAA answer RRs.
+     */
+    fun stripDnsAaaaAnswersInIpv4(
+        packet: ByteArray,
+        offset: Int = 0,
+        len: Int = packet.size - offset,
+    ): ByteArray? {
+        if (offset < 0 || len < MIN_IPV4_HDR_LEN + 8 + 12 || offset + len > packet.size) return null
+        if (((packet[offset].toInt() ushr 4) and 0x0F) != 4) return null
+        val ihl = (packet[offset].toInt() and 0x0F) * 4
+        if (ihl < MIN_IPV4_HDR_LEN || len < ihl + 8 + 12) return null
+        val ipTotalLen = (((packet[offset + 2].toInt() and 0xFF) shl 8) or (packet[offset + 3].toInt() and 0xFF)).coerceAtMost(len)
+        if (ipTotalLen < ihl + 8 + 12) return null
+        if ((packet[offset + 9].toInt() and 0xFF) != 17) return null
+        val flagsFrag = ((packet[offset + 6].toInt() and 0xFF) shl 8) or (packet[offset + 7].toInt() and 0xFF)
+        if ((flagsFrag and 0x1FFF) != 0) return null
+
+        val udpOff = offset + ihl
+        val srcPort = ((packet[udpOff].toInt() and 0xFF) shl 8) or (packet[udpOff + 1].toInt() and 0xFF)
+        if (srcPort != 53) return null
+        val udpLen = ((packet[udpOff + 4].toInt() and 0xFF) shl 8) or (packet[udpOff + 5].toInt() and 0xFF)
+        val ipEnd = offset + ipTotalLen
+        val dnsOff = udpOff + 8
+        val dnsEnd = if (udpLen >= 20) minOf(ipEnd, udpOff + udpLen) else ipEnd
+        if (dnsEnd - dnsOff < 12) return null
+
+        val dnsFlags = ((packet[dnsOff + 2].toInt() and 0xFF) shl 8) or (packet[dnsOff + 3].toInt() and 0xFF)
+        if ((dnsFlags and 0x8000) == 0) return null // must be response
+        val qdCount = ((packet[dnsOff + 4].toInt() and 0xFF) shl 8) or (packet[dnsOff + 5].toInt() and 0xFF)
+        val anCount = ((packet[dnsOff + 6].toInt() and 0xFF) shl 8) or (packet[dnsOff + 7].toInt() and 0xFF)
+        val nsCount = ((packet[dnsOff + 8].toInt() and 0xFF) shl 8) or (packet[dnsOff + 9].toInt() and 0xFF)
+        val arCount = ((packet[dnsOff + 10].toInt() and 0xFF) shl 8) or (packet[dnsOff + 11].toInt() and 0xFF)
+        if (anCount <= 0) return null
+
+        var cursor = dnsOff + 12
+        for (q in 0 until qdCount) {
+            val qEnd = skipDnsName(packet, cursor, dnsEnd)
+            if (qEnd < 0 || qEnd + 4 > dnsEnd) return null
+            cursor = qEnd + 4
+        }
+        val questionsEnd = cursor
+
+        val keptRrs = java.io.ByteArrayOutputStream((dnsEnd - questionsEnd).coerceAtLeast(32))
+        var hasAaaaAnswer = false
+        var newAnCount = 0
+        var newNsCount = 0
+        var newArCount = 0
+
+        fun writeRewrittenRr(rrNameStart: Int, afterName: Int, type: Int, rdataLen: Int, keep: Boolean): Int {
+            val rdataStart = afterName + 10
+            val rrEnd = rdataStart + rdataLen
+            if (!keep) return rrEnd
+            val expandedOwner = expandDnsNameToWire(packet, dnsOff, dnsEnd, rrNameStart) ?: return -1
+            val expandedTarget = if ((type == 2 || type == 5 || type == 12) && rdataLen > 0) {
+                expandDnsNameToWire(packet, dnsOff, dnsEnd, rdataStart) ?: return -1
+            } else {
+                null
+            }
+            keptRrs.write(expandedOwner)
+            // TYPE (2), CLASS (2), TTL (4)
+            keptRrs.write(packet, afterName, 8)
+            if (expandedTarget != null) {
+                val len = expandedTarget.size
+                keptRrs.write((len ushr 8) and 0xFF)
+                keptRrs.write(len and 0xFF)
+                keptRrs.write(expandedTarget)
+            } else {
+                keptRrs.write(packet, afterName + 8, 2)
+                if (rdataLen > 0) {
+                    keptRrs.write(packet, rdataStart, rdataLen)
+                }
+            }
+            return rrEnd
+        }
+
+        val totalRrs = anCount + nsCount + arCount
+        for (idx in 0 until totalRrs) {
+            if (cursor >= dnsEnd) break
+            val rrNameStart = cursor
+            val afterName = skipDnsName(packet, rrNameStart, dnsEnd)
+            if (afterName < 0 || afterName + 10 > dnsEnd) {
+                return if (hasAaaaAnswer) null else null
+            }
+            val rrType = ((packet[afterName].toInt() and 0xFF) shl 8) or (packet[afterName + 1].toInt() and 0xFF)
+            val rdLen = ((packet[afterName + 8].toInt() and 0xFF) shl 8) or (packet[afterName + 9].toInt() and 0xFF)
+            if (afterName + 10 + rdLen > dnsEnd) return null
+
+            val isAnswerSection = idx < anCount
+            val isAuthoritySection = idx in anCount until (anCount + nsCount)
+            val isAaaa = rrType == 28 && isAnswerSection
+            if (isAaaa) hasAaaaAnswer = true
+
+            val nextCursor = writeRewrittenRr(
+                rrNameStart = rrNameStart,
+                afterName = afterName,
+                type = rrType,
+                rdataLen = rdLen,
+                keep = !isAaaa,
+            )
+            if (nextCursor < 0) return null
+            if (!isAaaa) {
+                when {
+                    isAnswerSection -> newAnCount++
+                    isAuthoritySection -> newNsCount++
+                    else -> newArCount++
+                }
+            }
+            cursor = nextCursor
+        }
+
+        if (!hasAaaaAnswer) return null
+
+        val keptTail = keptRrs.toByteArray()
+        val questionBytesLen = questionsEnd - (dnsOff + 12)
+        val outDnsLen = 12 + questionBytesLen + keptTail.size
+        val outUdpLen = 8 + outDnsLen
+        val outTotalLen = ihl + outUdpLen
+        val out = ByteArray(outTotalLen)
+
+        System.arraycopy(packet, offset, out, 0, ihl)
+        out[2] = ((outTotalLen ushr 8) and 0xFF).toByte()
+        out[3] = (outTotalLen and 0xFF).toByte()
+        out[10] = 0
+        out[11] = 0
+        val ipSum = computeInternetChecksum(out, 0, ihl)
+        out[10] = ((ipSum ushr 8) and 0xFF).toByte()
+        out[11] = (ipSum and 0xFF).toByte()
+
+        val outUdpOff = ihl
+        System.arraycopy(packet, udpOff, out, outUdpOff, 4)
+        out[outUdpOff + 4] = ((outUdpLen ushr 8) and 0xFF).toByte()
+        out[outUdpOff + 5] = (outUdpLen and 0xFF).toByte()
+        out[outUdpOff + 6] = 0
+        out[outUdpOff + 7] = 0
+
+        val outDnsOff = outUdpOff + 8
+        System.arraycopy(packet, dnsOff, out, outDnsOff, 12 + questionBytesLen)
+        out[outDnsOff + 6] = ((newAnCount ushr 8) and 0xFF).toByte()
+        out[outDnsOff + 7] = (newAnCount and 0xFF).toByte()
+        out[outDnsOff + 8] = ((newNsCount ushr 8) and 0xFF).toByte()
+        out[outDnsOff + 9] = (newNsCount and 0xFF).toByte()
+        out[outDnsOff + 10] = ((newArCount ushr 8) and 0xFF).toByte()
+        out[outDnsOff + 11] = (newArCount and 0xFF).toByte()
+        if (keptTail.isNotEmpty()) {
+            System.arraycopy(keptTail, 0, out, outDnsOff + 12 + questionBytesLen, keptTail.size)
+        }
+
+        val udpCsum = computeIpv4UdpChecksum(out, ipOff = 0, udpOff = outUdpOff, udpLen = outUdpLen)
+        out[outUdpOff + 6] = ((udpCsum ushr 8) and 0xFF).toByte()
+        out[outUdpOff + 7] = (udpCsum and 0xFF).toByte()
+        return out
+    }
+
+    fun computeIpv4UdpChecksum(pkt: ByteArray, ipOff: Int, udpOff: Int, udpLen: Int): Int {
+        var sum = 0
+        for (i in 0 until 4 step 2) {
+            sum += ((pkt[ipOff + 12 + i].toInt() and 0xFF) shl 8) or (pkt[ipOff + 13 + i].toInt() and 0xFF)
+            sum += ((pkt[ipOff + 16 + i].toInt() and 0xFF) shl 8) or (pkt[ipOff + 17 + i].toInt() and 0xFF)
+        }
+        sum += 17 // UDP proto
+        sum += udpLen
+        pkt[udpOff + 6] = 0
+        pkt[udpOff + 7] = 0
+        var p = udpOff
+        val end = udpOff + udpLen
+        while (p + 1 < end) {
+            sum += ((pkt[p].toInt() and 0xFF) shl 8) or (pkt[p + 1].toInt() and 0xFF)
+            if ((sum and 0xFFFF0000.toInt()) != 0) {
+                sum = (sum and 0xFFFF) + (sum ushr 16)
+            }
+            p += 2
+        }
+        if (p < end) {
+            sum += (pkt[p].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        val csum = sum.inv() and 0xFFFF
+        return if (csum == 0) 0xFFFF else csum
     }
 
     private fun rfc1624UpdateChecksum16(oldChecksum: Int, oldWord: Int, newWord: Int): Int {
@@ -1143,26 +1565,75 @@ object Mt7601uVpnPackets {
 
     /**
      * Thread-safe, privacy-preserving per-connection failure tracker.
-     * Only stores hashed 32-bit flow keys and numeric fail counters — NEVER stores or logs IPs or domains.
+     * Only stores hashed 32-bit flow keys, service/remote port numbers, packet byte sizes, and numeric fail counters
+     * — NEVER stores or logs raw IPs or domains.
      */
     class ConnectionFailureTracker(
         private val dnsTimeoutMs: Long = 3_500L,
         private val synTimeoutMs: Long = 4_000L,
         private val maxTracked: Int = 64,
+        private val dataTimeoutMs: Long = 15_000L,
+        private val finTimeoutMs: Long = 5_000L,
     ) {
         data class Delta(
             val dnsFail: Long = 0L,
             val tcpResetOrTimeout: Long = 0L,
+            val txRstCount: Long = 0L,
+            val rxRstCount: Long = 0L,
+            val synTimeoutCount: Long = 0L,
+            val dataTimeoutCount: Long = 0L,
+            val finTimeoutCount: Long = 0L,
+            val portSummary: String? = null,
+            val sizeSummary: String? = null,
         )
 
-        private data class PendingSyn(
-            val sentAtMs: Long,
-            var synCount: Int,
+        private enum class TcpFlowPhase {
+            SYN_SENT,
+            ESTABLISHED,
+            FIN_WAIT,
+        }
+
+        private data class TrackedTcpFlow(
+            var phase: TcpFlowPhase,
+            var remotePort: Int,
+            var lastPacketSize: Int,
+            var lastActivityMs: Long,
             var timeoutCounted: Boolean = false,
         )
 
         private val pendingDns = LinkedHashMap<Long, Long>(maxTracked, 0.75f, true)
-        private val pendingSyns = LinkedHashMap<Long, PendingSyn>(maxTracked, 0.75f, true)
+        private val trackedFlows = LinkedHashMap<Long, TrackedTcpFlow>(maxTracked, 0.75f, true)
+        private val failPortCounts = LinkedHashMap<Int, Int>(16)
+        private val failSizeBucketCounts = LinkedHashMap<String, Int>(8)
+
+        private fun recordFailMeta(remotePort: Int, packetSize: Int) {
+            if (remotePort > 0) {
+                failPortCounts[remotePort] = (failPortCounts[remotePort] ?: 0) + 1
+            }
+            val bucket = when {
+                packetSize <= 80 -> "<=80B"
+                packetSize <= 512 -> "81-512B"
+                packetSize <= 1200 -> "513-1200B"
+                else -> ">1200B"
+            }
+            failSizeBucketCounts[bucket] = (failSizeBucketCounts[bucket] ?: 0) + 1
+        }
+
+        private fun formatPortSummary(): String? {
+            if (failPortCounts.isEmpty()) return null
+            return failPortCounts.entries
+                .sortedByDescending { it.value }
+                .take(4)
+                .joinToString(", ") { "${it.key}x${it.value}" }
+        }
+
+        private fun formatSizeSummary(): String? {
+            if (failSizeBucketCounts.isEmpty()) return null
+            return failSizeBucketCounts.entries
+                .sortedByDescending { it.value }
+                .take(4)
+                .joinToString(", ") { "${it.key}x${it.value}" }
+        }
 
         @Synchronized
         fun onTxIpv4(packet: ByteArray, offset: Int = 0, len: Int = packet.size - offset, nowMs: Long = System.currentTimeMillis()): Delta {
@@ -1205,31 +1676,58 @@ object Mt7601uVpnPackets {
                 val tcpFlags = packet[tcpOff + 13].toInt() and 0xFF
                 val synKey = (((ipPairHash xor (dstPort shl 16) xor srcPort).toLong()) shl 16) or (srcPort and 0xFFFF).toLong()
 
-                var rstCount = 0L
+                var txRst = 0L
                 var dnsFail = 0L
                 if ((tcpFlags and 0x04) != 0) { // RST sent
-                    pendingSyns.remove(synKey)
-                    rstCount++
+                    trackedFlows.remove(synKey)
+                    txRst++
+                    recordFailMeta(dstPort, len)
                     if (dstPort == 853 || srcPort == 853 || dstPort == 53 || srcPort == 53) dnsFail++
                 } else if ((tcpFlags and 0x02) != 0 && (tcpFlags and 0x10) == 0) { // pure SYN
-                    val existing = pendingSyns[synKey]
+                    val existing = trackedFlows[synKey]
                     if (existing == null) {
-                        while (pendingSyns.size >= maxTracked) {
-                            val first = pendingSyns.entries.iterator().next().key
-                            pendingSyns.remove(first)
+                        while (trackedFlows.size >= maxTracked) {
+                            val first = trackedFlows.entries.iterator().next().key
+                            trackedFlows.remove(first)
                         }
-                        pendingSyns[synKey] = PendingSyn(sentAtMs = nowMs, synCount = 1)
+                        trackedFlows[synKey] = TrackedTcpFlow(
+                            phase = TcpFlowPhase.SYN_SENT,
+                            remotePort = dstPort,
+                            lastPacketSize = len,
+                            lastActivityMs = nowMs,
+                        )
                     } else {
-                        existing.synCount++
+                        existing.lastPacketSize = len
+                    }
+                } else if ((tcpFlags and 0x01) != 0) { // FIN sent
+                    trackedFlows[synKey]?.let { flow ->
+                        flow.phase = TcpFlowPhase.FIN_WAIT
+                        flow.lastActivityMs = nowMs
+                        flow.lastPacketSize = len
+                    }
+                } else {
+                    trackedFlows[synKey]?.let { flow ->
+                        flow.lastActivityMs = nowMs
+                        flow.lastPacketSize = len
                     }
                 }
-                return Delta(dnsFail = dnsFail, tcpResetOrTimeout = rstCount)
+                return if (txRst > 0L || dnsFail > 0L) {
+                    Delta(
+                        dnsFail = dnsFail,
+                        tcpResetOrTimeout = txRst,
+                        txRstCount = txRst,
+                        portSummary = formatPortSummary(),
+                        sizeSummary = formatSizeSummary(),
+                    )
+                } else {
+                    Delta()
+                }
             }
             return Delta()
         }
 
         @Synchronized
-        fun onRxIpv4(packet: ByteArray, offset: Int = 0, len: Int = packet.size - offset): Delta {
+        fun onRxIpv4(packet: ByteArray, offset: Int = 0, len: Int = packet.size - offset, nowMs: Long = System.currentTimeMillis()): Delta {
             if (offset < 0 || len < MIN_IPV4_HDR_LEN || offset + len > packet.size) return Delta()
             if (((packet[offset].toInt() ushr 4) and 0x0F) != 4) return Delta()
             val ihl = (packet[offset].toInt() and 0x0F) * 4
@@ -1268,15 +1766,41 @@ object Mt7601uVpnPackets {
                 val tcpFlags = packet[tcpOff + 13].toInt() and 0xFF
                 val synKey = (((reverseIpPairHash xor (srcPort shl 16) xor dstPort).toLong()) shl 16) or (dstPort and 0xFFFF).toLong()
                 var dnsFail = 0L
-                var tcpReset = 0L
+                var rxRst = 0L
                 if ((tcpFlags and 0x04) != 0) { // RST received
-                    pendingSyns.remove(synKey)
-                    tcpReset++
+                    trackedFlows.remove(synKey)
+                    rxRst++
+                    recordFailMeta(srcPort, len)
                     if (srcPort == 853 || dstPort == 853 || srcPort == 53 || dstPort == 53) dnsFail++
                 } else if ((tcpFlags and 0x12) == 0x12) { // SYN+ACK
-                    pendingSyns.remove(synKey)
+                    trackedFlows[synKey]?.let { flow ->
+                        flow.phase = TcpFlowPhase.ESTABLISHED
+                        flow.lastActivityMs = nowMs
+                        flow.lastPacketSize = len
+                    }
+                } else if ((tcpFlags and 0x01) != 0) { // FIN received
+                    trackedFlows[synKey]?.let { flow ->
+                        flow.phase = TcpFlowPhase.FIN_WAIT
+                        flow.lastActivityMs = nowMs
+                        flow.lastPacketSize = len
+                    }
+                } else {
+                    trackedFlows[synKey]?.let { flow ->
+                        flow.lastActivityMs = nowMs
+                        flow.lastPacketSize = len
+                    }
                 }
-                return Delta(dnsFail = dnsFail, tcpResetOrTimeout = tcpReset)
+                return if (rxRst > 0L || dnsFail > 0L) {
+                    Delta(
+                        dnsFail = dnsFail,
+                        tcpResetOrTimeout = rxRst,
+                        rxRstCount = rxRst,
+                        portSummary = formatPortSummary(),
+                        sizeSummary = formatSizeSummary(),
+                    )
+                } else {
+                    Delta()
+                }
             }
             return Delta()
         }
@@ -1293,23 +1817,48 @@ object Mt7601uVpnPackets {
                 }
             }
             var synTimeouts = 0L
-            val synIt = pendingSyns.entries.iterator()
-            while (synIt.hasNext()) {
-                val e = synIt.next()
-                if (nowMs - e.value.sentAtMs >= synTimeoutMs) {
-                    if (!e.value.timeoutCounted) {
-                        synTimeouts++
+            var dataTimeouts = 0L
+            var finTimeouts = 0L
+            val flowIt = trackedFlows.entries.iterator()
+            while (flowIt.hasNext()) {
+                val e = flowIt.next()
+                val flow = e.value
+                val elapsed = nowMs - flow.lastActivityMs
+                val threshold = when (flow.phase) {
+                    TcpFlowPhase.SYN_SENT -> synTimeoutMs
+                    TcpFlowPhase.ESTABLISHED -> dataTimeoutMs
+                    TcpFlowPhase.FIN_WAIT -> finTimeoutMs
+                }
+                if (elapsed >= threshold) {
+                    if (!flow.timeoutCounted) {
+                        when (flow.phase) {
+                            TcpFlowPhase.SYN_SENT -> synTimeouts++
+                            TcpFlowPhase.ESTABLISHED -> dataTimeouts++
+                            TcpFlowPhase.FIN_WAIT -> finTimeouts++
+                        }
+                        recordFailMeta(flow.remotePort, flow.lastPacketSize)
                     }
-                    synIt.remove()
+                    flowIt.remove()
                 }
             }
-            return Delta(dnsFail = dnsTimeouts, tcpResetOrTimeout = synTimeouts)
+            val tcpTotal = synTimeouts + dataTimeouts + finTimeouts
+            return Delta(
+                dnsFail = dnsTimeouts,
+                tcpResetOrTimeout = tcpTotal,
+                synTimeoutCount = synTimeouts,
+                dataTimeoutCount = dataTimeouts,
+                finTimeoutCount = finTimeouts,
+                portSummary = if (tcpTotal > 0L) formatPortSummary() else null,
+                sizeSummary = if (tcpTotal > 0L) formatSizeSummary() else null,
+            )
         }
 
         @Synchronized
         fun clear() {
             pendingDns.clear()
-            pendingSyns.clear()
+            trackedFlows.clear()
+            failPortCounts.clear()
+            failSizeBucketCounts.clear()
         }
 
         private fun flowHash(buf: ByteArray, offA: Int, offB: Int): Int {

@@ -128,4 +128,7 @@
     <string name="title_app_updates">App Updates (GitHub Releases)</string>
     <string name="title_failure_diagnostics">Possible Causes &amp; Fixes</string>
     <string name="action_run_stage1_probe">Run Stage-1 Probe</string>
+    <string name="toggle_block_dns_aaaa">Block DNS AAAA (IPv6-free lookup)</string>
+    <string name="toggle_drop_quic_udp443">Force HTTPS TCP (drop QUIC UDP 443)</string>
+    <string name="title_web_health">3b. Web Health (VPN HTTPS)</string>
 </resources>

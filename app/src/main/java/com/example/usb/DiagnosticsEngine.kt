@@ -2,7 +2,9 @@ package com.example.usb
 
 import com.example.usb.SpeedTestRunner.measureHttpDownload
 import com.example.usb.SpeedTestRunner.measureHttpUpload
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -10,6 +12,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +73,15 @@ data class DiagnosisItem(
     val isBiggestBottleneck: Boolean = false,
 )
 
+data class WebHealthSiteResult(
+    val label: String,
+    val url: String,
+    val status: PingTargetStatus = PingTargetStatus.PENDING,
+    val httpCode: Int? = null,
+    val latencyMs: Double? = null,
+    val detail: String = "Waiting...",
+)
+
 data class DiagnosticsUiState(
     val running: Boolean = false,
     val phase: String = "Ready",
@@ -80,6 +94,7 @@ data class DiagnosticsUiState(
     val cloudflarePing: DiagnosticsPingLine = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1"),
     val googlePing: DiagnosticsPingLine = DiagnosticsPingLine("Google DNS", "8.8.8.8"),
     val dnsResult: DiagnosticsDnsResult = DiagnosticsDnsResult(),
+    val webHealthResults: List<WebHealthSiteResult> = emptyList(),
     val issues: List<DiagnosisItem> = emptyList(),
     val reportUpdatedAtMs: Long = 0L,
 )
@@ -258,6 +273,18 @@ object DiagnosticsAnalyzer {
             )
         }
 
+        val failedWebSites = diag.webHealthResults.filter { it.status == PingTargetStatus.FAIL && it.detail != "VPN inactive" }
+        if (failedWebSites.isNotEmpty() && anyInternetPingOk && diag.dnsResult.status == PingTargetStatus.PASS) {
+            val failedNames = failedWebSites.joinToString(", ") { "${it.label} (${it.detail})" }
+            detected += CandidateIssue(
+                priority = 8,
+                id = "web_health_partial",
+                headline = "Some HTTPS websites failed over the dongle VPN.",
+                explanation = "Ping and DNS succeeded, but HTTPS probes failed on: $failedNames.",
+                severity = DiagnosisSeverity.WARNING,
+            )
+        }
+
         if (detected.isEmpty()) {
             return listOf(
                 DiagnosisItem(
@@ -305,6 +332,13 @@ object DiagnosticsAnalyzer {
         sb.appendLine()
         sb.appendLine("3. DNS Lookup")
         sb.appendLine("${statusWord(diag.dnsResult.status)}: ${diag.dnsResult.detail}")
+        if (diag.webHealthResults.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("3b. Web Health (VPN HTTPS)")
+            diag.webHealthResults.forEach { site ->
+                sb.appendLine("${site.label}: ${statusWord(site.status)} | ${site.detail}")
+            }
+        }
         sb.appendLine()
         sb.appendLine("4. Link Info")
         val ssid = session.ssid?.takeIf { it.isNotBlank() } ?: "Not connected"
@@ -360,7 +394,10 @@ object DiagnosticsAnalyzer {
             "Connection failures: DNS fail=${telemetry.dnsFailCount} | TCP reset/timeout=${telemetry.tcpResetOrTimeoutCount} | IPv6 rejected=${telemetry.ipv6RejectedCount}",
         )
         sb.appendLine(
-            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX csum (hwFlag/falsePos/swDrop)=${telemetry.rxChecksumHwFlagged}/${telemetry.rxChecksumHwFalsePositives}/${telemetry.rxChecksumSwCorruptDrops} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
+            "TCP breakdown: txRst=${telemetry.tcpTxRstCount} | rxRst=${telemetry.tcpRxRstCount} | synTO=${telemetry.tcpSynTimeoutCount} | dataTO=${telemetry.tcpDataTimeoutCount} | finTO=${telemetry.tcpFinTimeoutCount} | ports=${telemetry.tcpFailPortsSummary} | sizes=${telemetry.tcpFailSizesSummary}",
+        )
+        sb.appendLine(
+            "Web/MTU & RX details: txAckOrDnsDrops=${telemetry.txAckOrDnsDrops} | DNS tx/rx=${telemetry.txDnsPackets}/${telemetry.rxDnsPackets} | DNS AAAA blk/strip=${telemetry.dnsAaaaBlockedCount}/${telemetry.dnsAaaaStrippedCount} | QUIC(443) tx/rx=${telemetry.txQuicUdp443}/${telemetry.rxQuicUdp443} drop=${telemetry.txQuicDropped} (blkAAAA=${settings.blockDnsAaaaEnabled}, drop443=${settings.dropQuicUdp443}) | MSS clamped tx/rx=${telemetry.txMssClamped}/${telemetry.rxMssClamped} (mss=${Mt7601uVpnPackets.effectiveTcpMssForMtu(settings.activeMtu)}) | IPv4 frags tx/rx=${telemetry.txIpv4Fragmented}/${telemetry.rxIpv4Fragments} | ICMP FragNeeded=${telemetry.txIcmpFragNeededSent} | TX IPv6 drops=$txIpv6Drop | RX csumErr=${telemetry.rxChecksumErrors} | RX csum (hwFlag/falsePos/swDrop)=${telemetry.rxChecksumHwFlagged}/${telemetry.rxChecksumHwFalsePositives}/${telemetry.rxChecksumSwCorruptDrops} | RX A-MSDU=${telemetry.rxAmsduDecoded}(${telemetry.rxAmsduSubframes} sub) | RX fragReasm=${telemetry.rxFragReassembled} fragDrops=${telemetry.rxFragDrops} dupDrops=${telemetry.rxDupDrops}",
         )
         if (telemetry.rxChecksumSamples.isNotEmpty()) {
             sb.appendLine("RX checksum samples:")
@@ -422,6 +459,13 @@ object DiagnosticsRunner {
     private const val PING_COUNT = 5
     private const val DEFAULT_DNS_DOMAIN = "example.com"
 
+    internal val WEB_HEALTH_TARGETS: List<Pair<String, String>> = listOf(
+        "Google" to "https://www.google.com/generate_204",
+        "YouTube" to "https://www.youtube.com/generate_204",
+        "YouTube Search" to "https://www.youtube.com/results?search_query=test",
+        "Cloudflare Trace" to "https://1.1.1.1/cdn-cgi/trace",
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(DiagnosticsUiState())
     val state: StateFlow<DiagnosticsUiState> = _state.asStateFlow()
@@ -447,6 +491,9 @@ object DiagnosticsRunner {
             cloudflarePing = DiagnosticsPingLine("Cloudflare DNS", "1.1.1.1"),
             googlePing = DiagnosticsPingLine("Google DNS", "8.8.8.8"),
             dnsResult = DiagnosticsDnsResult(),
+            webHealthResults = WEB_HEALTH_TARGETS.map { (label, url) ->
+                WebHealthSiteResult(label = label, url = url)
+            },
             reportUpdatedAtMs = System.currentTimeMillis(),
         )
         recomputeIssues()
@@ -490,6 +537,20 @@ object DiagnosticsRunner {
                 }
                 val dnsRes = runDnsCheck(DEFAULT_DNS_DOMAIN)
                 _state.update { it.copy(dnsResult = dnsRes) }
+                recomputeIssues()
+                if (!isActive) return@launch
+
+                // 2b. Live Web Health HTTPS check via dongle VPN Network
+                _state.update { cur ->
+                    cur.copy(
+                        phase = "Checking Web Health (Google, YouTube, Cloudflare)...",
+                        webHealthResults = cur.webHealthResults.map {
+                            it.copy(status = PingTargetStatus.RUNNING, detail = "Probing...")
+                        },
+                    )
+                }
+                val webResults = probeWebHealthSites()
+                _state.update { it.copy(webHealthResults = webResults) }
                 recomputeIssues()
                 if (!isActive) return@launch
 
@@ -752,5 +813,71 @@ object DiagnosticsRunner {
                 detail = e.message ?: e::class.java.simpleName,
             )
         }
+    }
+
+    internal suspend fun probeWebHealthSites(
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+    ): List<WebHealthSiteResult> = coroutineScope {
+        val vpnNetwork = if (connectionFactory == null) {
+            if (!SpeedTestRunner.isDongleVpnReady()) null else Mt7601uVpnController.currentVpnNetwork()
+        } else {
+            null
+        }
+        if (connectionFactory == null && vpnNetwork == null) {
+            return@coroutineScope WEB_HEALTH_TARGETS.map { (label, url) ->
+                WebHealthSiteResult(
+                    label = label,
+                    url = url,
+                    status = PingTargetStatus.FAIL,
+                    detail = "VPN inactive",
+                )
+            }
+        }
+        WEB_HEALTH_TARGETS.map { (label, urlStr) ->
+            async(Dispatchers.IO) {
+                val t0 = System.nanoTime()
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL(urlStr)
+                    conn = (connectionFactory?.invoke(url) ?: (vpnNetwork!!.openConnection(url) as HttpURLConnection)).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        useCaches = false
+                        instanceFollowRedirects = true
+                        setRequestProperty("Accept-Encoding", "identity")
+                    }
+                    val code = conn.responseCode
+                    runCatching {
+                        val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                        stream?.use { s ->
+                            val buf = ByteArray(1024)
+                            s.read(buf)
+                        }
+                    }
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+                    val ok = code in 200..399
+                    WebHealthSiteResult(
+                        label = label,
+                        url = urlStr,
+                        status = if (ok) PingTargetStatus.PASS else PingTargetStatus.FAIL,
+                        httpCode = code,
+                        latencyMs = elapsedMs,
+                        detail = "HTTP $code (${"%.0f".format(Locale.US, elapsedMs)} ms)",
+                    )
+                } catch (e: Exception) {
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+                    WebHealthSiteResult(
+                        label = label,
+                        url = urlStr,
+                        status = PingTargetStatus.FAIL,
+                        latencyMs = elapsedMs,
+                        detail = e.message?.take(64) ?: e::class.java.simpleName,
+                    )
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+        }.awaitAll()
     }
 }

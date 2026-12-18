@@ -8,6 +8,14 @@ enum class CauseLikelihood(val rankWeight: Int, val label: String) {
     LOW(1, "LOW"),
 }
 
+enum class DiagnosticDomain {
+    AUTO,
+    UPDATE_CHECK,
+    APK_INSTALL,
+    USB_STAGE1,
+    WIFI_STEP_OR_LINK,
+}
+
 data class DiagnosedCause(
     val id: String,
     val title: String,
@@ -20,6 +28,7 @@ data class DiagnosedCause(
 data class FailureDiagnosticInput(
     val failingItem: String,
     val errorText: String,
+    val domain: DiagnosticDomain = DiagnosticDomain.AUTO,
     val comReg0Hex: String? = null,
     val macSysCtrlHex: String? = null,
     val bbpR0Hex: String? = null,
@@ -63,12 +72,46 @@ data class FailureDiagnosticsReport(
 
 object FailureDiagnosticsEngine {
 
+    fun resolveDomain(input: FailureDiagnosticInput): DiagnosticDomain {
+        if (input.domain != DiagnosticDomain.AUTO) return input.domain
+        val itemLower = input.failingItem.lowercase(Locale.US)
+        val combinedLower = "$itemLower\n${input.errorText.lowercase(Locale.US)}"
+        return when {
+            itemLower.contains("apk") ||
+                combinedLower.contains("unknown app") ||
+                combinedLower.contains("install_packages") ||
+                combinedLower.contains("fileprovider") ||
+                (itemLower.contains("update") && combinedLower.contains("install")) -> DiagnosticDomain.APK_INSTALL
+            itemLower.contains("update") || itemLower.contains("github") -> DiagnosticDomain.UPDATE_CHECK
+            itemLower.contains("stage-1") || combinedLower.contains("0bda:f179") -> DiagnosticDomain.USB_STAGE1
+            else -> DiagnosticDomain.WIFI_STEP_OR_LINK
+        }
+    }
+
     fun analyze(input: FailureDiagnosticInput): FailureDiagnosticsReport {
+        val domain = resolveDomain(input)
+        val isWifiDomain = domain == DiagnosticDomain.WIFI_STEP_OR_LINK
+        val isUpdateDomain = domain == DiagnosticDomain.UPDATE_CHECK
+        val isApkDomain = domain == DiagnosticDomain.APK_INSTALL
+        val isStage1Domain = domain == DiagnosticDomain.USB_STAGE1
+
         val errorLower = input.errorText.lowercase(Locale.US)
         val itemLower = input.failingItem.lowercase(Locale.US)
         val combinedText = "$itemLower\n$errorLower"
 
-        val logStrings = input.recentLogs.takeLast(60).map { entry ->
+        // Never let historical Wi-Fi/RF logs pollute Update, APK Install, or Stage-1 diagnostics
+        val relevantLogs = when (domain) {
+            DiagnosticDomain.UPDATE_CHECK,
+            DiagnosticDomain.APK_INSTALL,
+            -> emptyList()
+            DiagnosticDomain.USB_STAGE1 -> input.recentLogs.takeLast(20).filter { entry ->
+                val t = "${entry.title} ${entry.detail.orEmpty()}".lowercase(Locale.US)
+                t.contains("stage-1") || t.contains("usb") || t.contains("0bda") || t.contains("permission") || t.contains("endpoint")
+            }
+            else -> input.recentLogs.takeLast(60)
+        }
+
+        val logStrings = relevantLogs.map { entry ->
             val detailPart = entry.detail?.replace('\n', ' ')?.take(140)
             if (detailPart.isNullOrBlank()) {
                 "[${entry.level.name}] ${entry.title}"
@@ -80,30 +123,41 @@ object FailureDiagnosticsEngine {
         val allTextLower = "$combinedText\n$logTextLower"
 
         val registerCounterParts = buildList {
-            input.comReg0Hex?.let { add("COM_REG0=$it") }
-            input.macSysCtrlHex?.let { add("MAC_SYS_CTRL=$it") }
-            input.bbpR0Hex?.let { add("BBP_R0=$it") }
-            input.rateCtlHex?.let { add("rate_ctl=$it") }
-            input.rssiDbm?.let { add("RSSI=${it}dBm") }
-            input.channel?.let { add("ch=$it") }
-            if (input.txRetries > 0L) add("txRetries=${input.txRetries}")
-            if (input.rxErrors > 0L) add("rxErrors=${input.rxErrors}")
-            if (input.txQueueDrops > 0L) add("txQueueDrops=${input.txQueueDrops}")
-            if (input.usbTxFailures > 0L) add("usbTxFail=${input.usbTxFailures}")
-            if (input.usbRxFailures > 0L) add("usbRxFail=${input.usbRxFailures}")
-            input.httpStatusCode?.let { add("HTTP=$it") }
-            input.rateLimitRemaining?.let { add("RateLimitRemaining=$it") }
+            if (isWifiDomain) {
+                input.comReg0Hex?.let { add("COM_REG0=$it") }
+                input.macSysCtrlHex?.let { add("MAC_SYS_CTRL=$it") }
+                input.bbpR0Hex?.let { add("BBP_R0=$it") }
+                input.rateCtlHex?.let { add("rate_ctl=$it") }
+                input.rssiDbm?.let { add("RSSI=${it}dBm") }
+                input.channel?.let { add("ch=$it") }
+                if (input.txRetries > 0L) add("txRetries=${input.txRetries}")
+                if (input.rxErrors > 0L) add("rxErrors=${input.rxErrors}")
+                if (input.txQueueDrops > 0L) add("txQueueDrops=${input.txQueueDrops}")
+            }
+            if (isWifiDomain || isStage1Domain) {
+                if (input.usbTxFailures > 0L) add("usbTxFail=${input.usbTxFailures}")
+                if (input.usbRxFailures > 0L) add("usbRxFail=${input.usbRxFailures}")
+            }
+            if (isUpdateDomain || isApkDomain) {
+                input.httpStatusCode?.let { add("HTTP=$it") }
+                input.rateLimitRemaining?.let { add("RateLimitRemaining=$it") }
+            }
         }
         val registerCounterSummary = if (registerCounterParts.isEmpty()) {
-            "No live registers or error counters captured"
+            when (domain) {
+                DiagnosticDomain.UPDATE_CHECK -> "GitHub Releases API check"
+                DiagnosticDomain.APK_INSTALL -> "Android APK installer check"
+                DiagnosticDomain.USB_STAGE1 -> "Stage-1 USB probe"
+                else -> "No live registers or error counters captured"
+            }
         } else {
             registerCounterParts.joinToString(", ")
         }
 
         val candidates = mutableListOf<DiagnosedCause>()
 
-        // 1. Wrong WPA2 Password / MIC mismatch
-        run {
+        // 1. Wrong WPA2 Password / MIC mismatch (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("mic fail") || allTextLower.contains("m3 mic") || allTextLower.contains("mic error")) {
@@ -135,8 +189,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 2. GitHub Rate Limit / HTTP 403 / 429
-        run {
+        // 2. GitHub Rate Limit / HTTP 403 / 429 (Update check domain only)
+        if (isUpdateDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (input.httpStatusCode == 403 || input.httpStatusCode == 429 || input.rateLimitRemaining == 0) {
@@ -159,8 +213,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 3. No Internet / DNS / Offline
-        run {
+        // 3. No Internet / DNS / Offline (Update check, Wi-Fi domain, or APK download network errors)
+        if (isUpdateDomain || isWifiDomain || isApkDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("no internet") ||
@@ -173,7 +227,7 @@ object FailureDiagnosticsEngine {
             ) {
                 score += 75
                 evidence += findMatchingLogLines(logStrings, "unknownhost", "unreachable", "offline", "dns", input.errorText)
-            } else if (itemLower.contains("update") && allTextLower.contains("timeout")) {
+            } else if ((isUpdateDomain || isApkDomain) && allTextLower.contains("timeout")) {
                 score += 55
                 evidence += input.errorText
             }
@@ -183,7 +237,7 @@ object FailureDiagnosticsEngine {
                     title = "No internet connectivity or DNS unreachable",
                     likelihood = scoreToLikelihood(score),
                     likelihoodScore = score,
-                    suggestedFix = if (itemLower.contains("update")) {
+                    suggestedFix = if (isUpdateDomain || isApkDomain) {
                         "Connect the phone to working Wi-Fi or cellular data before checking or downloading app updates."
                     } else {
                         "Verify router upstream WAN access, test DNS resolution in Diagnostics, and check that another VPN is not blocking traffic."
@@ -193,8 +247,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 4. Firmware not loaded / COM_REG0 != 1 / 0x8000 boundary
-        run {
+        // 4. Firmware not loaded / COM_REG0 != 1 / 0x8000 boundary (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             val reg0Zero = input.comReg0Hex?.let {
@@ -214,7 +268,7 @@ object FailureDiagnosticsEngine {
                 score += 50
                 evidence += findMatchingLogLines(logStrings, "firmware", "com_reg0", "0x8000", input.errorText)
             }
-            if (score >= 30 && !itemLower.contains("update")) {
+            if (score >= 30) {
                 candidates += DiagnosedCause(
                     id = "firmware_not_loaded",
                     title = "MT7601U firmware not loaded or MCU did not boot",
@@ -226,32 +280,36 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 5. MCU command timeout / EP0 controlTransfer stall
-        run {
+        // 5. MCU command timeout / EP0 controlTransfer stall (Wi-Fi or Stage-1 USB domain)
+        if (isWifiDomain || isStage1Domain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("mcu") && (allTextLower.contains("timeout") || allTextLower.contains("no response") || allTextLower.contains("fail"))) {
                 score += 65
                 evidence += findMatchingLogLines(logStrings, "mcu", "timeout", "ep 0x85", input.errorText)
             }
-            if (allTextLower.contains("controltransfer") || allTextLower.contains("returned -1") || allTextLower.contains("ep0")) {
+            if (allTextLower.contains("controltransfer") || allTextLower.contains("returned -1") || allTextLower.contains("ep0") || allTextLower.contains("vendor")) {
                 score += 45
-                evidence += findMatchingLogLines(logStrings, "controltransfer", "returned -1", "attempt")
+                evidence += findMatchingLogLines(logStrings, "controltransfer", "returned -1", "attempt", input.errorText)
             }
-            if (score >= 30 && !itemLower.contains("update")) {
+            if (score >= 30) {
                 candidates += DiagnosedCause(
                     id = "mcu_timeout",
-                    title = "MCU command timeout or USB EP0 control stall",
+                    title = if (isStage1Domain) {
+                        "USB EP0 vendor control read timed out or stalled"
+                    } else {
+                        "MCU command timeout or USB EP0 control stall"
+                    },
                     likelihood = scoreToLikelihood(score),
                     likelihoodScore = score,
-                    suggestedFix = "Check USB OTG power & cable contact, unplug the dongle for 3 seconds, replug it, and retry from Step 3/Step 5.",
+                    suggestedFix = "Check USB OTG power & cable contact, unplug the dongle for 3 seconds, replug it, and retry.",
                     evidence = cleanEvidence(evidence, listOf(input.errorText, registerCounterSummary)),
                 )
             }
         }
 
-        // 6. USB / OTG Power Brownout or Loose Cable
-        run {
+        // 6. USB / OTG Power Brownout or Loose Cable (Wi-Fi or Stage-1 USB domain)
+        if (isWifiDomain || isStage1Domain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (input.usbTxFailures > 0L || input.usbRxFailures > 0L) {
@@ -261,6 +319,8 @@ object FailureDiagnosticsEngine {
             if (allTextLower.contains("usb detached") ||
                 allTextLower.contains("bulktransfer") ||
                 allTextLower.contains("claiminterface") ||
+                allTextLower.contains("claim interface") ||
+                allTextLower.contains("opendevice") ||
                 allTextLower.contains("usbdeviceconnection") ||
                 allTextLower.contains("power") ||
                 allTextLower.contains("otg") ||
@@ -268,9 +328,9 @@ object FailureDiagnosticsEngine {
                 allTextLower.contains("urb")
             ) {
                 score += 45
-                evidence += findMatchingLogLines(logStrings, "detached", "bulk", "claim", "connection", "urb", input.errorText)
+                evidence += findMatchingLogLines(logStrings, "detached", "bulk", "claim", "opendevice", "connection", "urb", input.errorText)
             }
-            if (score >= 25 && !itemLower.contains("update")) {
+            if (score >= 25) {
                 candidates += DiagnosedCause(
                     id = "usb_otg_power_cable",
                     title = "Insufficient USB OTG power, loose connector, or faulty OTG cable",
@@ -282,8 +342,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 7. Dongle stuck / needs replug / Mass Storage mode / MAC_SYS_CTRL not 0
-        run {
+        // 7. Dongle stuck / needs replug / Mass Storage mode / MAC_SYS_CTRL not 0 (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("148f:2878") ||
@@ -302,7 +362,7 @@ object FailureDiagnosticsEngine {
                 score += 35
                 evidence += "MAC_SYS_CTRL=${input.macSysCtrlHex}"
             }
-            if (score >= 30 && !itemLower.contains("update")) {
+            if (score >= 30) {
                 candidates += DiagnosedCause(
                     id = "dongle_needs_replug",
                     title = "USB dongle is stuck or still in 148F:2878 storage mode and needs replug",
@@ -314,8 +374,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 8. Weak Signal
-        run {
+        // 8. Weak Signal (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             val rssi = input.rssiDbm
@@ -328,14 +388,14 @@ object FailureDiagnosticsEngine {
                 evidence += "txRetries=${input.txRetries}"
             }
             if (allTextLower.contains("ap not found") ||
-                allTextLower.contains("not found") && itemLower.contains("auth") ||
+                (allTextLower.contains("not found") && itemLower.contains("auth")) ||
                 allTextLower.contains("no beacon") ||
                 allTextLower.contains("weak signal")
             ) {
                 score += 35
                 evidence += findMatchingLogLines(logStrings, "rssi", "beacon", "not found", input.errorText)
             }
-            if (score >= 30 && !itemLower.contains("update")) {
+            if (score >= 30) {
                 candidates += DiagnosedCause(
                     id = "weak_signal",
                     title = "Weak Wi-Fi signal or RF interference",
@@ -347,8 +407,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 9. Router Security / Channel / Band issue
-        run {
+        // 9. Router Security / Channel / Band issue (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("rsn") ||
@@ -366,7 +426,7 @@ object FailureDiagnosticsEngine {
                 score += 30
                 evidence += "Target AP not seen on 2.4 GHz channels 1..13"
             }
-            if (score >= 30 && !itemLower.contains("update")) {
+            if (score >= 30) {
                 candidates += DiagnosedCause(
                     id = "router_channel_security",
                     title = "Router channel, 5 GHz band, or WPA2 security incompatibility",
@@ -378,8 +438,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 10. Calibration / RXDC / BBP convergence failure
-        run {
+        // 10. Calibration / RXDC / BBP convergence failure (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (itemLower.contains("cal") || itemLower.contains("rxdc") || itemLower.contains("bbp") || itemLower.contains("rf")) {
@@ -402,15 +462,15 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 11. DHCP / ARP / IPv4 Lease Timeout
-        run {
+        // 11. DHCP / ARP / IPv4 Lease Timeout (Wi-Fi domain only)
+        if (isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("dhcp") || allTextLower.contains("arp") || allTextLower.contains("offer") || allTextLower.contains("nak")) {
                 score += 55
                 evidence += findMatchingLogLines(logStrings, "dhcp", "arp", "offer", "nak", input.errorText)
             }
-            if (score >= 35 && !itemLower.contains("update")) {
+            if (score >= 35) {
                 candidates += DiagnosedCause(
                     id = "dhcp_arp_timeout",
                     title = "Router DHCP lease or ARP resolution timed out",
@@ -422,16 +482,17 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 12. APK Install Permission / Package Installer Error
-        run {
+        // 12. APK Install Permission / Package Installer Error (APK Install domain ONLY)
+        if (isApkDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("unknown app") ||
                 allTextLower.contains("install_packages") ||
                 allTextLower.contains("fileprovider") ||
-                allTextLower.contains("apk") && (itemLower.contains("update") || allTextLower.contains("install"))
+                allTextLower.contains("package installer") ||
+                allTextLower.contains("allow from this source")
             ) {
-                score += 75
+                score += 80
                 evidence += input.errorText
             }
             if (score >= 35) {
@@ -446,8 +507,8 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 13. USB Permission / Unsupported Chip / Stage-1 Stub
-        run {
+        // 13. USB Permission / Unsupported Chip / Stage-1 Stub (Stage-1 or Wi-Fi domain)
+        if (isStage1Domain || isWifiDomain) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("permission denied") || allTextLower.contains("usb permission")) {
@@ -478,35 +539,77 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // Ensure there are always actionable ranked causes even for uncommon errors
+        // Domain-scoped fallbacks when no specific signature matched
         if (candidates.isEmpty()) {
-            candidates += DiagnosedCause(
-                id = "transient_usb_state",
-                title = "Transient USB hardware or protocol state mismatch",
-                likelihood = CauseLikelihood.HIGH,
-                likelihoodScore = 60,
-                suggestedFix = "Unplug the USB adapter for 3 seconds, replug it cleanly, tap Refresh, and retry ${input.failingItem}.",
-                evidence = cleanEvidence(
-                    findMatchingLogLines(logStrings, "error", "fail", "warn"),
-                    listOf(input.errorText, registerCounterSummary),
-                ),
-            )
-            candidates += DiagnosedCause(
-                id = "usb_cable_power_fallback",
-                title = "USB OTG cable contact or power supply drop",
-                likelihood = CauseLikelihood.MEDIUM,
-                likelihoodScore = 40,
-                suggestedFix = "Inspect the OTG adapter and try a shorter or externally powered OTG cable.",
-                evidence = listOf(registerCounterSummary),
-            )
-            candidates += DiagnosedCause(
-                id = "environment_interference",
-                title = "RF environment or router compatibility condition",
-                likelihood = CauseLikelihood.LOW,
-                likelihoodScore = 20,
-                suggestedFix = "Verify router 2.4 GHz WPA2-PSK (AES) or Open mode, or tap Copy Summary to inspect detailed logs.",
-                evidence = listOf("Item=${input.failingItem}"),
-            )
+            when (domain) {
+                DiagnosticDomain.UPDATE_CHECK -> {
+                    candidates += DiagnosedCause(
+                        id = "github_http_or_release_error",
+                        title = "GitHub Releases API returned an error or no reachable release metadata",
+                        likelihood = CauseLikelihood.HIGH,
+                        likelihoodScore = 65,
+                        suggestedFix = "Confirm active internet access, verify github.com is reachable without a blocking firewall, and retry checking for updates.",
+                        evidence = cleanEvidence(listOf(input.errorText), listOf(registerCounterSummary)),
+                    )
+                    candidates += DiagnosedCause(
+                        id = "no_internet",
+                        title = "Temporary network or TLS interruption while contacting GitHub",
+                        likelihood = CauseLikelihood.MEDIUM,
+                        likelihoodScore = 40,
+                        suggestedFix = "Switch between Wi-Fi and mobile data or retry in a few seconds.",
+                        evidence = listOf(input.errorText),
+                    )
+                }
+                DiagnosticDomain.APK_INSTALL -> {
+                    candidates += DiagnosedCause(
+                        id = "apk_download_or_installer_error",
+                        title = "Update APK download or Android installer failed",
+                        likelihood = CauseLikelihood.HIGH,
+                        likelihoodScore = 65,
+                        suggestedFix = "Verify internet connectivity and free storage space, or tap Open Release in Browser to download the APK manually.",
+                        evidence = cleanEvidence(listOf(input.errorText), listOf(registerCounterSummary)),
+                    )
+                }
+                DiagnosticDomain.USB_STAGE1 -> {
+                    candidates += DiagnosedCause(
+                        id = "usb_stage1_probe_error",
+                        title = "Stage-1 USB descriptor or vendor control read failed",
+                        likelihood = CauseLikelihood.HIGH,
+                        likelihoodScore = 60,
+                        suggestedFix = "Unplug and replug the USB dongle, grant USB permission when prompted, and tap Run Stage-1 Probe again.",
+                        evidence = cleanEvidence(listOf(input.errorText), listOf(registerCounterSummary)),
+                    )
+                }
+                else -> {
+                    candidates += DiagnosedCause(
+                        id = "transient_usb_state",
+                        title = "Transient USB hardware or protocol state mismatch",
+                        likelihood = CauseLikelihood.HIGH,
+                        likelihoodScore = 60,
+                        suggestedFix = "Unplug the USB adapter for 3 seconds, replug it cleanly, tap Refresh, and retry ${input.failingItem}.",
+                        evidence = cleanEvidence(
+                            findMatchingLogLines(logStrings, "error", "fail", "warn"),
+                            listOf(input.errorText, registerCounterSummary),
+                        ),
+                    )
+                    candidates += DiagnosedCause(
+                        id = "usb_cable_power_fallback",
+                        title = "USB OTG cable contact or power supply drop",
+                        likelihood = CauseLikelihood.MEDIUM,
+                        likelihoodScore = 40,
+                        suggestedFix = "Inspect the OTG adapter and try a shorter or externally powered OTG cable.",
+                        evidence = listOf(registerCounterSummary),
+                    )
+                    candidates += DiagnosedCause(
+                        id = "environment_interference",
+                        title = "RF environment or router compatibility condition",
+                        likelihood = CauseLikelihood.LOW,
+                        likelihoodScore = 20,
+                        suggestedFix = "Verify router 2.4 GHz WPA2-PSK (AES) or Open mode, or tap Copy Summary to inspect detailed logs.",
+                        evidence = listOf("Item=${input.failingItem}"),
+                    )
+                }
+            }
         }
 
         val sorted = candidates

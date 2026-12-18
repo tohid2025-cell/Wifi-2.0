@@ -839,14 +839,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun requestUsbPermissionAndProbeDriver(vidPid: String) {
         val manager = usbManager ?: run {
-            recordFailureDiagnostic("USB Driver Stage-1 ($vidPid)", "UsbManager unavailable")
+            recordFailureDiagnostic(
+                failingItem = "USB Driver Stage-1 ($vidPid)",
+                errorText = "UsbManager unavailable",
+                domain = DiagnosticDomain.USB_STAGE1,
+            )
             return
         }
         val normalized = vidPid.trim().uppercase(Locale.US)
         val device = manager.deviceList.values.firstOrNull {
             formatVidPid(it.vendorId, it.productId).uppercase(Locale.US) == normalized
         } ?: run {
-            recordFailureDiagnostic("USB Driver Stage-1 ($normalized)", "Device $normalized is not currently attached.")
+            recordFailureDiagnostic(
+                failingItem = "USB Driver Stage-1 ($normalized)",
+                errorText = "Device $normalized is not currently attached.",
+                domain = DiagnosticDomain.USB_STAGE1,
+            )
             return
         }
         if (manager.hasPermission(device)) {
@@ -5795,6 +5803,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 updateState = it.updateState.copy(
                     isChecking = true,
                     errorKind = UpdateErrorKind.NONE,
+                    isNoticeDismissed = false,
                     statusMessage = "Checking Wifi- & Wifi-2.0 releases...",
                 ),
             )
@@ -5841,6 +5850,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 errorKind = UpdateErrorKind.NONE,
                                 lastHttpStatusCode = null,
                                 rateLimitRemaining = null,
+                                lastErrorWasManual = false,
+                                isNoticeDismissed = false,
                                 statusMessage = if (outcome.updateAvailable) {
                                     "Update available $label (${outcome.repoFullName})"
                                 } else {
@@ -5855,12 +5866,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     if (manual) {
                         appendLog(LogLevel.WARN, "GitHub update check failed", outcome.message)
                     }
-                    recordFailureDiagnostic(
-                        failingItem = "GitHub Auto-Update",
-                        errorText = outcome.message,
-                        httpStatusCode = outcome.httpStatusCode,
-                        rateLimitRemaining = outcome.rateLimitRemaining,
-                    )
+                    // NEVER push GitHub update errors onto Home (latestFailureReport); keep them inside
+                    // Settings (dismissible line) and GitHubUpdateDialog (full causes only if manual).
                     _uiState.update {
                         it.copy(
                             updateState = it.updateState.copy(
@@ -5869,12 +5876,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 errorKind = outcome.errorKind,
                                 lastHttpStatusCode = outcome.httpStatusCode,
                                 rateLimitRemaining = outcome.rateLimitRemaining,
+                                lastErrorWasManual = manual,
+                                isNoticeDismissed = false,
                                 statusMessage = outcome.message,
                             ),
                         )
                     }
                 }
             }
+        }
+    }
+
+    fun dismissUpdateNotice() {
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(isNoticeDismissed = true))
         }
     }
 
@@ -5914,7 +5929,15 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }.onFailure { err ->
             val msg = "Unable to open Install unknown apps settings: ${err.message}"
             appendLog(LogLevel.ERROR, msg)
-            recordFailureDiagnostic("APK Update Install", msg)
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        lastErrorWasManual = true,
+                        statusMessage = msg,
+                    ),
+                )
+            }
         }
     }
 
@@ -5929,14 +5952,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     updateState = it.updateState.copy(
                         needsUnknownSourcesPermission = true,
                         errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        lastErrorWasManual = true,
                         statusMessage = "Allow 'Install unknown apps' to install updates.",
                     ),
                 )
             }
-            recordFailureDiagnostic(
-                failingItem = "APK Update Install",
-                errorText = "Missing REQUEST_INSTALL_PACKAGES ('Install unknown apps') permission.",
-            )
             openUnknownSourcesSettings()
             return
         }
@@ -5990,12 +6010,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 onFailure = { err ->
                     val errMsg = err.message ?: "APK download failed"
                     appendLog(LogLevel.ERROR, "APK download failed", errMsg)
-                    recordFailureDiagnostic("APK Update Download", errMsg)
                     _uiState.update { cur ->
                         cur.copy(
                             updateState = cur.updateState.copy(
                                 isDownloadingApk = false,
                                 errorKind = UpdateErrorKind.DOWNLOAD_FAILED,
+                                lastErrorWasManual = true,
                                 statusMessage = errMsg,
                             ),
                         )
@@ -6022,14 +6042,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     updateState = it.updateState.copy(
                         needsUnknownSourcesPermission = true,
                         errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        lastErrorWasManual = true,
                         statusMessage = "Enable 'Install unknown apps' to finish installing.",
                     ),
                 )
             }
-            recordFailureDiagnostic(
-                failingItem = "APK Update Install",
-                errorText = "Missing 'Install unknown apps' permission for FileProvider install.",
-            )
             openUnknownSourcesSettings()
             return
         }
@@ -6039,11 +6056,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }.onFailure { err ->
             val msg = "Package installer failed: ${err.message ?: err::class.java.simpleName}"
             appendLog(LogLevel.ERROR, msg)
-            recordFailureDiagnostic("APK Update Install", msg)
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
                         errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        lastErrorWasManual = true,
                         statusMessage = msg,
                     ),
                 )
@@ -6162,49 +6179,80 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(latestFailureReport = null) }
     }
 
-    private fun recordFailureDiagnostic(
+    private fun buildFailureDiagnosticReport(
         failingItem: String,
         errorText: String,
+        domain: DiagnosticDomain = DiagnosticDomain.AUTO,
         httpStatusCode: Int? = null,
         rateLimitRemaining: Int? = null,
     ): FailureDiagnosticsReport {
         val st = _uiState.value
+        val resolved = FailureDiagnosticsEngine.resolveDomain(
+            FailureDiagnosticInput(failingItem = failingItem, errorText = errorText, domain = domain),
+        )
+        val includeWifiHardware = resolved == DiagnosticDomain.WIFI_STEP_OR_LINK
+        val includeStage1Usb = includeWifiHardware || resolved == DiagnosticDomain.USB_STAGE1
         val telem = SpeedDebugController.telemetry.value
-        val comReg0Hex = st.firmwareState.lastComReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) }
-        val macCtrlVal = st.mt7601uSessionResult?.macSysCtrlFinal
-            ?: st.mt7601uRxdcCalResult?.macSysCtrlFinal
-            ?: st.mt7601uCalResult?.macSysCtrlValue
-            ?: st.mt7601uRfInitResult?.macSysCtrlValue
-            ?: st.mt7601uBbpInitResult?.macSysCtrlValue
-            ?: st.mt7601uMacInitResult?.macSysCtrlValue
+        val comReg0Hex = if (includeWifiHardware) {
+            st.firmwareState.lastComReg0Value?.let { Mt7601uProtocol.formatU32Hex(it) }
+        } else null
+        val macCtrlVal = if (includeWifiHardware) {
+            st.mt7601uSessionResult?.macSysCtrlFinal
+                ?: st.mt7601uRxdcCalResult?.macSysCtrlFinal
+                ?: st.mt7601uCalResult?.macSysCtrlValue
+                ?: st.mt7601uRfInitResult?.macSysCtrlValue
+                ?: st.mt7601uBbpInitResult?.macSysCtrlValue
+                ?: st.mt7601uMacInitResult?.macSysCtrlValue
+        } else null
         val macCtrlHex = macCtrlVal?.let { Mt7601uProtocol.formatU32Hex(it) }
-        val bbpR0ByteVal = st.runAllState.bbpR0Byte
-            ?: st.mt7601uRxdcCalResult?.bbpVersionByte
-            ?: st.mt7601uCalResult?.bbpVersionByte
-            ?: st.mt7601uRfInitResult?.bbpVersionByte
-            ?: st.mt7601uBbpInitResult?.bbpVersionByte
-            ?: st.mt7601uBbpWcidResult?.bbpVersionByte
+        val bbpR0ByteVal = if (includeWifiHardware) {
+            st.runAllState.bbpR0Byte
+                ?: st.mt7601uRxdcCalResult?.bbpVersionByte
+                ?: st.mt7601uCalResult?.bbpVersionByte
+                ?: st.mt7601uRfInitResult?.bbpVersionByte
+                ?: st.mt7601uBbpInitResult?.bbpVersionByte
+                ?: st.mt7601uBbpWcidResult?.bbpVersionByte
+        } else null
         val bbpR0Hex = bbpR0ByteVal?.let { "0x%02X".format(Locale.US, it) }
-        val rateCtlHex = st.sessionSnapshot.activeRateCtlHex ?: telem.activeRateCtlHex
-        val report = FailureDiagnosticsEngine.analyze(
+        val rateCtlHex = if (includeWifiHardware) {
+            st.sessionSnapshot.activeRateCtlHex ?: telem.activeRateCtlHex
+        } else null
+        return FailureDiagnosticsEngine.analyze(
             FailureDiagnosticInput(
                 failingItem = failingItem,
                 errorText = errorText,
+                domain = resolved,
                 comReg0Hex = comReg0Hex,
                 macSysCtrlHex = macCtrlHex,
                 bbpR0Hex = bbpR0Hex,
                 rateCtlHex = rateCtlHex,
-                rssiDbm = st.sessionSnapshot.apRssiDbm,
-                channel = st.sessionSnapshot.channel,
-                txRetries = telem.txRetries,
-                rxErrors = telem.rxErrors,
-                txQueueDrops = telem.txQueueFullDrops,
-                usbTxFailures = telem.usbTxFailuresTotal,
-                usbRxFailures = telem.usbRxFailuresTotal,
+                rssiDbm = if (includeWifiHardware) st.sessionSnapshot.apRssiDbm else null,
+                channel = if (includeWifiHardware) st.sessionSnapshot.channel else null,
+                txRetries = if (includeWifiHardware) telem.txRetries else 0L,
+                rxErrors = if (includeWifiHardware) telem.rxErrors else 0L,
+                txQueueDrops = if (includeWifiHardware) telem.txQueueFullDrops else 0L,
+                usbTxFailures = if (includeStage1Usb) telem.usbTxFailuresTotal else 0L,
+                usbRxFailures = if (includeStage1Usb) telem.usbRxFailuresTotal else 0L,
                 httpStatusCode = httpStatusCode,
                 rateLimitRemaining = rateLimitRemaining,
                 recentLogs = st.logs,
             ),
+        )
+    }
+
+    private fun recordFailureDiagnostic(
+        failingItem: String,
+        errorText: String,
+        domain: DiagnosticDomain = DiagnosticDomain.AUTO,
+        httpStatusCode: Int? = null,
+        rateLimitRemaining: Int? = null,
+    ): FailureDiagnosticsReport {
+        val report = buildFailureDiagnosticReport(
+            failingItem = failingItem,
+            errorText = errorText,
+            domain = domain,
+            httpStatusCode = httpStatusCode,
+            rateLimitRemaining = rateLimitRemaining,
         )
         _uiState.update { it.copy(latestFailureReport = report) }
         return report
@@ -9286,6 +9334,23 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    @Volatile
+    private var lastBringupAction: String? = null
+
+    fun dismissBringupOverlay() {
+        _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
+    }
+
+    fun retryBringupOverlay() {
+        val action = lastBringupAction
+        dismissBringupOverlay()
+        when (action) {
+            "scan" -> scanWifiNetworks()
+            "connect" -> connectFullSequence()
+            else -> scanWifiNetworks()
+        }
+    }
+
     fun scanWifiNetworks() {
         val current = _uiState.value
         if (current.isQuickScanOrConnectRunning ||
@@ -9301,6 +9366,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        lastBringupAction = "scan"
         quickConnectJob?.cancel()
         quickConnectJob = viewModelScope.launch {
             quickConnectOwnsFlow = true
@@ -9311,7 +9377,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
             try {
-                val initResult = ensureAdapterInitializedForRadio { stage ->
+                val initResult = ensureAdapterInitializedForRadio(
+                    showOverlay = true,
+                    overlayTitle = "Initializing Adapter for Wi-Fi Scan",
+                ) { stage ->
                     _uiState.update { st ->
                         st.copy(quickConnectStatus = QuickConnectStatus.Scanning(stage))
                     }
@@ -9606,6 +9675,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         awaitingUsbReplugResume = false
         lastRecordedDropReason = null
 
+        lastBringupAction = "connect"
         usbReplugWatcherJob?.cancel()
         usbReplugWatcherJob = null
         quickConnectJob?.cancel()
@@ -9700,7 +9770,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         isUsbResume: Boolean,
     ) {
         try {
-            val initResult = ensureAdapterInitializedForRadio { stage ->
+            val initResult = ensureAdapterInitializedForRadio(
+                showOverlay = !isUsbResume,
+                overlayTitle = "Initializing Adapter for ${profile.ssid.trim()}",
+            ) { stage ->
                 Mt7601uSessionController.updateSupervisorNotification(
                     title = if (isUsbResume) "USB Resuming (${profile.ssid})" else "Wi-Fi Connecting (${profile.ssid})",
                     text = stage,
@@ -10135,7 +10208,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             Mt7601uSessionController.updateSupervisorNotification(tryTitle, tryText, ongoing = true)
             _uiState.update { it.copy(quickConnectStatus = QuickConnectStatus.Connecting(tryText)) }
 
-            val initRes = ensureAdapterInitializedForRadio { stage ->
+            val initRes = ensureAdapterInitializedForRadio(showOverlay = false) { stage ->
                 val stageText = "Attempt $attempt/${ReconnectBackoffPolicy.MAX_RETRY_ATTEMPTS}: $stage"
                 Mt7601uSessionController.updateSupervisorNotification(tryTitle, stageText, ongoing = true)
                 _uiState.update { it.copy(quickConnectStatus = QuickConnectStatus.Connecting(stageText)) }
@@ -10492,18 +10565,80 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private suspend fun ensureAdapterInitializedForRadio(
+        showOverlay: Boolean = false,
+        overlayTitle: String = "Initializing USB Adapter",
         onStage: (String) -> Unit,
     ): Result<UsbDevice> {
+        val overlaySteps = mutableListOf<StartupInitStep>()
+
+        fun syncOverlay(
+            completed: Boolean = false,
+            hasError: Boolean = false,
+            errorMessage: String? = null,
+            errorReport: FailureDiagnosticsReport? = null,
+        ) {
+            if (!showOverlay) return
+            _uiState.update {
+                it.copy(
+                    bringupOverlay = BringupOverlayState(
+                        visible = true,
+                        title = overlayTitle,
+                        steps = overlaySteps.toList(),
+                        completed = completed,
+                        hasError = hasError,
+                        errorMessage = errorMessage,
+                        errorReport = errorReport,
+                        canRetry = hasError,
+                    ),
+                )
+            }
+        }
+
+        fun markOverlayStep(
+            id: String,
+            title: String,
+            detail: String,
+            status: StartupStepStatus,
+        ) {
+            if (!showOverlay) return
+            val step = StartupInitStep(id = id, title = title, detail = detail, status = status)
+            val idx = overlaySteps.indexOfFirst { it.id == id }
+            if (idx >= 0) overlaySteps[idx] = step else overlaySteps += step
+            syncOverlay()
+        }
+
+        fun failInitStep(stepId: String?, stepTitle: String, errorMsg: String): Result<UsbDevice> {
+            if (showOverlay) {
+                if (stepId != null) {
+                    val idx = overlaySteps.indexOfFirst { it.id == stepId }
+                    val step = StartupInitStep(stepId, stepTitle, errorMsg, StartupStepStatus.ERROR)
+                    if (idx >= 0) overlaySteps[idx] = step else overlaySteps += step
+                }
+                val report = buildFailureDiagnosticReport(
+                    failingItem = stepTitle,
+                    errorText = errorMsg,
+                    domain = DiagnosticDomain.WIFI_STEP_OR_LINK,
+                )
+                syncOverlay(hasError = true, errorMessage = errorMsg, errorReport = report)
+            }
+            return Result.failure(IllegalStateException(errorMsg))
+        }
+
+        if (showOverlay) {
+            syncOverlay()
+        }
+
         val manager = usbManager
-            ?: return Result.failure(IllegalStateException("UsbManager unavailable"))
+            ?: return failInitStep("usb_mgr", "USB Host Manager", "UsbManager unavailable")
 
         var wifiDev = findTargetWifiUsbDevice()
         if (wifiDev == null) {
             val massDev = findTargetMassStorageUsbDevice()
-                ?: return Result.failure(IllegalStateException("USB Wi-Fi dongle not attached. Plug in via OTG first."))
+                ?: return failInitStep("usb_detect", "Detect MT7601U", "USB Wi-Fi dongle not attached. Plug in via OTG first.")
+            markOverlayStep("mode_switch", "Mode Switch (148F:2878 -> 7601)", "Switching to Wi-Fi mode...", StartupStepStatus.RUNNING)
             onStage("Switching dongle from storage to Wi-Fi mode (Step 1)...")
             if (!ensureDevicePermission(manager, massDev, "148F:2878")) {
-                return Result.failure(IllegalStateException("USB permission denied for 148F:2878"))
+                return failInitStep("mode_switch", "Mode Switch (148F:2878 -> 7601)", "USB permission denied for 148F:2878")
             }
             val standardCbw = ScsiBotProtocol.buildScsiStartStopCbw(
                 tag = 0x00000001,
@@ -10513,7 +10648,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             )
             val (switchOk, switchErr) = sendScsiBotSwitchAndCheckCsw(manager, massDev, standardCbw)
             if (!switchOk) {
-                return Result.failure(IllegalStateException("USB mode switch failed: $switchErr"))
+                return failInitStep("mode_switch", "Mode Switch (148F:2878 -> 7601)", "USB mode switch failed: $switchErr")
             }
             _uiState.update { it.copy(phase = SwitchPhase.AwaitingReenumeration) }
             val deadline = System.currentTimeMillis() + UsbTargetConstants.REENUMERATION_WAIT_MS
@@ -10524,16 +10659,25 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             refreshDevices(silent = true)
             if (wifiDev == null) {
-                return Result.failure(IllegalStateException("Dongle did not re-enumerate to 148F:7601 within 12s"))
+                return failInitStep("mode_switch", "Mode Switch (148F:2878 -> 7601)", "Dongle did not re-enumerate to 148F:7601 within 12s")
             }
+            markOverlayStep("mode_switch", "Mode Switch (148F:2878 -> 7601)", "Switched to 148F:7601", StartupStepStatus.DONE)
         }
 
+        markOverlayStep("usb_perm", "USB Permission (148F:7601)", "Checking USB access...", StartupStepStatus.RUNNING)
         if (!ensureDevicePermission(manager, wifiDev, "148F:7601")) {
-            return Result.failure(IllegalStateException("USB permission denied for 148F:7601"))
+            return failInitStep("usb_perm", "USB Permission (148F:7601)", "USB permission denied for 148F:7601")
         }
+        markOverlayStep("usb_perm", "USB Permission (148F:7601)", "Granted", StartupStepStatus.DONE)
 
         val currentSnap = _uiState.value
         if (currentSnap.firmwareState.lastComReg0Value == 1 && currentSnap.mt7601uRxdcCalResult != null) {
+            markOverlayStep("radio_ready", "MT7601U Radio State", "Firmware & calibration already active", StartupStepStatus.DONE)
+            if (showOverlay) {
+                syncOverlay(completed = true)
+                delay(350L)
+                _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
+            }
             return Result.success(wifiDev)
         }
 
@@ -10550,6 +10694,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
 
+        markOverlayStep("mcu_probe", "MCU & COM_REG0 Probe", "Reading COM_REG0...", StartupStepStatus.RUNNING)
         onStage("Probing MT7601U MCU state...")
         val probe = Mt7601uUsbRecoveryHelper.probeAdapterState(manager, wifiDev, ::appendLog)
         if (probe.firmwareRunning) {
@@ -10568,12 +10713,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     ),
                 )
             }
+            markOverlayStep("mcu_probe", "MCU & COM_REG0 Probe", "COM_REG0=0x00000001 (active)", StartupStepStatus.DONE)
         } else {
+            markOverlayStep("mcu_probe", "MCU & COM_REG0 Probe", "Firmware upload required", StartupStepStatus.DONE)
             val fwToUpload = cachedFw
-                ?: return Result.failure(
-                    IllegalStateException("Firmware mt7601u.bin not cached. Download or import firmware first."),
-                )
+                ?: return failInitStep("fw_upload", "Firmware Load", "Firmware mt7601u.bin not cached. Download or import firmware first.")
             // Step 3: Firmware upload if COM_REG0 != 1
+            markOverlayStep("fw_upload", "Firmware Upload (mt7601u.bin)", "Uploading ${fwToUpload.image.totalSize} B...", StartupStepStatus.RUNNING)
             onStage("Uploading firmware (Step 3/11)...")
             val dev3 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update {
@@ -10612,18 +10758,20 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     if (!fwOutcome.running) {
-                        return Result.failure(IllegalStateException("Firmware did not start (COM_REG0 != 1)"))
+                        return failInitStep("fw_upload", "Firmware Upload (mt7601u.bin)", "Firmware did not start (COM_REG0 != 1)")
                     }
+                    markOverlayStep("fw_upload", "Firmware Upload (mt7601u.bin)", "COM_REG0=0x00000001", StartupStepStatus.DONE)
                 }
                 is FirmwareLoaderKnownGood.FirmwareLoadOutcome.Failed -> {
                     _uiState.update { it.copy(firmwareState = it.firmwareState.copy(isUploading = false)) }
-                    return Result.failure(IllegalStateException("${fwOutcome.message}: ${fwOutcome.detail}"))
+                    return failInitStep("fw_upload", "Firmware Upload (mt7601u.bin)", "${fwOutcome.message}: ${fwOutcome.detail}")
                 }
             }
         }
 
         // Step 4: EEPROM / MAC
         if (_uiState.value.mt7601uEepromResult == null) {
+            markOverlayStep("eeprom", "EEPROM & MAC Read", "Reading adapter EEPROM...", StartupStepStatus.RUNNING)
             onStage("Reading EEPROM / MAC (Step 4/11)...")
             val dev4 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isReadingEeprom = true) }
@@ -10636,24 +10784,26 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             eepromStatusNote = "MAC=${res4.result.macAddress}",
                         )
                     }
+                    markOverlayStep("eeprom", "EEPROM & MAC Read", "MAC=${res4.result.macAddress}", StartupStepStatus.DONE)
                 }
                 is Mt7601uEepromReader.EepromReadOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isReadingEeprom = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during EEPROM read"))
+                    return failInitStep("eeprom", "EEPROM & MAC Read", "Firmware not running during EEPROM read")
                 }
                 is Mt7601uEepromReader.EepromReadOutcome.ChipNotResponding -> {
                     _uiState.update { it.copy(isReadingEeprom = false) }
-                    return Result.failure(IllegalStateException(res4.message))
+                    return failInitStep("eeprom", "EEPROM & MAC Read", res4.message)
                 }
                 is Mt7601uEepromReader.EepromReadOutcome.Failed -> {
                     _uiState.update { it.copy(isReadingEeprom = false) }
-                    return Result.failure(IllegalStateException(res4.message))
+                    return failInitStep("eeprom", "EEPROM & MAC Read", res4.message)
                 }
             }
         }
 
         // Step 5: MCU command test (reset USB + retry once if EP 0x85 does not respond)
         if (_uiState.value.mt7601uMcuTestResult == null) {
+            markOverlayStep("mcu_test", "MCU Command Channel", "Testing EP 0x85 responses...", StartupStepStatus.RUNNING)
             onStage("Testing MCU command channel (Step 5/11)...")
             val dev5 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isTestingMcu = true) }
@@ -10677,6 +10827,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             ),
                         )
                     }
+                    markOverlayStep("mcu_test", "MCU Command Channel", res5.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uUsbRecoveryHelper.McuRecoveryResult.ReplugRequired -> {
                     _uiState.update {
@@ -10685,13 +10836,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             mcuStatusNote = res5.message,
                         )
                     }
-                    return Result.failure(IllegalStateException(res5.message))
+                    return failInitStep("mcu_test", "MCU Command Channel", res5.message)
                 }
             }
         }
 
         // Step 6: MAC init
         if (_uiState.value.mt7601uMacInitResult == null) {
+            markOverlayStep("mac_init", "MAC Initialization", "Configuring MAC registers...", StartupStepStatus.RUNNING)
             onStage("Initializing MAC (Step 6/11)...")
             val dev6 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isInitializingMac = true) }
@@ -10712,20 +10864,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             macInitStatusNote = res6.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("mac_init", "MAC Initialization", res6.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uMacInitializer.MacInitOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isInitializingMac = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during MAC init"))
+                    return failInitStep("mac_init", "MAC Initialization", "Firmware not running during MAC init")
                 }
                 is Mt7601uMacInitializer.MacInitOutcome.FailFastError -> {
                     _uiState.update { it.copy(isInitializingMac = false) }
-                    return Result.failure(IllegalStateException("${res6.stepOrRegister}: ${res6.detail}"))
+                    return failInitStep("mac_init", "MAC Initialization", "${res6.stepOrRegister}: ${res6.detail}")
                 }
             }
         }
 
         // Step 7: BBP check + WCID init
         if (_uiState.value.mt7601uBbpWcidResult == null) {
+            markOverlayStep("bbp_wcid", "BBP & WCID Setup", "Checking BBP & WCID table...", StartupStepStatus.RUNNING)
             onStage("Checking BBP & WCID (Step 7/11)...")
             val dev7 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isCheckingBbpWcid = true) }
@@ -10745,24 +10899,26 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             bbpWcidStatusNote = res7.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("bbp_wcid", "BBP & WCID Setup", res7.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isCheckingBbpWcid = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during BBP/WCID init"))
+                    return failInitStep("bbp_wcid", "BBP & WCID Setup", "Firmware not running during BBP/WCID init")
                 }
                 is Mt7601uBbpWcidInitializer.BbpWcidOutcome.BbpNotReady -> {
                     _uiState.update { it.copy(isCheckingBbpWcid = false) }
-                    return Result.failure(IllegalStateException(res7.message))
+                    return failInitStep("bbp_wcid", "BBP & WCID Setup", res7.message)
                 }
                 is Mt7601uBbpWcidInitializer.BbpWcidOutcome.FailFastError -> {
                     _uiState.update { it.copy(isCheckingBbpWcid = false) }
-                    return Result.failure(IllegalStateException("${res7.stepOrRegister}: ${res7.detail}"))
+                    return failInitStep("bbp_wcid", "BBP & WCID Setup", "${res7.stepOrRegister}: ${res7.detail}")
                 }
             }
         }
 
         // Step 8: BBP init
         if (_uiState.value.mt7601uBbpInitResult == null) {
+            markOverlayStep("bbp_init", "Baseband (BBP) Init", "Loading BBP table...", StartupStepStatus.RUNNING)
             onStage("Initializing baseband (Step 8/11)...")
             val dev8 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isInitializingBbp = true) }
@@ -10782,20 +10938,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             bbpInitStatusNote = res8.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("bbp_init", "Baseband (BBP) Init", res8.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uBbpInitializer.BbpInitOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isInitializingBbp = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during BBP init"))
+                    return failInitStep("bbp_init", "Baseband (BBP) Init", "Firmware not running during BBP init")
                 }
                 is Mt7601uBbpInitializer.BbpInitOutcome.FailFastError -> {
                     _uiState.update { it.copy(isInitializingBbp = false) }
-                    return Result.failure(IllegalStateException("${res8.stepOrRegister}: ${res8.detail}"))
+                    return failInitStep("bbp_init", "Baseband (BBP) Init", "${res8.stepOrRegister}: ${res8.detail}")
                 }
             }
         }
 
         // Step 9: RF init
         if (_uiState.value.mt7601uRfInitResult == null) {
+            markOverlayStep("rf_init", "RF Radio Init", "Configuring RF registers...", StartupStepStatus.RUNNING)
             onStage("Initializing RF radio (Step 9/11)...")
             val dev9 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isInitializingRf = true) }
@@ -10816,20 +10974,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             rfInitStatusNote = res9.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("rf_init", "RF Radio Init", res9.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uRfInitializer.RfInitOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isInitializingRf = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during RF init"))
+                    return failInitStep("rf_init", "RF Radio Init", "Firmware not running during RF init")
                 }
                 is Mt7601uRfInitializer.RfInitOutcome.FailFastError -> {
                     _uiState.update { it.copy(isInitializingRf = false) }
-                    return Result.failure(IllegalStateException("${res9.stepOrRegister}: ${res9.detail}"))
+                    return failInitStep("rf_init", "RF Radio Init", "${res9.stepOrRegister}: ${res9.detail}")
                 }
             }
         }
 
         // Step 10: Calibration
         if (_uiState.value.mt7601uCalResult == null) {
+            markOverlayStep("cal", "Radio Calibration", "Calibrating TX/RX hardware...", StartupStepStatus.RUNNING)
             onStage("Running radio calibration (Step 10/11)...")
             val dev10 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isCalibrating = true) }
@@ -10850,20 +11010,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             calStatusNote = res10.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("cal", "Radio Calibration", res10.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uCalibrator.CalOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isCalibrating = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during calibration"))
+                    return failInitStep("cal", "Radio Calibration", "Firmware not running during calibration")
                 }
                 is Mt7601uCalibrator.CalOutcome.FailFastError -> {
                     _uiState.update { it.copy(isCalibrating = false) }
-                    return Result.failure(IllegalStateException("${res10.failedItem}: ${res10.detail}"))
+                    return failInitStep("cal", "Radio Calibration", "${res10.failedItem}: ${res10.detail}")
                 }
             }
         }
 
         // Step 11: RXDC Cal
         if (_uiState.value.mt7601uRxdcCalResult == null) {
+            markOverlayStep("rxdc", "RX DC Calibration", "Calibrating RX DC offset...", StartupStepStatus.RUNNING)
             onStage("Calibrating RX DC offset (Step 11/11)...")
             val dev11 = findTargetWifiUsbDevice() ?: wifiDev
             _uiState.update { it.copy(isRunningRxdcCal = true, rxdcCalRestoreFailed = false) }
@@ -10891,22 +11053,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             rxdcCalStatusNote = res11.result.summaryHeadline,
                         )
                     }
+                    markOverlayStep("rxdc", "RX DC Calibration", res11.result.summaryHeadline, StartupStepStatus.DONE)
                 }
                 is Mt7601uRxdcCalibrator.RxdcCalOutcome.FirmwareNotRunning -> {
                     _uiState.update { it.copy(isRunningRxdcCal = false) }
-                    return Result.failure(IllegalStateException("Firmware not running during RXDC cal"))
+                    return failInitStep("rxdc", "RX DC Calibration", "Firmware not running during RXDC cal")
                 }
                 is Mt7601uRxdcCalibrator.RxdcCalOutcome.FailFastError -> {
                     _uiState.update {
                         it.copy(isRunningRxdcCal = false, rxdcCalRestoreFailed = res11.restoreFailed)
                     }
-                    return Result.failure(IllegalStateException("${res11.failedItem}: ${res11.detail}"))
+                    return failInitStep("rxdc", "RX DC Calibration", "${res11.failedItem}: ${res11.detail}")
                 }
             }
         }
 
         val readyDev = findTargetWifiUsbDevice()
-            ?: return Result.failure(IllegalStateException("148F:7601 disconnected during initialization"))
+            ?: return failInitStep("usb_ready", "Verify 148F:7601", "148F:7601 disconnected during initialization")
+        if (showOverlay) {
+            syncOverlay(completed = true)
+            delay(350L)
+            _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
+        }
         return Result.success(readyDev)
     }
 
@@ -10957,8 +11125,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             deviceName = deviceName,
             vendorId = vendorId,
             productId = productId,
-            productName = productName,
-            manufacturerName = manufacturerName,
+            productName = sanitizeUsbDescriptorText(productName),
+            manufacturerName = sanitizeUsbDescriptorText(manufacturerName),
             hasPermission = hasPermission,
             interfaces = ifaces,
             deviceClass = deviceClass,

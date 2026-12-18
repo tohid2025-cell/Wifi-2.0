@@ -531,5 +531,7 @@ data class UpdateUiState(
     val lastHttpStatusCode: Int? = null,
     val rateLimitRemaining: Int? = null,
     val statusMessage: String? = null,
+    val lastErrorWasManual: Boolean = false,
+    val isNoticeDismissed: Boolean = false,
     val showUpdateDialog: Boolean = false,
 )

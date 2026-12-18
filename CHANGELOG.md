@@ -4,6 +4,30 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.41] - 2026-12-18
+
+### Fixed — Silent Updater, Domain-Filtered Failure Causes & UI Polish
+- **Silent Background Auto-Update Check (`GitHubUpdateChecker.kt`, `UsbSwitcherViewModel.kt`, `SettingsScreen.kt`):** Background startup release checks never surface failure banners or popups on **Home**. Errors on background startup appear only as a compact dismissible inline note inside **Advanced → Settings**, while the full `"Possible Causes"` breakdown opens only inside `GitHubUpdateDialog` on manual check or APK download/install failure.
+- **Domain-Filtered Failure Diagnostics (`FailureDiagnosticsEngine.kt`):** Added `DiagnosticDomain` (`UPDATE_CHECK`, `APK_INSTALL`, `USB_STAGE1`, `WIFI_STEP_OR_LINK`). Offline/DNS update errors list only network causes (never `"Install unknown apps"` and never MT7601U RF/TX register noise such as `rate_ctl=0x4007`); `"Install unknown apps"` appears only for `APK_INSTALL`.
+- **USB Descriptor Sanitization & Home Layout (`UsbModels.kt`, `DongleHistoryRepository.kt`, `HomeAndStartupUi.kt`, `Mt7601uQuickConnectCard.kt`):** Added `sanitizeUsbDescriptorText()` across live USB product/manufacturer summaries and stored dongle history to eliminate garbled `"Љ"` (`U+0409`) / replacement glyphs on `148F:2878` cards, moved `"Wi-Fi Networks (N)"` onto its own full-width header row above **Hidden network** and **Scan**, and removed the duplicate green `"Connected"` banner below the top hero card.
+
+### Added — Matrix Scan/Connect Overlay, Web Networking Fixes & Live Web Health
+- **Matrix Bring-Up Overlay (`BringupMatrixOverlay` in `HomeAndStartupUi.kt`, `UsbSwitcherScreen.kt`, `UsbSwitcherViewModel.kt`):** Tapping **Scan** or **Connect** displays a frosted Matrix overlay sliding up real hardware init steps (`ACCESS GRANTED` / `ACCESS DENIED`, Retry/Close on error, auto-dismiss on completion) with zero fake delays.
+- **Web Loading & IPv6/DNS/QUIC Fixes (`Mt7601uVpnPackets.kt`, `Mt7601uVpnService.kt`, `Mt7601uSessionEngine.kt`, `SpeedDebugConfig.kt`, `DebugSpeedScreen.kt`):**
+  - Switched bidirectional TCP MSS clamping to `effectiveTcpMssForMtu(mtu)` (`1320` at MTU `1400`, `1420` at MTU `1500`).
+  - Enabled DNS `AAAA` (`QTYPE=28`) suppression by default (`blockDnsAaaaEnabled = true`): immediately replies empty `NOERROR` on TX `AAAA` queries and strips stray `AAAA` answers on RX DNS responses with recomputed IPv4/UDP checksums.
+  - Added optional QUIC (`UDP 443`) fallback toggle (`dropQuicUdp443 = false` default) injecting ICMP Type 3 Code 3 Port Unreachable.
+  - Raised non-aggregated burst queue capacities (`512` VPN / `384` session engine, `640` buffer pool) while keeping `txAggregationEnabled`, `rxAggregationEnabled`, and `ampduAggregationEnabled` OFF by default (`false`).
+  - Expanded privacy-safe TCP failure tracking (`txRst`, `rxRst`, `SYN`/`data`/`FIN` timeouts, top failing ports & packet size buckets—never logging IPs or domains).
+- **Web Health Probe (`DiagnosticsEngine.kt`, `DiagnosticsScreen.kt`):** Added a dongle-bound HTTPS **Check Web Health** card testing `Google`, `YouTube`, `YouTube Search`, and `Cloudflare Trace` in **Advanced → Diagnostics** and **Copy report**.
+- **RTL8188FTV Stage-1 Refinements (`ChipDriverFramework.kt`):** Added optional read-only `REG_EFUSE_CTRL (0x0030)` probe and scoped `0BDA:F179` Stage-1 error reports to `DiagnosticDomain.USB_STAGE1`.
+
+### Version, Tests & Docs
+- Bumped `versionCode` to `42` and `versionName` to `"1.41"` in `app/build.gradle.kts`.
+- Updated `README.md`, `CHANGELOG.md`, `ExampleRobolectricTest.kt`, and added unit tests across `FailureDiagnosticsEngineTest.kt`, `GitHubUpdateCheckerTest.kt`, `DongleHistoryRepositoryTest.kt`, `Mt7601uVpnPacketsTest.kt`, `DiagnosticsAndTxQueueTest.kt`, and `ChipDriverFrameworkTest.kt`.
+
+---
+
 ## [1.40] - 2026-12-18
 
 ### Added — Dual-Repo GitHub Releases Auto-Updater & APK Installer (`GitHubUpdateChecker.kt`, `AndroidManifest.xml`, `file_paths.xml`, `SettingsScreen.kt`)

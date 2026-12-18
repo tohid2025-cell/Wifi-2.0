@@ -68,7 +68,7 @@ class Mt7601uSessionEngine(
         const val BEACON_LOSS_TIMEOUT_MS = 10_000L
         const val NO_RX_TIMEOUT_MS = 10_000L
         const val RX_BULK_TIMEOUT_MS = 250
-        const val TX_QUEUE_CAPACITY = 128
+        const val TX_QUEUE_CAPACITY = 384
         const val TX_URGENT_QUEUE_CAPACITY = 128
         const val TX_URB_IN_FLIGHT_COUNT = 16
         const val TX_VO_URB_IN_FLIGHT_COUNT = 8

@@ -628,6 +628,190 @@ class Mt7601uVpnPacketsTest {
         assertArrayEquals(ipPkt2, reasmRes.tunIpv4Packets.single().rawPacket)
     }
 
+    @Test
+    fun `effectiveTcpMssForMtu maps 1400 to 1320, 1500 to 1420, and floors at 536`() {
+        assertEquals(1320, Mt7601uVpnPackets.effectiveTcpMssForMtu(1400))
+        assertEquals(1420, Mt7601uVpnPackets.effectiveTcpMssForMtu(1500))
+        assertEquals(536, Mt7601uVpnPackets.effectiveTcpMssForMtu(576))
+    }
+
+    @Test
+    fun `dns AAAA queries return empty NOERROR reply and stray AAAA answers are stripped cleanly`() {
+        fun buildDnsQueryIpv4(qNameWire: ByteArray, qType: Int): ByteArray {
+            val dnsLen = 12 + qNameWire.size + 4
+            val udpLen = 8 + dnsLen
+            val totalLen = 20 + udpLen
+            val pkt = ByteArray(totalLen)
+            pkt[0] = 0x45
+            pkt[2] = ((totalLen ushr 8) and 0xFF).toByte()
+            pkt[3] = (totalLen and 0xFF).toByte()
+            pkt[8] = 64
+            pkt[9] = 17
+            ourIp.copyInto(pkt, 12)
+            offSubnetIp.copyInto(pkt, 16)
+            val ipSum = Mt7601uVpnPackets.computeInternetChecksum(pkt, 0, 20)
+            pkt[10] = ((ipSum ushr 8) and 0xFF).toByte()
+            pkt[11] = (ipSum and 0xFF).toByte()
+
+            // UDP src=51234, dst=53
+            pkt[20] = 0xC8.toByte(); pkt[21] = 0x22
+            pkt[22] = 0x00; pkt[23] = 53
+            pkt[24] = ((udpLen ushr 8) and 0xFF).toByte()
+            pkt[25] = (udpLen and 0xFF).toByte()
+
+            // DNS header: txId=0x4219, RD=1, QDCOUNT=1
+            pkt[28] = 0x42; pkt[29] = 0x19
+            pkt[30] = 0x01; pkt[31] = 0x00
+            pkt[32] = 0x00; pkt[33] = 0x01
+            qNameWire.copyInto(pkt, 40)
+            val qTail = 40 + qNameWire.size
+            pkt[qTail] = ((qType ushr 8) and 0xFF).toByte()
+            pkt[qTail + 1] = (qType and 0xFF).toByte()
+            pkt[qTail + 2] = 0x00; pkt[qTail + 3] = 0x01 // IN
+            val udpSum = Mt7601uVpnPackets.computeIpv4UdpChecksum(pkt, 0, 20, udpLen)
+            pkt[26] = ((udpSum ushr 8) and 0xFF).toByte()
+            pkt[27] = (udpSum and 0xFF).toByte()
+            return pkt
+        }
+
+        // www.youtube.com in wire format
+        val ytWire = byteArrayOf(
+            3, 'w'.code.toByte(), 'w'.code.toByte(), 'w'.code.toByte(),
+            7, 'y'.code.toByte(), 'o'.code.toByte(), 'u'.code.toByte(), 't'.code.toByte(), 'u'.code.toByte(), 'b'.code.toByte(), 'e'.code.toByte(),
+            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+            0,
+        )
+        val queryA = buildDnsQueryIpv4(ytWire, qType = 1)
+        assertFalse(Mt7601uVpnPackets.isDnsAaaaQueryIpv4(queryA))
+        assertNull(Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(queryA))
+
+        val queryAaaa = buildDnsQueryIpv4(ytWire, qType = 28)
+        assertTrue(Mt7601uVpnPackets.isDnsAaaaQueryIpv4(queryAaaa))
+        val emptyReply = Mt7601uVpnPackets.buildEmptyDnsNoErrorReplyIpv4(queryAaaa)!!
+        assertArrayEquals(offSubnetIp, emptyReply.copyOfRange(12, 16))
+        assertArrayEquals(ourIp, emptyReply.copyOfRange(16, 20))
+        assertEquals(53, ((emptyReply[20].toInt() and 0xFF) shl 8) or (emptyReply[21].toInt() and 0xFF))
+        assertEquals(0x42, emptyReply[28].toInt() and 0xFF)
+        assertEquals(0x19, emptyReply[29].toInt() and 0xFF)
+        assertTrue((emptyReply[30].toInt() and 0x80) != 0) // QR=1
+        assertEquals(0, emptyReply[31].toInt() and 0x0F) // RCODE=0 NOERROR
+        assertEquals(0, ((emptyReply[34].toInt() and 0xFF) shl 8) or (emptyReply[35].toInt() and 0xFF)) // ANCOUNT=0
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(emptyReply, 0, 20))
+
+        // Build DNS response containing compressed pointer QNAME + CNAME -> AAAA -> A
+        val qBytes = ytWire + byteArrayOf(0x00, 0x01, 0x00, 0x01)
+        val cnameTarget = byteArrayOf(
+            3, 'w'.code.toByte(), 'w'.code.toByte(), 'w'.code.toByte(),
+            0xC0.toByte(), 16, // pointer to youtube.com in question (12 + 4 = 16)
+        )
+        val cnameTargetOffset = 12 + qBytes.size + 12 // owner pointer (2B) + type/cls/ttl/rdlen (10B)
+        // RR1: CNAME (TYPE 5) -> cnameTarget
+        val rr1 = byteArrayOf(0xC0.toByte(), 12, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, cnameTarget.size.toByte()) + cnameTarget
+        // RR2: AAAA (TYPE 28) using pointer to cnameTarget
+        val rr2 = byteArrayOf(0xC0.toByte(), cnameTargetOffset.toByte(), 0x00, 28, 0x00, 0x01, 0, 0, 0, 60, 0, 16) + ByteArray(16) { 0x20 }
+        // RR3: A (TYPE 1) using pointer to cnameTarget
+        val rr3 = byteArrayOf(0xC0.toByte(), cnameTargetOffset.toByte(), 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 142.toByte(), 250.toByte(), 1, 2)
+
+        val dnsResp = ByteArray(12 + qBytes.size + rr1.size + rr2.size + rr3.size).apply {
+            this[0] = 0x42; this[1] = 0x19
+            this[2] = 0x81.toByte(); this[3] = 0x80.toByte() // QR=1, RD=1, RA=1
+            this[5] = 1 // QDCOUNT=1
+            this[7] = 3 // ANCOUNT=3
+            var p = 12
+            qBytes.copyInto(this, p); p += qBytes.size
+            rr1.copyInto(this, p); p += rr1.size
+            rr2.copyInto(this, p); p += rr2.size
+            rr3.copyInto(this, p)
+        }
+        val udpLen = 8 + dnsResp.size
+        val ipLen = 20 + udpLen
+        val rxDnsPkt = ByteArray(ipLen).apply {
+            this[0] = 0x45
+            this[2] = ((ipLen ushr 8) and 0xFF).toByte(); this[3] = (ipLen and 0xFF).toByte()
+            this[8] = 64; this[9] = 17
+            offSubnetIp.copyInto(this, 12); ourIp.copyInto(this, 16)
+            val ipSum = Mt7601uVpnPackets.computeInternetChecksum(this, 0, 20)
+            this[10] = ((ipSum ushr 8) and 0xFF).toByte(); this[11] = (ipSum and 0xFF).toByte()
+            this[20] = 0x00; this[21] = 53
+            this[22] = 0xC8.toByte(); this[23] = 0x22
+            this[24] = ((udpLen ushr 8) and 0xFF).toByte(); this[25] = (udpLen and 0xFF).toByte()
+            dnsResp.copyInto(this, 28)
+        }
+
+        val stripped = Mt7601uVpnPackets.stripDnsAaaaAnswersInIpv4(rxDnsPkt)!!
+        assertEquals(2, ((stripped[34].toInt() and 0xFF) shl 8) or (stripped[35].toInt() and 0xFF)) // ANCOUNT = 2 (CNAME + A)
+        // Verify A record IPv4 rdata (142.250.1.2) is preserved and IPv4 checksum is valid
+        assertArrayEquals(
+            byteArrayOf(142.toByte(), 250.toByte(), 1, 2),
+            stripped.copyOfRange(stripped.size - 4, stripped.size),
+        )
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(stripped, 0, 20))
+        // Stripping an already AAAA-free response returns null
+        assertNull(Mt7601uVpnPackets.stripDnsAaaaAnswersInIpv4(stripped))
+    }
+
+    @Test
+    fun `quic udp 443 port unreachable helper and expanded ConnectionFailureTracker preserve privacy`() {
+        val quicPkt = ByteArray(64).apply {
+            this[0] = 0x45
+            this[2] = 0x00; this[3] = 64
+            this[8] = 64; this[9] = 17
+            ourIp.copyInto(this, 12); offSubnetIp.copyInto(this, 16)
+            this[20] = 0xD0.toByte(); this[21] = 0x01
+            this[22] = 0x01; this[23] = 0xBB.toByte() // dstPort = 443
+            this[24] = 0x00; this[25] = 44
+        }
+        assertTrue(Mt7601uVpnPackets.isQuicUdp443Ipv4(quicPkt))
+        val portUnreach = Mt7601uVpnPackets.buildIcmpPortUnreachablePacket(quicPkt)!!
+        assertEquals(3, portUnreach[20].toInt() and 0xFF)
+        assertEquals(3, portUnreach[21].toInt() and 0xFF)
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(portUnreach, 0, 20))
+        assertEquals(0, Mt7601uVpnPackets.computeInternetChecksum(portUnreach, 20, portUnreach.size - 20))
+
+        val tracker = Mt7601uVpnPackets.ConnectionFailureTracker(
+            synTimeoutMs = 1_000L,
+            dataTimeoutMs = 2_000L,
+            finTimeoutMs = 1_000L,
+        )
+        fun makeTcpPkt(totalLen: Int, srcPort: Int, dstPort: Int, flags: Int, src: ByteArray = ourIp, dst: ByteArray = offSubnetIp): ByteArray {
+            return ByteArray(totalLen).apply {
+                this[0] = 0x45
+                this[2] = ((totalLen ushr 8) and 0xFF).toByte(); this[3] = (totalLen and 0xFF).toByte()
+                this[9] = 6
+                src.copyInto(this, 12); dst.copyInto(this, 16)
+                this[20] = ((srcPort ushr 8) and 0xFF).toByte(); this[21] = (srcPort and 0xFF).toByte()
+                this[22] = ((dstPort ushr 8) and 0xFF).toByte(); this[23] = (dstPort and 0xFF).toByte()
+                this[32] = 0x50
+                this[33] = flags.toByte()
+            }
+        }
+
+        // Flow 1: SYN timeout on port 443
+        tracker.onTxIpv4(makeTcpPkt(60, 50001, 443, 0x02), nowMs = 100L)
+        // Flow 2: Established large payload stall (>1200B) on port 443
+        tracker.onTxIpv4(makeTcpPkt(60, 50002, 443, 0x02), nowMs = 100L)
+        tracker.onRxIpv4(makeTcpPkt(60, 443, 50002, 0x12, src = offSubnetIp, dst = ourIp), nowMs = 120L)
+        tracker.onTxIpv4(makeTcpPkt(1380, 50002, 443, 0x18), nowMs = 130L)
+        // Flow 3: RX RST on port 80
+        tracker.onRxIpv4(makeTcpPkt(40, 80, 50003, 0x04, src = offSubnetIp, dst = ourIp), nowMs = 140L).also { rxRstDelta ->
+            assertEquals(1L, rxRstDelta.rxRstCount)
+        }
+        // Flow 4: TX RST on port 443
+        tracker.onTxIpv4(makeTcpPkt(40, 50004, 443, 0x04), nowMs = 150L).also { txRstDelta ->
+            assertEquals(1L, txRstDelta.txRstCount)
+        }
+
+        val expired = tracker.expireStale(nowMs = 3_000L)
+        assertEquals(1L, expired.synTimeoutCount)
+        assertEquals(1L, expired.dataTimeoutCount)
+        assertEquals(0L, expired.finTimeoutCount)
+        assertTrue(expired.portSummary!!.contains("443x"))
+        assertTrue(expired.sizeSummary!!.contains(">1200B"))
+        // Must never leak raw IP addresses in privacy-safe summaries
+        assertFalse(expired.portSummary.contains("8.8.8.8"))
+        assertFalse(expired.sizeSummary.contains("192.168"))
+    }
+
     private fun tcpChecksumWithPseudo(ip: ByteArray, tcpOff: Int, tcpLen: Int): Int {
         var sum = 0
         for (i in 12 until 20 step 2) {

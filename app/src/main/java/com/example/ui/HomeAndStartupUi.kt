@@ -8,7 +8,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -93,6 +95,9 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MatrixCodeBg
 import com.example.ui.theme.MatrixCodeBright
 import com.example.ui.theme.MatrixCodeTail
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.IconButton
+import com.example.usb.BringupOverlayState
 import com.example.usb.ChipDriverSupportLevel
 import com.example.usb.QuickConnectStatus
 import com.example.usb.ScannedWifiNetwork
@@ -102,8 +107,10 @@ import com.example.usb.SpeedTestRunner
 import com.example.usb.StartupInitState
 import com.example.usb.StartupInitStep
 import com.example.usb.StartupStepStatus
+import com.example.usb.SwitchPhase
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.VpnBridgeState
+import com.example.usb.sanitizeUsbDescriptorText
 import java.util.Locale
 import kotlin.random.Random
 import kotlinx.coroutines.delay
@@ -653,11 +660,20 @@ fun HomeConnectedHeroCard(
                     )
 
                     // Full connected SSID — NO truncation or ellipsis
+                    val isSwitchingMassStorage = state.isQuickScanOrConnectRunning ||
+                        state.phase is SwitchPhase.Switching ||
+                        state.phase is SwitchPhase.AwaitingReenumeration
+                    val safeWifiProduct = sanitizeUsbDescriptorText(state.targetWifiDevice?.productName)
+                    val safeMassProduct = sanitizeUsbDescriptorText(state.targetMassStorageDevice?.productName)
                     Text(
                         text = when {
                             fullSsidName != null -> fullSsidName
-                            state.targetWifiDevice != null -> state.targetWifiDevice.productName ?: "MediaTek MT7601U (148F:7601)"
-                            state.targetMassStorageDevice != null -> state.targetMassStorageDevice.productName ?: "Tap Scan Wi-Fi to switch & scan"
+                            state.targetWifiDevice != null -> safeWifiProduct ?: "MediaTek MT7601U (148F:7601)"
+                            state.targetMassStorageDevice != null -> if (isSwitchingMassStorage) {
+                                "Switching to Wi-Fi mode..."
+                            } else {
+                                safeMassProduct ?: "Tap Scan Wi-Fi to switch & scan"
+                            }
                             stage1OnlyChip != null -> stage1OnlyChip.knownChip?.chipName ?: stage1OnlyChip.vidPid
                             else -> "Plug in MT7601U dongle via OTG"
                         },
@@ -1037,3 +1053,176 @@ private fun HomeSpeedTile(
 
 private fun formatHomeMbps(value: Double): String =
     String.format(Locale.US, "%.2f Mbps", value)
+
+@Composable
+fun BringupMatrixOverlay(
+    overlayState: BringupOverlayState,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    onCopySummaryLogs: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = overlayState.visible,
+        enter = slideInVertically(
+            animationSpec = spring(
+                dampingRatio = 0.88f,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+            initialOffsetY = { fullHeight -> fullHeight },
+        ) + fadeIn(),
+        exit = slideOutVertically(
+            targetOffsetY = { fullHeight -> fullHeight },
+        ) + fadeOut(),
+        modifier = modifier,
+    ) {
+        val animationActive = overlayState.visible && !overlayState.completed && !overlayState.hasError
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xB8060D16))
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .testTag("bringup_matrix_overlay"),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            MatrixCodeRainBackground(
+                running = animationActive,
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            GlassCard(
+                modifier = Modifier
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                shape = RoundedCornerShape(20.dp),
+                accentBorderColor = if (overlayState.hasError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.tertiary
+                },
+                accentBorderAlpha = 0.72f,
+                containerColor = GlassCardFill.copy(alpha = 0.88f),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 560.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Usb,
+                                contentDescription = null,
+                                tint = if (overlayState.hasError) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.tertiary
+                                },
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = overlayState.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = when {
+                                        overlayState.hasError -> "Initialization stopped"
+                                        overlayState.completed -> "Adapter ready"
+                                        else -> "Running hardware startup steps..."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (overlayState.hasError || overlayState.completed) {
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("bringup_overlay_close_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close startup overlay",
+                                )
+                            }
+                        }
+                    }
+
+                    overlayState.steps.forEach { step ->
+                        AnimatedVisibility(
+                            visible = true,
+                            enter = slideInVertically(
+                                animationSpec = spring(
+                                    dampingRatio = 0.86f,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                                initialOffsetY = { h -> h / 2 + 24 },
+                            ) + fadeIn(),
+                        ) {
+                            StartupStepCard(step = step)
+                        }
+                    }
+
+                    if (overlayState.hasError) {
+                        overlayState.errorReport?.let { report ->
+                            FailureDiagnosticsCard(
+                                report = report,
+                                onCopySummary = onCopySummaryLogs,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (overlayState.canRetry) {
+                                Button(
+                                    onClick = onRetry,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("bringup_overlay_retry_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(text = stringResource(R.string.action_retry_step))
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("bringup_overlay_dismiss_button"),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text(text = "Close")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -7,8 +7,10 @@ import com.example.usb.DongleHistoryRepository
 import com.example.usb.UsbDeviceSummary
 import com.example.usb.UsbEndpointSummary
 import com.example.usb.UsbInterfaceSummary
+import com.example.usb.sanitizeUsbDescriptorText
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -108,4 +110,23 @@ class DongleHistoryRepositoryTest {
         deviceProtocol = 0,
         usbVersion = "2.00",
     )
+
+    @Test
+    fun sanitizeUsbDescriptorText_removesCorruptedGlyphsAndPreservesValidStrings() {
+        assertEquals(null, sanitizeUsbDescriptorText("Љ"))
+        assertEquals(null, sanitizeUsbDescriptorText("802.11 n WLANЉ"))
+        assertEquals(null, sanitizeUsbDescriptorText("A\uFFFD\u0007B"))
+        assertEquals("MediaTek MT7601U", sanitizeUsbDescriptorText("  MediaTek\u0007   MT7601U  "))
+
+        val storageWithGlyph = sampleDevice(
+            vid = 0x148F,
+            pid = 0x2878,
+            manufacturer = "MediaTekЉ",
+            product = "Mass Storage\uFFFD",
+        )
+        val recorded = DongleHistoryRepository.recordConnectedDevices(context, listOf(storageWithGlyph), nowMs = 2_000L)
+        assertEquals(1, recorded.size)
+        assertEquals(null, recorded[0].manufacturerName)
+        assertEquals(null, recorded[0].productName)
+    }
 }

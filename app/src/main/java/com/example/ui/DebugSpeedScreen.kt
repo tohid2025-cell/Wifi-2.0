@@ -477,6 +477,18 @@ private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
                 onCheckedChange = SpeedDebugController::setHtRatesEnabled,
                 testTag = "toggle_ht_rates",
             )
+            ToggleOptionRow(
+                label = stringResource(R.string.toggle_block_dns_aaaa),
+                checked = settings.blockDnsAaaaEnabled,
+                onCheckedChange = SpeedDebugController::setBlockDnsAaaaEnabled,
+                testTag = "toggle_block_dns_aaaa",
+            )
+            ToggleOptionRow(
+                label = stringResource(R.string.toggle_drop_quic_udp443),
+                checked = settings.dropQuicUdp443,
+                onCheckedChange = SpeedDebugController::setDropQuicUdp443,
+                testTag = "toggle_drop_quic_udp443",
+            )
         }
     }
 }

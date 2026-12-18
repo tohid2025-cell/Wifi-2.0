@@ -207,14 +207,13 @@ fun Mt7601uQuickConnectCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Clean Header: Networks count, Hidden Network dialog trigger, & Scan Wi-Fi button
-            Row(
+            // Clean Header: Title on its own line, Hidden network + Scan Wi-Fi buttons on the row below
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -228,12 +227,15 @@ fun Mt7601uQuickConnectCard(
                         text = "Wi-Fi Networks (${state.scannedNetworks.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
                     TextButton(
                         onClick = {
@@ -244,7 +246,7 @@ fun Mt7601uQuickConnectCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("hidden_network_button"),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
@@ -255,6 +257,7 @@ fun Mt7601uQuickConnectCard(
                         Text(
                             text = stringResource(R.string.action_hidden_network),
                             style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
                         )
                     }
 
@@ -268,7 +271,7 @@ fun Mt7601uQuickConnectCard(
                             .minimumInteractiveComponentSize()
                             .testTag("quick_scan_button"),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     ) {
                         if (qStatus is QuickConnectStatus.Scanning) {
                             CircularProgressIndicator(
@@ -283,12 +286,16 @@ fun Mt7601uQuickConnectCard(
                             )
                         }
                         Spacer(Modifier.width(6.dp))
-                        Text(text = stringResource(R.string.action_scan_wifi))
+                        Text(
+                            text = stringResource(R.string.action_scan_wifi),
+                            maxLines = 1,
+                        )
                     }
                 }
             }
 
-            if (qStatus !is QuickConnectStatus.Idle) {
+            // Do NOT show duplicate green Connected banner below the hero card
+            if (qStatus !is QuickConnectStatus.Idle && qStatus !is QuickConnectStatus.Connected) {
                 QuickConnectStatusBanner(status = qStatus)
             }
 
