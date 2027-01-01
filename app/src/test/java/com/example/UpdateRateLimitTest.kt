@@ -348,11 +348,11 @@ class UpdateRateLimitTest {
             val parsed = GitHubRepoConfig.parseUpdateJson("tohid2025-cell/Wifi-", rawJson)
             assertNotNull("GitHubUpdateChecker failed to parse generated update.json: $rawJson", parsed)
             parsed!!
-            assertEquals("1.50", parsed.cleanVersionLabel)
-            assertEquals("v1.50", parsed.tagName)
-            assertEquals(51, parsed.parsedVersionCode)
+            assertEquals("1.51.1", parsed.cleanVersionLabel)
+            assertEquals("v1.51.1", parsed.tagName)
+            assertEquals(53, parsed.parsedVersionCode)
             assertEquals(
-                "https://github.com/tohid2025-cell/Wifi-/releases/download/v1.50/USB-Switcher-v1.50.apk",
+                "https://github.com/tohid2025-cell/Wifi-/releases/download/v1.51.1/USB-Switcher-v1.51.1.apk",
                 parsed.apkDownloadUrl,
             )
             assertEquals(dummyApk.length(), parsed.apkSizeBytes)

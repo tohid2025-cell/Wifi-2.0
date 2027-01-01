@@ -4,6 +4,24 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.51.1] - 2026-12-31
+
+### Fixed — রিলিজ সাইনিং কী, APK সাইজ কমানো ও বিল্ড ফিক্স (Build & Signing Only)
+
+| English | বাংলা (Bengali) |
+| --- | --- |
+| **Release Keystore Synced from `Wifi-` (`app/release.keystore`, `app/release.keystore.sha256`, `keystore.properties`):** Copied the permanent release keystore, expected SHA-256 fingerprint, and properties file from `tohid2025-cell/Wifi-` without generating a new key or modifying `debug.keystore`. Note: `signingConfigs` in `app/build.gradle.kts` was kept unchanged to preserve the AI Studio build configuration; the release APK was signed with `app/release.keystore` via Gradle `-Pandroid.injected.signing.*` properties. | **`Wifi-` থেকে স্থায়ী রিলিজ কিস্টোর কপি (`app/release.keystore`, `app/release.keystore.sha256`, `keystore.properties`):** নতুন কী তৈরি না করে এবং `debug.keystore` অপরিবর্তিত রেখে `tohid2025-cell/Wifi-` থেকে স্থায়ী রিলিজ কিস্টোর, SHA-256 ফিঙ্গারপ্রিন্ট ও প্রপার্টিজ ফাইল কপি করা হয়েছে। নোট: AI Studio-এর বিল্ড কনফিগারেশন ঠিক রাখতে `app/build.gradle.kts`-এর `signingConfigs` অপরিবর্তিত রাখা হয়েছে; Gradle `-Pandroid.injected.signing.*` প্রপার্টি দিয়ে `app/release.keystore` ব্যবহার করে রিলিজ APK সাইন করা হয়েছে। |
+| **Release Minification & Shrinking (`app/build.gradle.kts`, `app/proguard-rules.pro`):** Enabled `isMinifyEnabled = true` and `isShrinkResources = true` for `buildTypes.release` (keeping `-keepattributes SourceFile,LineNumberTable` for readable stack traces). Built `assembleRelease` instead of debug, reducing APK size from **20.93 MB** (`21,948,560` bytes, debug) to **3.42 MB** (`3,590,211` bytes, signed release — smaller than `Wifi-` v1.49's unminified `14,574,866` bytes). | **রিলিজ মিনিফিকেশন ও রিসোর্স শ্রিঙ্কিং (`app/build.gradle.kts`, `app/proguard-rules.pro`):** `buildTypes.release`-এ `isMinifyEnabled = true` ও `isShrinkResources = true` চালু করা হয়েছে (স্ট্যাক ট্রেস পড়ার সুবিধার জন্য `-keepattributes SourceFile,LineNumberTable` রাখা হয়েছে)। ডিবাগের বদলে `assembleRelease` বিল্ড করায় APK সাইজ **20.93 MB** (`21,948,560` বাইট, ডিবাগ) থেকে কমে **3.42 MB** (`3,590,211` বাইট, সাইনড রিলিজ — `Wifi-` v1.49-এর `14,574,866` বাইটের চেয়েও ছোট) হয়েছে। |
+| **QR Scanner Dependency Kept (`play-services-code-scanner`):** Kept `implementation(libs.play.services.code.scanner)` because `Mt7601uQuickConnectCard.kt` actively uses `GmsBarcodeScannerOptions` / `GmsBarcodeScanning` (and `AndroidManifest.xml` declares `barcode_ui`). | **QR স্ক্যানার ডিপেন্ডেন্সি রাখা হয়েছে (`play-services-code-scanner`):** `Mt7601uQuickConnectCard.kt`-এ `GmsBarcodeScannerOptions` ও `GmsBarcodeScanning` ব্যবহৃত হচ্ছে (এবং `AndroidManifest.xml`-এ `barcode_ui` রয়েছে), তাই `implementation(libs.play.services.code.scanner)` রাখা হয়েছে। |
+
+### Version, Verification & Notes
+- Bumped `versionCode` to `53` and `versionName` to `"1.51.1"` in `app/build.gradle.kts`, `update.json` (generated from the real signed release APK with `make_update_json.py`), `ExampleRobolectricTest.kt`, and `UpdateRateLimitTest.kt`.
+- **Signing Certificate SHA-256 (verified via `apksigner verify --print-certs`):** `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34` — exact match with `Wifi-` v1.49.
+- **No feature changes** in v1.51.1 (build and signing fix only).
+- **বাংলা:** `versionCode` `51 → 53` ও `versionName` `"1.50" → "1.51.1"` করা হয়েছে। `apksigner` যাচাইয়ে রিলিজ APK-এর সিগনেচার `Wifi-` v1.49-এর সাথে হুবহু মিলেছে (`FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`)। কোনো নতুন ফিচার পরিবর্তন নেই।
+
+---
+
 ## [1.50] - 2026-12-31
 
 ### Added — স্ক্যানে WPS শনাক্তকরণ, ব্যাজ ও Settings টগল (v1.50 Option A)
