@@ -17,11 +17,19 @@ object WifiNetworkListMerger {
             var channel: Int,
             var rssiDbm: Int,
             var isSecured: Boolean,
+            var wpsEnabled: Boolean,
         )
 
         val byBssid = LinkedHashMap<String, MutableAp>()
 
-        fun absorb(ssid: String, bssid: String, channel: Int, rssiDbm: Int, isSecured: Boolean) {
+        fun absorb(
+            ssid: String,
+            bssid: String,
+            channel: Int,
+            rssiDbm: Int,
+            isSecured: Boolean,
+            wpsEnabled: Boolean,
+        ) {
             val cleanSsid = ssid.trim().ifEmpty { "<hidden>" }
             val existing = byBssid[bssid]
             if (existing == null) {
@@ -31,6 +39,7 @@ object WifiNetworkListMerger {
                     channel = channel,
                     rssiDbm = rssiDbm,
                     isSecured = isSecured,
+                    wpsEnabled = wpsEnabled,
                 )
             } else {
                 if (existing.ssid == "<hidden>" && cleanSsid != "<hidden>") {
@@ -41,14 +50,15 @@ object WifiNetworkListMerger {
                     existing.channel = channel
                 }
                 existing.isSecured = existing.isSecured || isSecured
+                existing.wpsEnabled = existing.wpsEnabled || wpsEnabled
             }
         }
 
         passiveResult?.networks?.forEach { net ->
-            absorb(net.ssid, net.bssid, net.channel, net.rssiDbm, net.isSecured)
+            absorb(net.ssid, net.bssid, net.channel, net.rssiDbm, net.isSecured, net.wpsEnabled)
         }
         activeResult?.responders?.forEach { resp ->
-            absorb(resp.ssid, resp.bssid, resp.channel, resp.rssiDbm, resp.isSecured)
+            absorb(resp.ssid, resp.bssid, resp.channel, resp.rssiDbm, resp.isSecured, resp.wpsEnabled)
         }
 
         // Group named SSIDs across multiple BSSIDs by strongest signal so list stays tidy
@@ -64,6 +74,7 @@ object WifiNetworkListMerger {
                 rssiDbm = ap.rssiDbm,
                 isSecured = ap.isSecured,
                 hasSavedPassword = hasSaved,
+                wpsEnabled = ap.wpsEnabled,
             )
             val prev = byKey[key]
             if (prev == null) {
@@ -76,6 +87,7 @@ object WifiNetworkListMerger {
                     rssiDbm = maxOf(prev.rssiDbm, candidate.rssiDbm),
                     isSecured = prev.isSecured || candidate.isSecured,
                     hasSavedPassword = prev.hasSavedPassword || candidate.hasSavedPassword,
+                    wpsEnabled = prev.wpsEnabled || candidate.wpsEnabled,
                 )
             }
         }

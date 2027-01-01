@@ -6,6 +6,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+data class SpeedTestHistoryEntry(
+    val timestampMs: Long,
+    val downloadMbps: Double,
+    val uploadMbps: Double,
+    val summary: String,
+    val succeeded: Boolean,
+)
+
 data class SpeedDebugSettings(
     val parallelRxUrbs: Boolean = false,
     val txBatchQueue: Boolean = false,
@@ -75,7 +83,8 @@ data class SpeedDebugTelemetry(
     val speedTestPhase: String = "Idle",
     val speedTestDownloadMbps: Double = 0.0,
     val speedTestUploadMbps: Double = 0.0,
-    val speedTestSummary: String = "Tap Start Speed Test to measure throughput.",
+    val speedTestSummary: String = "Tap Start Dongle Speed Test to measure throughput.",
+    val speedTestHistory: List<SpeedTestHistoryEntry> = emptyList(),
     val lastOneSecSummary: String = "",
     val txAckOrDnsDrops: Long = 0L,
     val txDnsPackets: Long = 0L,
@@ -331,6 +340,9 @@ object SpeedDebugController {
 
     private const val MAX_RX_CSUM_SAMPLES = 6
     private val rxChecksumSampleList = ArrayDeque<String>(MAX_RX_CSUM_SAMPLES)
+
+    private const val MAX_SPEED_TEST_HISTORY = 20
+    private val speedTestHistoryList = ArrayDeque<SpeedTestHistoryEntry>(MAX_SPEED_TEST_HISTORY)
 
     private data class SustainedSecondBucket(
         val atMs: Long,
@@ -1018,6 +1030,7 @@ object SpeedDebugController {
                 ampduTxActive = currentAmpduTxActive,
                 ampduTxWindow = currentAmpduTxWindow,
                 ampduRxActive = currentAmpduRxActive,
+                speedTestHistory = synchronized(speedTestHistoryList) { speedTestHistoryList.toList() },
             )
             updatedSnapshot = next
             next
@@ -1039,9 +1052,32 @@ object SpeedDebugController {
                 speedTestDownloadMbps = downloadMbps ?: current.speedTestDownloadMbps,
                 speedTestUploadMbps = uploadMbps ?: current.speedTestUploadMbps,
                 speedTestSummary = summary ?: current.speedTestSummary,
+                speedTestHistory = synchronized(speedTestHistoryList) { speedTestHistoryList.toList() },
                 peakTxMbps = maxOf(current.peakTxMbps, uploadMbps ?: 0.0),
                 peakRxMbps = maxOf(current.peakRxMbps, downloadMbps ?: 0.0),
             )
+        }
+    }
+
+    fun recordSpeedTestResult(entry: SpeedTestHistoryEntry) {
+        val snapshot = synchronized(speedTestHistoryList) {
+            speedTestHistoryList.addFirst(entry)
+            while (speedTestHistoryList.size > MAX_SPEED_TEST_HISTORY) {
+                speedTestHistoryList.removeLast()
+            }
+            speedTestHistoryList.toList()
+        }
+        _telemetry.update { current ->
+            current.copy(speedTestHistory = snapshot)
+        }
+    }
+
+    fun clearSpeedTestHistory() {
+        synchronized(speedTestHistoryList) {
+            speedTestHistoryList.clear()
+        }
+        _telemetry.update { current ->
+            current.copy(speedTestHistory = emptyList())
         }
     }
 
@@ -1136,6 +1172,7 @@ object SpeedDebugController {
                 speedTestDownloadMbps = it.speedTestDownloadMbps,
                 speedTestUploadMbps = it.speedTestUploadMbps,
                 speedTestSummary = it.speedTestSummary,
+                speedTestHistory = it.speedTestHistory,
             )
         }
     }

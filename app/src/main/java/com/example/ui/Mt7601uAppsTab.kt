@@ -1,7 +1,7 @@
 package com.example.ui
 
 import android.content.pm.PackageManager
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,22 +26,37 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,9 +72,13 @@ import androidx.core.graphics.drawable.toBitmap
 import com.example.R
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.AppTrafficEntry
 import com.example.usb.AppsTrafficSnapshot
+import com.example.usb.InstalledAppItem
+import com.example.usb.VpnAppRoutingMode
+import com.example.usb.VpnAppRoutingUiState
 import java.util.Locale
 
 object AppsTrafficFormatters {
@@ -83,16 +102,56 @@ object AppsTrafficFormatters {
     }
 }
 
+private enum class AppsSubTab {
+    VPN_ROUTING,
+    LIVE_TRAFFIC,
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Mt7601uAppsTab(
     snapshot: AppsTrafficSnapshot,
     onToggleBlockApp: (packageName: String, uid: Int, blocked: Boolean) -> Unit,
     onUnblockAll: () -> Unit,
+    routingState: VpnAppRoutingUiState = VpnAppRoutingUiState(),
+    onSetRoutingMode: (VpnAppRoutingMode) -> Unit = {},
+    onToggleAppVpnRouting: (packageName: String, routeThroughDongle: Boolean) -> Unit = { _, _ -> },
+    onResetVpnRouting: () -> Unit = {},
+    onReconnectToApplyRouting: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val pm = remember(context) { context.packageManager }
     val blockedCount = snapshot.blockedPackages.size
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var subTab by rememberSaveable { mutableStateOf(AppsSubTab.VPN_ROUTING) }
+
+    val cleanQuery = searchQuery.trim().lowercase(Locale.US)
+    val trafficByPkg = remember(snapshot.entries) {
+        snapshot.entries.associateBy { it.packageName }
+    }
+
+    val filteredInstalledApps = remember(routingState.installedApps, cleanQuery) {
+        if (cleanQuery.isEmpty()) {
+            routingState.installedApps
+        } else {
+            routingState.installedApps.filter { app ->
+                app.appName.lowercase(Locale.US).contains(cleanQuery) ||
+                    app.packageName.lowercase(Locale.US).contains(cleanQuery)
+            }
+        }
+    }
+
+    val filteredTrafficEntries = remember(snapshot.entries, cleanQuery) {
+        if (cleanQuery.isEmpty()) {
+            snapshot.entries
+        } else {
+            snapshot.entries.filter { entry ->
+                entry.appName.lowercase(Locale.US).contains(cleanQuery) ||
+                    entry.packageName.lowercase(Locale.US).contains(cleanQuery)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -107,31 +166,516 @@ fun Mt7601uAppsTab(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item(key = "apps_header") {
-                AppsTrafficHeaderCard(
+            item(key = "apps_routing_header") {
+                VpnAppRoutingHeaderCard(
+                    routingState = routingState,
                     snapshot = snapshot,
-                    blockedCount = blockedCount,
-                    onUnblockAll = onUnblockAll,
+                    subTab = subTab,
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = { searchQuery = it },
+                    onSelectSubTab = { subTab = it },
+                    onSetRoutingMode = onSetRoutingMode,
+                    onResetVpnRouting = onResetVpnRouting,
+                    onReconnectToApply = onReconnectToApplyRouting,
                 )
             }
 
-            if (snapshot.entries.isEmpty()) {
-                item(key = "apps_empty") {
-                    AppsTrafficEmptyCard()
+            if (routingState.needsReconnectToApply) {
+                item(key = "apps_reconnect_banner") {
+                    GlassCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("apps_reconnect_banner"),
+                        shape = RoundedCornerShape(16.dp),
+                        accentBorderColor = MaterialTheme.colorScheme.secondary,
+                        accentBorderAlpha = 0.72f,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.title_vpn_routing_reconnect_needed),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = stringResource(R.string.body_vpn_routing_reconnect_needed),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Button(
+                                onClick = onReconnectToApplyRouting,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondary,
+                                    contentColor = MaterialTheme.colorScheme.onSecondary,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("apps_reconnect_apply_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_reconnect_vpn_apply))
+                            }
+                        }
+                    }
                 }
-            } else {
-                items(
-                    items = snapshot.entries,
-                    key = { entry -> "${entry.uid}_${entry.packageName}" },
-                ) { entry ->
-                    AppTrafficEntryCard(
-                        entry = entry,
-                        pm = pm,
-                        onToggleBlock = { blocked ->
-                            onToggleBlockApp(entry.packageName, entry.uid, blocked)
-                        },
+            }
+
+            when (subTab) {
+                AppsSubTab.VPN_ROUTING -> {
+                    if (filteredInstalledApps.isEmpty()) {
+                        item(key = "apps_routing_empty") {
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                    Text(
+                                        text = if (cleanQuery.isNotEmpty()) {
+                                            "No installed apps match \"$searchQuery\""
+                                        } else {
+                                            "No launchable apps found"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(
+                            items = filteredInstalledApps,
+                            key = { item -> "route_${item.packageName}" },
+                        ) { app ->
+                            InstalledAppRoutingCard(
+                                app = app,
+                                mode = routingState.mode,
+                                liveTraffic = trafficByPkg[app.packageName],
+                                pm = pm,
+                                onToggleRouteThroughDongle = { routeViaDongle ->
+                                    onToggleAppVpnRouting(app.packageName, routeViaDongle)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                AppsSubTab.LIVE_TRAFFIC -> {
+                    item(key = "apps_header") {
+                        AppsTrafficHeaderCard(
+                            snapshot = snapshot,
+                            blockedCount = blockedCount,
+                            onUnblockAll = onUnblockAll,
+                        )
+                    }
+
+                    if (filteredTrafficEntries.isEmpty()) {
+                        item(key = "apps_empty") {
+                            AppsTrafficEmptyCard()
+                        }
+                    } else {
+                        items(
+                            items = filteredTrafficEntries,
+                            key = { entry -> "${entry.uid}_${entry.packageName}" },
+                        ) { entry ->
+                            AppTrafficEntryCard(
+                                entry = entry,
+                                pm = pm,
+                                onToggleBlock = { blocked ->
+                                    onToggleBlockApp(entry.packageName, entry.uid, blocked)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VpnAppRoutingHeaderCard(
+    routingState: VpnAppRoutingUiState,
+    snapshot: AppsTrafficSnapshot,
+    subTab: AppsSubTab,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectSubTab: (AppsSubTab) -> Unit,
+    onSetRoutingMode: (VpnAppRoutingMode) -> Unit,
+    onResetVpnRouting: () -> Unit,
+    onReconnectToApply: () -> Unit,
+) {
+    val routedCount = routingState.installedApps.count { it.routesThroughDongle }
+    val phoneBypassCount = routingState.installedApps.size - routedCount
+    val isCustomized = routingState.mode != VpnAppRoutingMode.ALL_APPS ||
+        routingState.bypassedPackages.isNotEmpty() ||
+        routingState.selectedPackages.isNotEmpty()
+
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vpn_app_routing_header_card"),
+        shape = RoundedCornerShape(18.dp),
+        accentBorderColor = MaterialTheme.colorScheme.primary,
+        accentBorderAlpha = 0.42f,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    GlassSurface(
+                        shape = RoundedCornerShape(12.dp),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VpnLock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(8.dp)
+                                .size(22.dp),
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = stringResource(R.string.title_per_app_vpn_control),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "$routedCount via Dongle VPN · $phoneBypassCount via Phone network",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (isCustomized) {
+                    TextButton(
+                        onClick = onResetVpnRouting,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("apps_reset_routing_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reset")
+                    }
+                }
+            }
+
+            // Mode selector: All apps vs Selected apps only
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = routingState.mode == VpnAppRoutingMode.ALL_APPS,
+                    onClick = { onSetRoutingMode(VpnAppRoutingMode.ALL_APPS) },
+                    label = { Text(stringResource(R.string.label_vpn_mode_all_apps)) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("vpn_mode_all_apps_chip"),
+                )
+                FilterChip(
+                    selected = routingState.mode == VpnAppRoutingMode.SELECTED_APPS_ONLY,
+                    onClick = { onSetRoutingMode(VpnAppRoutingMode.SELECTED_APPS_ONLY) },
+                    label = { Text(stringResource(R.string.label_vpn_mode_selected_only)) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("vpn_mode_selected_only_chip"),
+                )
+            }
+
+            Text(
+                text = if (routingState.mode == VpnAppRoutingMode.ALL_APPS) {
+                    "All apps go through the MT7601U dongle VPN by default. Switch off any app to route it through your phone's mobile data / Wi-Fi instead."
+                } else {
+                    "Only switched-on apps go through the MT7601U dongle VPN; all other apps use your phone's normal network."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                singleLine = true,
+                placeholder = { Text("Search installed apps or packages...") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
                     )
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onSearchQueryChange("") },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear search",
+                            )
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("apps_search_input"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = subTab == AppsSubTab.VPN_ROUTING,
+                    onClick = { onSelectSubTab(AppsSubTab.VPN_ROUTING) },
+                    label = { Text("Per-App Routing (${routingState.installedApps.size})") },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("apps_subtab_routing"),
+                )
+                FilterChip(
+                    selected = subTab == AppsSubTab.LIVE_TRAFFIC,
+                    onClick = { onSelectSubTab(AppsSubTab.LIVE_TRAFFIC) },
+                    label = { Text("Traffic & Block (${snapshot.entries.size})") },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("apps_subtab_traffic"),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstalledAppRoutingCard(
+    app: InstalledAppItem,
+    mode: VpnAppRoutingMode,
+    liveTraffic: AppTrafficEntry?,
+    pm: PackageManager,
+    onToggleRouteThroughDongle: (Boolean) -> Unit,
+) {
+    val iconBitmap: ImageBitmap? = remember(app.packageName) {
+        runCatching {
+            pm.getApplicationIcon(app.packageName).toBitmap(width = 96, height = 96).asImageBitmap()
+        }.getOrNull()
+    }
+
+    val accentColor = if (app.routesThroughDongle) {
+        MaterialTheme.colorScheme.tertiary
+    } else {
+        MaterialTheme.colorScheme.secondary
+    }
+
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("installed_app_routing_card_${app.packageName}"),
+        shape = RoundedCornerShape(16.dp),
+        accentBorderColor = accentColor,
+        accentBorderAlpha = if (app.routesThroughDongle) 0.42f else 0.28f,
+        containerColor = if (app.routesThroughDongle) {
+            GlassCardFill.copy(alpha = 0.68f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.34f)
+        },
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (iconBitmap != null) {
+                    Image(
+                        bitmap = iconBitmap,
+                        contentDescription = app.appName,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Android,
+                                contentDescription = app.appName,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
                 }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = app.appName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (app.isSelfApp) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.badge_self_app),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = app.packageName,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (app.routesThroughDongle) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = if (app.routesThroughDongle) {
+                                        Icons.Rounded.VpnLock
+                                    } else {
+                                        Icons.Rounded.PhoneAndroid
+                                    },
+                                    contentDescription = null,
+                                    tint = if (app.routesThroughDongle) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    },
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = if (app.routesThroughDongle) "Dongle VPN" else "Phone network",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (app.routesThroughDongle) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    },
+                                )
+                            }
+                        }
+
+                        if (liveTraffic != null && (liveTraffic.txBytes > 0L || liveTraffic.rxBytes > 0L)) {
+                            Text(
+                                text = "↓ ${AppsTrafficFormatters.formatBytes(liveTraffic.rxBytes)} · ↑ ${AppsTrafficFormatters.formatBytes(liveTraffic.txBytes)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Switch(
+                    checked = app.routesThroughDongle,
+                    onCheckedChange = { checked ->
+                        if (!app.isSelfApp) {
+                            onToggleRouteThroughDongle(checked)
+                        }
+                    },
+                    enabled = !app.isSelfApp,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("vpn_route_switch_${app.packageName}"),
+                )
             }
         }
     }
@@ -173,7 +717,7 @@ private fun AppsTrafficHeaderCard(
                         color = MaterialTheme.colorScheme.primaryContainer,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Apps,
+                            imageVector = Icons.Rounded.Security,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
@@ -352,12 +896,6 @@ private fun AppTrafficEntryCard(
                 pm.getApplicationIcon(entry.packageName).toBitmap(width = 96, height = 96).asImageBitmap()
             }.getOrNull()
         }
-    }
-
-    val borderColor = if (entry.isBlocked) {
-        MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
-    } else {
-        MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
     }
 
     GlassCard(

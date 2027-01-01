@@ -21,10 +21,17 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import android.content.pm.PackageInstaller
 import com.example.BuildConfig
+import com.example.update.ApkInstallDiagnostics
+import com.example.update.ApkInstallEventBus
+import com.example.update.ApkInstallVerifier
 import com.example.update.ApkUpdateInstaller
 import com.example.update.GitHubRepoConfig
 import com.example.update.GitHubUpdateOutcome
+import com.example.update.PackageInstallerCallbackEvent
+import com.example.update.UpdateCooldownState
+import com.example.update.UpdateCooldownStateMachine
 import com.example.update.UpdateErrorKind
 import com.example.update.UpdateUiState
 import java.io.File
@@ -110,44 +117,80 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     private var quickConnectOwnsFlow: Boolean = false
     @Volatile
     private var step1AwaitingSummary: Boolean = false
-
-    private val initialRememberPassphrase = PassphraseKeystore.isRememberEnabled(appContext)
-    private val initialVault = if (initialRememberPassphrase) {
-        PassphraseKeystore.loadSavedVault(appContext)
-    } else {
-        PassphraseKeystore.SavedWifiVault()
-    }
-    private val initialSavedSsids = initialVault.credentialsBySsid.keys
-    private val initialTargetSsid = initialVault.lastSsid?.takeIf { it.isNotBlank() }
-        ?: Mt7601uMgmtFrames.TARGET_SSID
-    private val initialDecryptedPassphrase = if (initialRememberPassphrase) {
-        initialVault.credentialsBySsid[initialTargetSsid]
-            ?: PassphraseKeystore.loadDecrypted(appContext).orEmpty()
-    } else {
-        ""
-    }
-    private val initialHasSavedPassphrase = PassphraseKeystore.hasSavedPassphrase(appContext)
+    @Volatile
+    private var activeInstallSessionId: Int = -1
+    @Volatile
+    private var currentActiveStage: String = "App startup"
+    private var updateCooldownJob: Job? = null
+    private var anrWatchdog: AnrWatchdog? = null
 
     private val _uiState = MutableStateFlow(
         UsbSwitcherUiState(
             isUsbHostSupported = appContext.packageManager.hasSystemFeature(
                 PackageManager.FEATURE_USB_HOST,
             ),
-            openAuthAssocTargetSsid = initialTargetSsid,
-            wpa2Passphrase = initialDecryptedPassphrase,
-            savePassphraseEncrypted = initialRememberPassphrase,
-            hasSavedEncryptedPassphrase = initialHasSavedPassphrase,
-            savedSsids = initialSavedSsids,
+            openAuthAssocTargetSsid = Mt7601uMgmtFrames.TARGET_SSID,
+            wpa2Passphrase = "",
+            savePassphraseEncrypted = true,
+            hasSavedEncryptedPassphrase = false,
+            savedSsids = emptySet(),
             quickConnectStatus = QuickConnectStatus.Idle,
             keepRunningInBackground = BackgroundPersistencePrefs.isKeepRunningInBackground(appContext),
+            floatingSignalBubbleEnabled = BackgroundPersistencePrefs.isFloatingBubbleEnabled(appContext),
+            floatingBubbleSizeDp = BackgroundPersistencePrefs.getFloatingBubbleSizeDp(appContext),
+            floatingBubbleStyle = BackgroundPersistencePrefs.getFloatingBubbleStyle(appContext),
+            floatingBubbleVisibilityMode = BackgroundPersistencePrefs.getFloatingBubbleVisibilityMode(appContext),
+            floatingBubbleShowSpeed = BackgroundPersistencePrefs.isFloatingBubbleShowSpeed(appContext),
+            floatingBubbleSpeedMode = BackgroundPersistencePrefs.getFloatingBubbleSpeedMode(appContext),
+            floatingBubbleSpeedTextSize = BackgroundPersistencePrefs.getFloatingBubbleSpeedTextSize(appContext),
+            dongleMacState = DongleMacManager.let {
+                it.loadPrefs(appContext)
+                it.state.value
+            },
+            wpsEnabled = WpsPreferences.isWpsEnabled(appContext),
+            vpnAppRouting = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive()),
             customHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().hexPayload,
             secondaryHexInput = ScsiBotProtocol.DEFAULT_PRESETS.first().secondaryHexPayload,
             firmwareState = FirmwareUiState(
                 downloadUrl = Mt7601uFirmwareStorage.getSavedUrl(appContext),
             ),
-            updateState = UpdateUiState(
-                autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
-            ),
+            updateState = run {
+                val cached = GitHubRepoConfig.loadCachedSnapshot(appContext)?.toSuccessOutcome(
+                    installedVersionCode = BuildConfig.VERSION_CODE,
+                    installedVersionName = BuildConfig.VERSION_NAME,
+                    fromCache = true,
+                )
+                val rlUntil = GitHubRepoConfig.getRateLimitResetUntilMs(appContext)
+                val now = System.currentTimeMillis()
+                val rlActive = rlUntil > now
+                val rlMins = if (rlActive) GitHubRepoConfig.formatRateLimitRemainingMinutes(rlUntil, now) else 0L
+                UpdateUiState(
+                    autoCheckEnabled = GitHubRepoConfig.isAutoCheckEnabled(appContext),
+                    updatedToVersionLabel = GitHubRepoConfig.detectUpdatedVersionBanner(appContext),
+                    updateAvailable = cached?.updateAvailable ?: false,
+                    sourceRepo = cached?.repoFullName,
+                    remoteIdentifier = cached?.remoteIdentifier,
+                    releaseTag = cached?.releaseTag,
+                    cleanVersionLabel = cached?.cleanVersionLabel,
+                    parsedVersionCode = cached?.parsedVersionCode,
+                    commitShaShort = cached?.releaseTag,
+                    commitMessage = cached?.releaseNotes,
+                    publishedAt = cached?.publishedAt,
+                    downloadUrl = cached?.downloadUrl ?: GitHubRepoConfig.RELEASES_URL,
+                    hasDirectApkAsset = cached?.hasDirectApkAsset ?: false,
+                    apkSizeBytes = cached?.apkSizeBytes ?: 0L,
+                    expectedApkSha256 = cached?.expectedApkSha256,
+                    assetReady = cached?.assetReady ?: true,
+                    updateSourceLabel = cached?.sourceLabel,
+                    lastCheckedAtMs = cached?.checkedAtMs ?: 0L,
+                    isRateLimited = rlActive,
+                    rateLimitResetUntilMs = if (rlActive) rlUntil else 0L,
+                    rateLimitRemainingMin = rlMins,
+                    statusMessage = if (rlActive) GitHubRepoConfig.formatRateLimitMessage(rlUntil, now) else null,
+                )
+            },
+            lastExitNotice = AppExitTracker.lastExitNotice,
+            showRestartScanHint = AppExitTracker.didRestartAfterAbnormalExit,
         ),
     )
     val uiState: StateFlow<UsbSwitcherUiState> = _uiState.asStateFlow()
@@ -336,6 +379,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                         val isWifiDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
                             device.productId == UsbTargetConstants.TARGET_WIFI_PID
+                        val isMassDetached = device.vendorId == UsbTargetConstants.TARGET_VID &&
+                            device.productId == UsbTargetConstants.TARGET_MASS_STORAGE_PID
+                        if (isWifiDetached || isMassDetached) {
+                            adapterInitializedThisSession = false
+                            initializedUsbDeviceName = null
+                        }
                         val handledBySupervisor = isWifiDetached &&
                             activeSupervisorProfile != null &&
                             !manualDisconnectRequested &&
@@ -353,6 +402,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         _uiState.update {
                             it.copy(
                                 lastDetachedVidPid = vidPid,
+                                adapterReadyThisSession = if (isWifiDetached || isMassDetached) false else it.adapterReadyThisSession,
                                 mt7601uProbeResult = if (isWifiDetached) null else it.mt7601uProbeResult,
                                 mt7601uEepromResult = if (isWifiDetached) null else it.mt7601uEepromResult,
                                 eepromStatusNote = if (isWifiDetached) null else it.eepromStatusNote,
@@ -446,12 +496,70 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 "USB Host calls will still be attempted if UsbManager is available.",
             )
         }
-        loadCachedFirmwareOnStartup()
-        _uiState.update { it.copy(dongleHistory = DongleHistoryRepository.loadAll(appContext)) }
-        BlockedAppsStore.ensureInitialized(appContext)
-        Mt7601uVpnController.refreshAppsSnapshot(appContext)
+        AppExitTracker.install(appContext)
+        updateActiveStage("App startup")
+        startAnrWatchdog()
+
+        // Log previous exit reason if abnormal
+        AppExitTracker.lastExitNotice?.let { notice ->
+            appendLog(LogLevel.WARN, notice.formatBannerText(), notice.rawDetails)
+        }
+
+        // Move blocking disk/Keystore/PackageManager work off the main thread
+        viewModelScope.launch(Dispatchers.IO) {
+            val initStart = System.currentTimeMillis()
+            loadCachedFirmwareOnStartup()
+            runCatching { BlocklistManager.maybeAutoUpdateDaily(appContext) }
+            val remember = PassphraseKeystore.isRememberEnabled(appContext)
+            val vault = if (remember) PassphraseKeystore.loadSavedVault(appContext) else PassphraseKeystore.SavedWifiVault()
+            val savedSsids = vault.credentialsBySsid.keys
+            val targetSsid = vault.lastSsid?.takeIf { it.isNotBlank() } ?: Mt7601uMgmtFrames.TARGET_SSID
+            val decryptedPass = if (remember) {
+                vault.credentialsBySsid[targetSsid] ?: PassphraseKeystore.loadDecrypted(appContext).orEmpty()
+            } else {
+                ""
+            }
+            val hasSaved = PassphraseKeystore.hasSavedPassphrase(appContext)
+            val cachedScan = ScanResultCache.load(appContext, savedSsids)
+            val history = DongleHistoryRepository.loadAll(appContext)
+            val cleanupReport = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+            val cacheSize = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+            BlockedAppsStore.ensureInitialized(appContext)
+            Mt7601uVpnController.refreshAppsSnapshot(appContext)
+            val elapsedMs = System.currentTimeMillis() - initStart
+
+            _uiState.update { st ->
+                val mergedSaved = st.savedSsids.ifEmpty { savedSsids }
+                st.copy(
+                    openAuthAssocTargetSsid = if (st.openAuthAssocTargetSsid == Mt7601uMgmtFrames.TARGET_SSID) targetSsid else st.openAuthAssocTargetSsid,
+                    wpa2Passphrase = st.wpa2Passphrase.ifEmpty { decryptedPass },
+                    savePassphraseEncrypted = remember,
+                    hasSavedEncryptedPassphrase = hasSaved,
+                    savedSsids = mergedSaved,
+                    dongleHistory = history,
+                    scannedNetworks = if (st.scannedNetworks.isEmpty()) cachedScan.networks else st.scannedNetworks,
+                    hasCachedScanResults = cachedScan.networks.isNotEmpty(),
+                    showRestartScanHint = st.showRestartScanHint || (cachedScan.networks.isNotEmpty() && st.scannedNetworks.isEmpty()),
+                    updateState = st.updateState.copy(updateCacheSizeBytes = cacheSize),
+                )
+            }
+            if (cleanupReport.bytesFreed > 0L || cleanupReport.deletedFiles.isNotEmpty()) {
+                appendLog(
+                    LogLevel.INFO,
+                    "Startup APK cache cleanup freed ${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)}",
+                    "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
+                )
+            }
+            appendLog(LogLevel.INFO, "Background startup init finished (${elapsedMs}ms)", "cachedNetworks=${cachedScan.networks.size}")
+        }
+
         refreshDevices(silent = false)
 
+        viewModelScope.launch {
+            ApkInstallEventBus.events.collect { event ->
+                handlePackageInstallerCallback(event)
+            }
+        }
         if (_uiState.value.updateState.autoCheckEnabled) {
             checkForAppUpdates(manual = false)
         }
@@ -511,6 +619,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         viewModelScope.launch {
             Mt7601uVpnController.snapshot.collect { vSnap ->
+                val isVpnActiveNow = vSnap.state == VpnBridgeState.ACTIVE || vSnap.state == VpnBridgeState.STARTING
+                val needsReconnectNow = VpnAppRoutingStore.needsReconnectToApply(appContext, isVpnActiveNow)
                 _uiState.update { current ->
                     val wifiDev = current.targetWifiDevice
                     val nextPhase = when (vSnap.state) {
@@ -527,6 +637,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                             vSnap.statusText
                         } else {
                             current.vpnStatusNote
+                        },
+                        vpnAppRouting = if (current.vpnAppRouting.needsReconnectToApply != needsReconnectNow) {
+                            current.vpnAppRouting.copy(needsReconnectToApply = needsReconnectNow)
+                        } else {
+                            current.vpnAppRouting
                         },
                         phase = nextPhase,
                     )
@@ -1692,6 +1807,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
                     val result = outcome.result
+                    recordFactoryMacFromEeprom(result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,
@@ -4145,6 +4261,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    fun setWpsEnabled(enabled: Boolean) {
+        WpsPreferences.setWpsEnabled(appContext, enabled)
+        _uiState.update { it.copy(wpsEnabled = enabled) }
+    }
+
     fun setKeepRunningInBackground(enabled: Boolean) {
         BackgroundPersistencePrefs.setKeepRunningInBackground(appContext, enabled)
         _uiState.update { it.copy(keepRunningInBackground = enabled) }
@@ -4186,6 +4307,286 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
     }
 
+    fun setFloatingSignalBubbleEnabled(enabled: Boolean) {
+        BackgroundPersistencePrefs.setFloatingBubbleEnabled(appContext, enabled)
+        _uiState.update { it.copy(floatingSignalBubbleEnabled = enabled) }
+        refreshFloatingBubbleLive()
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble ${if (enabled) "ENABLED" else "DISABLED"}",
+            null,
+        )
+    }
+
+    fun setFloatingBubbleSizeDp(sizeDp: Int) {
+        val clamped = FloatingBubblePolicy.clampSizeDp(sizeDp)
+        BackgroundPersistencePrefs.setFloatingBubbleSizeDp(appContext, clamped)
+        _uiState.update { it.copy(floatingBubbleSizeDp = clamped) }
+        refreshFloatingBubbleLive()
+    }
+
+    fun setFloatingBubbleStyle(style: FloatingBubbleStyle) {
+        BackgroundPersistencePrefs.setFloatingBubbleStyle(appContext, style)
+        _uiState.update { it.copy(floatingBubbleStyle = style) }
+        refreshFloatingBubbleLive()
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble style set to ${style.label}",
+            null,
+        )
+    }
+
+    fun setFloatingBubbleVisibilityMode(mode: FloatingBubbleVisibilityMode) {
+        BackgroundPersistencePrefs.setFloatingBubbleVisibilityMode(appContext, mode)
+        _uiState.update { it.copy(floatingBubbleVisibilityMode = mode) }
+        refreshFloatingBubbleLive()
+        appendLog(
+            LogLevel.INFO,
+            "Settings: Floating signal bubble mode set to ${mode.label}",
+            null,
+        )
+    }
+
+    fun setFloatingBubbleShowSpeed(show: Boolean) {
+        BackgroundPersistencePrefs.setFloatingBubbleShowSpeed(appContext, show)
+        _uiState.update { it.copy(floatingBubbleShowSpeed = show) }
+        refreshFloatingBubbleLive()
+    }
+
+    fun setFloatingBubbleSpeedMode(mode: FloatingBubbleSpeedMode) {
+        BackgroundPersistencePrefs.setFloatingBubbleSpeedMode(appContext, mode)
+        _uiState.update { it.copy(floatingBubbleSpeedMode = mode) }
+        refreshFloatingBubbleLive()
+    }
+
+    private fun syncDongleMacState() {
+        _uiState.update { it.copy(dongleMacState = DongleMacManager.state.value) }
+    }
+
+    private fun recordFactoryMacFromEeprom(result: Mt7601uEepromResult) {
+        if (result.rawBytes.size >= Mt7601uEepromReader.MT_EE_MAC_ADDR + 6) {
+            val rawMac = result.rawBytes.copyOfRange(
+                Mt7601uEepromReader.MT_EE_MAC_ADDR,
+                Mt7601uEepromReader.MT_EE_MAC_ADDR + 6,
+            )
+            DongleMacManager.recordFactoryMac(appContext, rawMac)
+            syncDongleMacState()
+        }
+    }
+
+    fun setChangeMacOnEveryConnect(enabled: Boolean) {
+        DongleMacManager.setChangeOnEveryConnect(appContext, enabled)
+        syncDongleMacState()
+        appendBothDirect(
+            LogLevel.INFO,
+            "Dongle MAC: 'Change MAC on every connect' set to ${if (enabled) "ON" else "OFF"}",
+            DongleMacManager.formatSummaryLine(),
+        )
+    }
+
+    fun randomiseDongleMac() {
+        val (prevMac, newMac) = DongleMacManager.randomiseNow(appContext)
+        val connected = Mt7601uSessionController.isActive() || Mt7601uVpnController.isActive()
+        if (connected) {
+            val notice = "Saved new MAC ($newMac). It will apply on your next connect."
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC randomised (pending next connect): ${prevMac ?: "Factory"} -> $newMac",
+                "Active session kept running. New MAC will be written to MT_MAC_ADDR_DW0/DW1 on next connect.",
+            )
+            return
+        }
+
+        val targetBytes = DongleMacManager.parseMacHex(newMac)
+        applyMacToIdleChipIfAttached(
+            targetBytes = targetBytes,
+            label = "Randomised",
+            newMacDisplay = newMac,
+            previousDisplay = prevMac ?: "Factory",
+            extraNote = null,
+        )
+    }
+
+    fun restoreOriginalDongleMac() {
+        val (prevCustom, factoryMac) = DongleMacManager.restoreOriginal(appContext)
+        val autoRotateNote = if (DongleMacManager.isChangeOnEveryConnectEnabled()) {
+            " Note: 'Change MAC on every connect' is still ON."
+        } else {
+            ""
+        }
+        val targetDisplay = factoryMac ?: "Factory EEPROM MAC"
+        val connected = Mt7601uSessionController.isActive() || Mt7601uVpnController.isActive()
+        if (connected) {
+            val notice = "Restored original MAC ($targetDisplay). It will apply on your next connect.$autoRotateNote"
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC restored to original (pending next connect): ${prevCustom ?: "N/A"} -> $targetDisplay",
+                "Active session kept running.$autoRotateNote",
+            )
+            return
+        }
+
+        val targetBytes = factoryMac?.let(DongleMacManager::parseMacHex)
+        applyMacToIdleChipIfAttached(
+            targetBytes = targetBytes,
+            label = "Restored original",
+            newMacDisplay = targetDisplay,
+            previousDisplay = prevCustom ?: "Factory",
+            extraNote = autoRotateNote.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun applyMacToIdleChipIfAttached(
+        targetBytes: ByteArray?,
+        label: String,
+        newMacDisplay: String,
+        previousDisplay: String,
+        extraNote: String?,
+    ) {
+        val manager = usbManager
+        val device = findTargetWifiUsbDevice()
+        if (manager == null || device == null || !manager.hasPermission(device) || targetBytes == null) {
+            val notice = "Saved $label MAC ($newMacDisplay). Will be written to the dongle chip on next connect.${extraNote.orEmpty()}"
+            DongleMacManager.setPendingApply(pending = true, notice = notice)
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Dongle MAC $label: $previousDisplay -> $newMacDisplay (pending chip write on next connect)",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+            return
+        }
+
+        DongleMacManager.setApplyingToChip(true, "Writing MAC $newMacDisplay to MT7601U registers...")
+        syncDongleMacState()
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = DongleMacManager.writeAndVerifyChipMac(manager, device, targetBytes)
+            when (res) {
+                is MacRegisterApplyResult.Verified -> {
+                    val notice = "Applied $label MAC ($newMacDisplay) to MT7601U registers (verified).${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.clearPendingFlag()
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.SUCCESS,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (MT_MAC_ADDR_DW0=0x%08X, DW1=0x%08X verified)".format(
+                            res.dw0,
+                            res.dw1,
+                        ),
+                        DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+                    )
+                }
+
+                is MacRegisterApplyResult.Mismatch -> {
+                    val notice = "Saved $label MAC ($newMacDisplay), chip read-back differed; it will be retried on next connect.${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.setPendingApply(true, notice)
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.WARN,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (register read-back mismatch)",
+                        "DW0 exp=0x%08X got=0x%08X | DW1 exp=0x%08X got=0x%08X".format(
+                            res.expectedDw0,
+                            res.readDw0,
+                            res.expectedDw1,
+                            res.readDw1,
+                        ),
+                    )
+                }
+
+                is MacRegisterApplyResult.Failed -> {
+                    val notice = "Saved $label MAC ($newMacDisplay). Will be written to chip on next connect.${extraNote.orEmpty()}"
+                    DongleMacManager.setApplyingToChip(false, notice)
+                    DongleMacManager.setPendingApply(true, notice)
+                    syncDongleMacState()
+                    appendBothDirect(
+                        LogLevel.WARN,
+                        "Dongle MAC $label: $previousDisplay -> $newMacDisplay (deferred to next connect: ${res.reason})",
+                        DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+                    )
+                }
+            }
+        }
+    }
+
+    fun setFloatingBubbleSpeedTextSize(size: FloatingBubbleSpeedTextSize) {
+        BackgroundPersistencePrefs.setFloatingBubbleSpeedTextSize(appContext, size)
+        _uiState.update { it.copy(floatingBubbleSpeedTextSize = size) }
+        refreshFloatingBubbleLive()
+    }
+
+    private fun refreshFloatingBubbleLive() {
+        val sSnap = Mt7601uSessionController.snapshot.value
+        val vSnap = Mt7601uVpnController.snapshot.value
+        FloatingSignalBubbleHost.updateFromPrefs(
+            context = appContext,
+            sessionState = sSnap.state,
+            vpnState = vSnap.state,
+            rssiDbm = sSnap.apRssiDbm,
+        )
+    }
+
+    fun refreshVpnAppRouting() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val routingState = VpnAppRoutingStore.loadUiState(appContext, Mt7601uVpnController.isActive())
+            _uiState.update { it.copy(vpnAppRouting = routingState) }
+        }
+    }
+
+    fun setVpnRoutingMode(mode: VpnAppRoutingMode) {
+        VpnAppRoutingStore.setMode(appContext, mode)
+        refreshVpnAppRouting()
+    }
+
+    fun setAppRoutedThroughDongle(packageName: String, routeThroughDongle: Boolean) {
+        VpnAppRoutingStore.setAppRoutedThroughDongle(appContext, packageName, routeThroughDongle)
+        refreshVpnAppRouting()
+    }
+
+    fun resetVpnAppRouting() {
+        VpnAppRoutingStore.resetRoutingDefaults(appContext)
+        refreshVpnAppRouting()
+    }
+
+    fun reconnectToApplyVpnRouting() {
+        val sessionReady = Mt7601uSessionController.isDataPathReady()
+        val vpnWasActive = Mt7601uVpnController.isActive() ||
+            _uiState.value.vpnSnapshot.state != VpnBridgeState.IDLE
+        if (!sessionReady) {
+            if (vpnWasActive) {
+                disconnectFullSequence()
+            }
+            return
+        }
+        viewModelScope.launch {
+            val prevTransition = supervisorInReconnectOrTransition
+            supervisorInReconnectOrTransition = true
+            try {
+                appendBothDirect(
+                    LogLevel.STEP,
+                    "Applying per-app VPN routing (restarting TUN interface)...",
+                    null,
+                )
+                stopVpnForSupervisorAndAwaitIdle("Apply per-app VPN routing")
+                delay(150L)
+                Mt7601uVpnController.startVpn(
+                    context = appContext,
+                    config = Mt7601uVpnController.PendingVpnConfig(
+                        log = ::appendCompactDirect,
+                        fullLog = ::appendFullOnly,
+                    ),
+                )
+                refreshVpnAppRouting()
+            } finally {
+                supervisorInReconnectOrTransition = prevTransition
+            }
+        }
+    }
+
     fun toggleAppBlocked(packageName: String, uid: Int, blocked: Boolean) {
         Mt7601uVpnController.toggleAppBlocked(
             context = appContext,
@@ -4201,6 +4602,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun refreshAppsTraffic() {
         Mt7601uVpnController.refreshAppsSnapshot(appContext)
+        refreshVpnAppRouting()
     }
 
     // ==================== STEP 17b: ANDROID VPNSERVICE RAW IPV4 BRIDGE ====================
@@ -4210,6 +4612,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         if (Mt7601uVpnController.isActive() || currentState.vpnSnapshot.state != VpnBridgeState.IDLE) {
             appendLog(LogLevel.WARN, "Step 17b VPN is already active.")
             return
+        }
+        if (StandaloneVpnController.stopIfActiveForDongleVpn(appContext)) {
+            appendLog(LogLevel.INFO, "Stopped standalone VPN Mode to start dongle VPN.")
         }
         val linkInfo = Mt7601uSessionController.currentVpnLinkInfo()
         if (currentState.sessionSnapshot.state != SessionConnectionState.CONNECTED ||
@@ -5798,22 +6203,52 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun checkForAppUpdates(manual: Boolean = true) {
         if (_uiState.value.updateState.isChecking || _uiState.value.updateState.isDownloadingApk) return
+        val nowMs = System.currentTimeMillis()
+        val persistedRlUntil = GitHubRepoConfig.getRateLimitResetUntilMs(appContext)
+        if (!manual && persistedRlUntil > nowMs) {
+            val mins = GitHubRepoConfig.formatRateLimitRemainingMinutes(persistedRlUntil, nowMs)
+            _uiState.update { cur ->
+                cur.copy(
+                    updateState = cur.updateState.copy(
+                        isChecking = false,
+                        isRateLimited = true,
+                        rateLimitResetUntilMs = persistedRlUntil,
+                        rateLimitRemainingMin = mins,
+                        errorKind = UpdateErrorKind.NONE,
+                        statusMessage = GitHubRepoConfig.formatRateLimitMessage(persistedRlUntil, nowMs),
+                    ),
+                )
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 updateState = it.updateState.copy(
                     isChecking = true,
                     errorKind = UpdateErrorKind.NONE,
+                    lastHttpStatusCode = null,
+                    rateLimitRemaining = null,
+                    lastErrorWasManual = false,
                     isNoticeDismissed = false,
-                    statusMessage = "Checking Wifi- & Wifi-2.0 releases...",
+                    preInstallVerification = null,
+                    lastInstallerStatusCode = null,
+                    lastInstallerStatusMessage = null,
+                    installFailureReport = null,
+                    statusMessage = if (it.updateState.isRateLimited && persistedRlUntil > nowMs) {
+                        GitHubRepoConfig.formatRateLimitMessage(persistedRlUntil, nowMs)
+                    } else {
+                        "Checking ${GitHubRepoConfig.PRIMARY_REPO} releases..."
+                    },
                 ),
             )
         }
 
         viewModelScope.launch {
-            when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext)) {
+            when (val outcome = GitHubRepoConfig.checkLatestUpdate(appContext, manual = manual)) {
                 is GitHubUpdateOutcome.Success -> {
                     val label = "v${outcome.cleanVersionLabel}"
-                    if (manual || outcome.updateAvailable) {
+                    if (!outcome.fromCache && (manual || outcome.updateAvailable)) {
                         appendLog(
                             if (outcome.updateAvailable) LogLevel.SUCCESS else LogLevel.INFO,
                             if (outcome.updateAvailable) {
@@ -5825,15 +6260,38 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                    val curUpd = _uiState.value.updateState
+                    val assetReadyNow = outcome.assetReady
+                    val nextCooldown = if (outcome.updateAvailable && !assetReadyNow) {
+                        val prev = UpdateCooldownState(
+                            isComingSoon = curUpd.isUpdateComingSoon,
+                            retryCount = curUpd.comingSoonRetryCount,
+                            untilMs = curUpd.comingSoonUntilMs,
+                            remainingSec = curUpd.comingSoonRemainingSec,
+                        )
+                        UpdateCooldownStateMachine.onAssetNotReady(prev, System.currentTimeMillis())
+                    } else {
+                        UpdateCooldownStateMachine.onAssetReady()
+                    }
+                    if (!outcome.fromCache && outcome.updateAvailable && !assetReadyNow) {
+                        val wfPart = outcome.workflowRunStatus?.let { " (build: $it)" }.orEmpty()
+                        appendLog(
+                            LogLevel.INFO,
+                            "Update $label detected but APK asset not ready yet$wfPart; retrying in ${UpdateCooldownStateMachine.formatCountdown(nextCooldown.remainingSec)}",
+                        )
+                    }
                     _uiState.update { cur ->
                         cur.copy(
-                            latestFailureReport = if (cur.latestFailureReport?.failingItem?.startsWith("GitHub Auto-Update") == true) {
+                            latestFailureReport = if (cur.latestFailureReport?.failingItem?.startsWith("GitHub") == true ||
+                                cur.latestFailureReport?.failingItem?.startsWith("APK") == true
+                            ) {
                                 null
                             } else {
                                 cur.latestFailureReport
                             },
                             updateState = cur.updateState.copy(
                                 isChecking = false,
+                                isInstallingApk = false,
                                 needsUnknownSourcesPermission = !canInstall,
                                 updateAvailable = outcome.updateAvailable,
                                 sourceRepo = outcome.repoFullName,
@@ -5847,16 +6305,88 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                                 downloadUrl = outcome.downloadUrl,
                                 hasDirectApkAsset = outcome.hasDirectApkAsset,
                                 apkSizeBytes = outcome.apkSizeBytes,
+                                expectedApkSha256 = outcome.expectedApkSha256,
+                                assetReady = assetReadyNow,
+                                isUpdateComingSoon = nextCooldown.isComingSoon,
+                                comingSoonRetryCount = nextCooldown.retryCount,
+                                comingSoonUntilMs = nextCooldown.untilMs,
+                                comingSoonRemainingSec = nextCooldown.remainingSec,
+                                workflowRunStatus = outcome.workflowRunStatus,
+                                certWarningMessage = null,
                                 errorKind = UpdateErrorKind.NONE,
                                 lastHttpStatusCode = null,
                                 rateLimitRemaining = null,
+                                isRateLimited = false,
+                                rateLimitResetUntilMs = 0L,
+                                rateLimitRemainingMin = 0L,
+                                updateSourceLabel = outcome.sourceLabel,
+                                lastCheckedAtMs = outcome.checkedAtMs,
                                 lastErrorWasManual = false,
                                 isNoticeDismissed = false,
-                                statusMessage = if (outcome.updateAvailable) {
-                                    "Update available $label (${outcome.repoFullName})"
-                                } else {
-                                    "Up to date (installed v${BuildConfig.VERSION_NAME} · latest $label)"
+                                preInstallVerification = null,
+                                lastInstallerStatusCode = null,
+                                lastInstallerStatusMessage = null,
+                                installFailureReport = null,
+                                statusMessage = when {
+                                    outcome.updateAvailable && !assetReadyNow -> {
+                                        val wfPart = outcome.workflowRunStatus?.let { " · build: $it" }.orEmpty()
+                                        "Update coming soon ($label is still uploading$wfPart)"
+                                    }
+                                    outcome.updateAvailable -> "Update available $label (${outcome.repoFullName})"
+                                    outcome.fromCache -> "Up to date (v${BuildConfig.VERSION_NAME} · latest $label, cached)"
+                                    else -> "Up to date (v${BuildConfig.VERSION_NAME} · latest $label)"
                                 },
+                            ),
+                        )
+                    }
+                    if (nextCooldown.isComingSoon) {
+                        startUpdateCooldownTicker()
+                    } else {
+                        updateCooldownJob?.cancel()
+                        updateCooldownJob = null
+                    }
+                }
+
+                is GitHubUpdateOutcome.RateLimited -> {
+                    // Log rate-limit warning strictly ONCE per reset window.
+                    if (outcome.shouldLogWarning) {
+                        appendLog(
+                            LogLevel.WARN,
+                            "Update check paused: ${outcome.message}",
+                            "HTTP ${outcome.httpStatusCode ?: 429} · paused until reset window",
+                        )
+                    }
+                    updateCooldownJob?.cancel()
+                    updateCooldownJob = null
+                    val last = outcome.lastKnownResult
+                    _uiState.update { cur ->
+                        val prev = cur.updateState
+                        cur.copy(
+                            updateState = prev.copy(
+                                isChecking = false,
+                                // Keep the last known result visible!
+                                updateAvailable = last?.updateAvailable ?: prev.updateAvailable,
+                                sourceRepo = last?.repoFullName ?: prev.sourceRepo,
+                                remoteIdentifier = last?.remoteIdentifier ?: prev.remoteIdentifier,
+                                releaseTag = last?.releaseTag ?: prev.releaseTag,
+                                cleanVersionLabel = last?.cleanVersionLabel ?: prev.cleanVersionLabel,
+                                parsedVersionCode = last?.parsedVersionCode ?: prev.parsedVersionCode,
+                                downloadUrl = last?.downloadUrl ?: prev.downloadUrl,
+                                hasDirectApkAsset = last?.hasDirectApkAsset ?: prev.hasDirectApkAsset,
+                                apkSizeBytes = last?.apkSizeBytes ?: prev.apkSizeBytes,
+                                expectedApkSha256 = last?.expectedApkSha256 ?: prev.expectedApkSha256,
+                                assetReady = last?.assetReady ?: prev.assetReady,
+                                // Calm cooldown state instead of a red error
+                                errorKind = UpdateErrorKind.NONE,
+                                isRateLimited = true,
+                                rateLimitResetUntilMs = outcome.resetUntilMs,
+                                rateLimitRemainingMin = outcome.remainingMinutes,
+                                lastHttpStatusCode = outcome.httpStatusCode,
+                                rateLimitRemaining = outcome.rateLimitRemaining,
+                                lastErrorWasManual = false,
+                                isNoticeDismissed = false,
+                                installFailureReport = null,
+                                statusMessage = outcome.message,
                             ),
                         )
                     }
@@ -5866,18 +6396,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     if (manual) {
                         appendLog(LogLevel.WARN, "GitHub update check failed", outcome.message)
                     }
-                    // NEVER push GitHub update errors onto Home (latestFailureReport); keep them inside
-                    // Settings (dismissible line) and GitHubUpdateDialog (full causes only if manual).
-                    _uiState.update {
-                        it.copy(
-                            updateState = it.updateState.copy(
+                    // Keep background startup check errors off Home (silent), only show full panel on manual check or install failure
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateState = cur.updateState.copy(
                                 isChecking = false,
-                                updateAvailable = false,
+                                isRateLimited = false,
                                 errorKind = outcome.errorKind,
                                 lastHttpStatusCode = outcome.httpStatusCode,
                                 rateLimitRemaining = outcome.rateLimitRemaining,
                                 lastErrorWasManual = manual,
                                 isNoticeDismissed = false,
+                                installFailureReport = null,
                                 statusMessage = outcome.message,
                             ),
                         )
@@ -5887,9 +6417,45 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    private fun startUpdateCooldownTicker() {
+        updateCooldownJob?.cancel()
+        updateCooldownJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val upd = _uiState.value.updateState
+                val curCooldown = UpdateCooldownState(
+                    isComingSoon = upd.isUpdateComingSoon,
+                    retryCount = upd.comingSoonRetryCount,
+                    untilMs = upd.comingSoonUntilMs,
+                    remainingSec = upd.comingSoonRemainingSec,
+                )
+                val (next, expired) = UpdateCooldownStateMachine.tick(curCooldown, System.currentTimeMillis())
+                _uiState.update { st ->
+                    st.copy(
+                        updateState = st.updateState.copy(
+                            comingSoonRemainingSec = next.remainingSec,
+                            comingSoonUntilMs = next.untilMs,
+                        ),
+                    )
+                }
+                if (expired) {
+                    checkForAppUpdates(manual = false)
+                    break
+                }
+            }
+        }
+    }
+
     fun dismissUpdateNotice() {
         _uiState.update {
             it.copy(updateState = it.updateState.copy(isNoticeDismissed = true))
+        }
+    }
+
+    fun dismissUpdatedBanner() {
+        GitHubRepoConfig.clearUpdatedBanner(appContext)
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(updatedToVersionLabel = null))
         }
     }
 
@@ -5917,8 +6483,17 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun refreshInstallPermissionState() {
         val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
-        _uiState.update {
-            it.copy(updateState = it.updateState.copy(needsUnknownSourcesPermission = !canInstall))
+        _uiState.update { cur ->
+            val upd = cur.updateState
+            val clearPermError = canInstall && upd.errorKind == UpdateErrorKind.INSTALLER_PERMISSION
+            cur.copy(
+                updateState = upd.copy(
+                    needsUnknownSourcesPermission = !canInstall,
+                    errorKind = if (clearPermError) UpdateErrorKind.NONE else upd.errorKind,
+                    installFailureReport = if (clearPermError) null else upd.installFailureReport,
+                    statusMessage = if (clearPermError) "Ready to install APK update." else upd.statusMessage,
+                ),
+            )
         }
     }
 
@@ -5929,11 +6504,21 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }.onFailure { err ->
             val msg = "Unable to open Install unknown apps settings: ${err.message}"
             appendLog(LogLevel.ERROR, msg)
+            val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+            val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                preCheck = _uiState.value.updateState.preInstallVerification,
+                installerStatus = null,
+                installerStatusMessage = null,
+                canRequestPackageInstalls = canInstall,
+                fallbackErrorText = msg,
+            )
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
+                        needsUnknownSourcesPermission = !canInstall,
                         errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
                         lastErrorWasManual = true,
+                        installFailureReport = report,
                         statusMessage = msg,
                     ),
                 )
@@ -5943,16 +6528,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     fun downloadAndInstallUpdate() {
         val upd = _uiState.value.updateState
-        if (!upd.updateAvailable || upd.isDownloadingApk) return
+        if (!upd.updateAvailable || upd.isDownloadingApk || upd.isInstallingApk) return
+        if (upd.isUpdateComingSoon || !upd.assetReady) {
+            appendLog(LogLevel.INFO, "Update download blocked: APK asset not ready yet (Update coming soon)")
+            return
+        }
 
         val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
         if (!canInstall) {
+            val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                preCheck = null,
+                installerStatus = null,
+                installerStatusMessage = null,
+                canRequestPackageInstalls = false,
+                fallbackErrorText = "Allow 'Install unknown apps' to install updates.",
+            )
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
                         needsUnknownSourcesPermission = true,
                         errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
                         lastErrorWasManual = true,
+                        installFailureReport = report,
                         statusMessage = "Allow 'Install unknown apps' to install updates.",
                     ),
                 )
@@ -5970,8 +6567,14 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             it.copy(
                 updateState = it.updateState.copy(
                     isDownloadingApk = true,
+                    isInstallingApk = false,
                     downloadProgressPercent = 0,
                     errorKind = UpdateErrorKind.NONE,
+                    preInstallVerification = null,
+                    lastInstallerStatusCode = null,
+                    lastInstallerStatusMessage = null,
+                    installFailureReport = null,
+                    certWarningMessage = null,
                     statusMessage = "Downloading v${upd.cleanVersionLabel ?: "update"} APK...",
                 ),
             )
@@ -5981,6 +6584,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 context = appContext,
                 downloadUrl = upd.downloadUrl,
                 versionLabel = upd.cleanVersionLabel ?: upd.releaseTag ?: "update",
+                expectedSizeBytes = upd.apkSizeBytes,
+                expectedSha256 = upd.expectedApkSha256,
                 onProgressPercent = { pct ->
                     _uiState.update { cur ->
                         cur.copy(
@@ -5995,27 +6600,54 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             res.fold(
                 onSuccess = { apkFile ->
                     appendLog(LogLevel.SUCCESS, "Update APK downloaded (${apkFile.length()} B)", apkFile.name)
+                    val cacheBytes = withContext(Dispatchers.IO) {
+                        ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                    }
                     _uiState.update { cur ->
                         cur.copy(
                             updateState = cur.updateState.copy(
                                 isDownloadingApk = false,
                                 downloadProgressPercent = 100,
                                 downloadedApkPath = apkFile.absolutePath,
-                                statusMessage = "Downloaded ${apkFile.name}. Launching installer...",
+                                errorKind = UpdateErrorKind.NONE,
+                                installFailureReport = null,
+                                updateCacheSizeBytes = cacheBytes,
+                                statusMessage = "Verifying APK checks...",
                             ),
                         )
                     }
                     installApkFile(apkFile)
                 },
                 onFailure = { err ->
-                    val errMsg = err.message ?: "APK download failed"
+                    val errMsg = err.message ?: ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE
                     appendLog(LogLevel.ERROR, "APK download failed", errMsg)
+                    val (cleanupReport, remainingCache) = withContext(Dispatchers.IO) {
+                        val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+                        rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                    }
+                    if (cleanupReport.deletedFiles.isNotEmpty()) {
+                        appendLog(
+                            LogLevel.INFO,
+                            "Cleaned failed download (${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)})",
+                            "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
+                        )
+                    }
+                    val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                        preCheck = null,
+                        installerStatus = null,
+                        installerStatusMessage = null,
+                        canRequestPackageInstalls = ApkUpdateInstaller.canRequestPackageInstalls(appContext),
+                        fallbackErrorText = errMsg,
+                    )
                     _uiState.update { cur ->
                         cur.copy(
                             updateState = cur.updateState.copy(
                                 isDownloadingApk = false,
+                                downloadedApkPath = null,
+                                updateCacheSizeBytes = remainingCache,
                                 errorKind = UpdateErrorKind.DOWNLOAD_FAILED,
                                 lastErrorWasManual = true,
+                                installFailureReport = report,
                                 statusMessage = errMsg,
                             ),
                         )
@@ -6035,36 +6667,412 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         installApkFile(file)
     }
 
-    private fun installApkFile(apkFile: File) {
-        if (!ApkUpdateInstaller.canRequestPackageInstalls(appContext)) {
+    fun openSystemInstallerForDownloadedApk() {
+        val path = _uiState.value.updateState.downloadedApkPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
-                        needsUnknownSourcesPermission = true,
-                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                        downloadedApkPath = null,
+                        systemInstallerFallbackMessage = null,
+                        errorKind = UpdateErrorKind.INSTALL_FAILED,
                         lastErrorWasManual = true,
-                        statusMessage = "Enable 'Install unknown apps' to finish installing.",
+                        statusMessage = "Downloaded update file is missing. Download it again.",
                     ),
                 )
             }
-            openUnknownSourcesSettings()
             return
         }
-        runCatching {
-            val intent = ApkUpdateInstaller.buildInstallIntent(appContext, apkFile)
-            appContext.startActivity(intent)
-        }.onFailure { err ->
-            val msg = "Package installer failed: ${err.message ?: err::class.java.simpleName}"
-            appendLog(LogLevel.ERROR, msg)
+        val preCheckPassed = _uiState.value.updateState.preInstallVerification?.passed == true
+        if (!preCheckPassed) {
+            installApkFile(file)
+            return
+        }
+        val launchRes = ApkUpdateInstaller.launchSystemInstaller(appContext, file)
+        launchRes.onSuccess {
+            appendLog(LogLevel.INFO, "Opened system package installer for verified APK")
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
-                        errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
-                        lastErrorWasManual = true,
-                        statusMessage = msg,
+                        systemInstallerFallbackMessage = ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE,
                     ),
                 )
             }
+        }.onFailure { err ->
+            val errMsg = "Could not open system installer: ${err.message ?: err::class.java.simpleName}"
+            appendLog(LogLevel.ERROR, errMsg)
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        errorKind = UpdateErrorKind.INSTALL_FAILED,
+                        lastErrorWasManual = true,
+                        statusMessage = errMsg,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun installApkFile(apkFile: File) {
+        val upd = _uiState.value.updateState
+        viewModelScope.launch {
+            val (canInstall, preCheck) = withContext(Dispatchers.IO) {
+                val allowed = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                val check = ApkInstallVerifier.verifyPreInstall(
+                    context = appContext,
+                    apkFile = apkFile,
+                    expectedAssetSizeBytes = upd.apkSizeBytes,
+                    expectedSha256 = upd.expectedApkSha256,
+                    installedVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                    canRequestPackageInstalls = allowed,
+                )
+                allowed to check
+            }
+
+            if (!canInstall) {
+                val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                    preCheck = preCheck,
+                    installerStatus = null,
+                    installerStatusMessage = null,
+                    canRequestPackageInstalls = false,
+                    fallbackErrorText = "Enable 'Install unknown apps' to finish installing.",
+                )
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            needsUnknownSourcesPermission = true,
+                            errorKind = UpdateErrorKind.INSTALLER_PERMISSION,
+                            lastErrorWasManual = true,
+                            preInstallVerification = preCheck,
+                            installFailureReport = report,
+                            statusMessage = "Enable 'Install unknown apps' to finish installing.",
+                        ),
+                    )
+                }
+                openUnknownSourcesSettings()
+                return@launch
+            }
+
+            if (!preCheck.passed) {
+                val failMsg = preCheck.firstFailureMessage ?: ApkInstallVerifier.INCOMPLETE_DOWNLOAD_MESSAGE
+                val (cleanupReport, remainingCache) = withContext(Dispatchers.IO) {
+                    val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+                    rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                }
+                if (cleanupReport.deletedFiles.isNotEmpty()) {
+                    appendLog(
+                        LogLevel.INFO,
+                        "Deleted invalid update APK (${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)})",
+                        "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
+                    )
+                }
+                val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                    preCheck = preCheck,
+                    installerStatus = null,
+                    installerStatusMessage = null,
+                    canRequestPackageInstalls = true,
+                    fallbackErrorText = failMsg,
+                )
+                appendLog(LogLevel.ERROR, "APK pre-install check failed", failMsg)
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            needsUnknownSourcesPermission = false,
+                            isInstallingApk = false,
+                            downloadedApkPath = null,
+                            updateCacheSizeBytes = remainingCache,
+                            errorKind = UpdateErrorKind.PRECHECK_FAILED,
+                            lastErrorWasManual = true,
+                            preInstallVerification = preCheck,
+                            installFailureReport = report,
+                            certWarningMessage = null,
+                            statusMessage = failMsg,
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (preCheck.certUnreadableWarning && !preCheck.warningMessage.isNullOrBlank()) {
+                appendLog(LogLevel.WARN, "APK signature warning (install allowed)", preCheck.warningMessage)
+            }
+
+            GitHubRepoConfig.recordPendingUpdateTarget(
+                context = appContext,
+                versionCode = upd.parsedVersionCode ?: preCheck.downloadedVersionCode?.toInt(),
+                versionLabel = upd.cleanVersionLabel ?: upd.releaseTag,
+            )
+
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        needsUnknownSourcesPermission = false,
+                        isInstallingApk = true,
+                        errorKind = UpdateErrorKind.NONE,
+                        preInstallVerification = preCheck,
+                        lastInstallerStatusCode = null,
+                        lastInstallerStatusMessage = null,
+                        installFailureReport = null,
+                        certWarningMessage = preCheck.warningMessage,
+                        systemInstallerFallbackMessage = null,
+                        statusMessage = if (preCheck.certUnreadableWarning && !preCheck.warningMessage.isNullOrBlank()) {
+                            preCheck.warningMessage
+                        } else {
+                            "Installing v${upd.cleanVersionLabel ?: "update"} via PackageInstaller..."
+                        },
+                    ),
+                )
+            }
+
+            val sessionResult = ApkUpdateInstaller.installViaPackageInstallerSession(appContext, apkFile)
+            sessionResult.fold(
+                onSuccess = { sessionId ->
+                    activeInstallSessionId = sessionId
+                    appendLog(LogLevel.INFO, "PackageInstaller session committed (id=$sessionId)")
+                },
+                onFailure = { err ->
+                    activeInstallSessionId = -1
+                    val msg = "PackageInstaller failed: ${err.message ?: err::class.java.simpleName}"
+                    appendLog(LogLevel.ERROR, msg)
+                    val stillCanInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                    val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                        preCheck = preCheck,
+                        installerStatus = null,
+                        installerStatusMessage = err.message,
+                        canRequestPackageInstalls = stillCanInstall,
+                        fallbackErrorText = msg,
+                    )
+                    val hasVerifiedFile = preCheck.passed && apkFile.exists()
+                    val launchedFallback = if (hasVerifiedFile) {
+                        val fbRes = ApkUpdateInstaller.launchSystemInstaller(appContext, apkFile)
+                        if (fbRes.isSuccess) {
+                            appendLog(LogLevel.WARN, "Launched system package installer fallback after PackageInstaller session error")
+                        } else {
+                            appendLog(LogLevel.ERROR, "System installer fallback failed", fbRes.exceptionOrNull()?.message)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                    val remainingCache = if (launchedFallback) {
+                        ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                    } else {
+                        val (cleanupReport, rem) = withContext(Dispatchers.IO) {
+                            val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+                            rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                        }
+                        if (cleanupReport.deletedFiles.isNotEmpty()) {
+                            appendLog(
+                                LogLevel.INFO,
+                                "Cleaned APK cache after install error (${ApkUpdateInstaller.formatCacheSizeBytes(cleanupReport.bytesFreed)})",
+                                "Deleted: ${cleanupReport.deletedFiles.joinToString(", ")}",
+                            )
+                        }
+                        rem
+                    }
+                    _uiState.update {
+                        it.copy(
+                            updateState = it.updateState.copy(
+                                isInstallingApk = false,
+                                downloadedApkPath = if (launchedFallback) apkFile.absolutePath else null,
+                                updateCacheSizeBytes = remainingCache,
+                                needsUnknownSourcesPermission = !stillCanInstall,
+                                errorKind = UpdateErrorKind.INSTALL_FAILED,
+                                lastErrorWasManual = true,
+                                installFailureReport = report,
+                                systemInstallerFallbackMessage = if (launchedFallback) {
+                                    ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                                } else {
+                                    null
+                                },
+                                statusMessage = if (launchedFallback) {
+                                    ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                                } else {
+                                    msg
+                                },
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private fun handlePackageInstallerCallback(event: PackageInstallerCallbackEvent) {
+        val currentUpd = _uiState.value.updateState
+        if (!currentUpd.isInstallingApk && event.sessionId != activeInstallSessionId) return
+
+        when (event.status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm = event.confirmIntent
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching {
+                        appContext.startActivity(confirm)
+                        _uiState.update { cur ->
+                            cur.copy(
+                                updateState = cur.updateState.copy(
+                                    statusMessage = "Waiting for Android install confirmation...",
+                                ),
+                            )
+                        }
+                    }.onFailure { err ->
+                        activeInstallSessionId = -1
+                        ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                        val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                        val msg = "Unable to launch system install prompt: ${err.message}"
+                        val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                        val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                            preCheck = currentUpd.preInstallVerification,
+                            installerStatus = event.status,
+                            installerStatusMessage = err.message,
+                            canRequestPackageInstalls = canInstall,
+                            fallbackErrorText = msg,
+                        )
+                        _uiState.update { cur ->
+                            cur.copy(
+                                updateState = cur.updateState.copy(
+                                    isInstallingApk = false,
+                                    downloadedApkPath = null,
+                                    updateCacheSizeBytes = remainingCache,
+                                    errorKind = UpdateErrorKind.INSTALL_FAILED,
+                                    lastErrorWasManual = true,
+                                    installFailureReport = report,
+                                    statusMessage = msg,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            PackageInstaller.STATUS_SUCCESS -> {
+                activeInstallSessionId = -1
+                ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                val rawLabel = currentUpd.cleanVersionLabel
+                    ?: currentUpd.releaseTag
+                    ?: BuildConfig.VERSION_NAME
+                val cleanLabel = "v${rawLabel.removePrefix("v").removePrefix("V")}"
+                GitHubRepoConfig.recordSuccessfulUpdateLabel(appContext, cleanLabel)
+                appendLog(LogLevel.SUCCESS, "Updated to $cleanLabel")
+                _uiState.update { cur ->
+                    cur.copy(
+                        latestFailureReport = if (cur.latestFailureReport?.failingItem?.startsWith("APK") == true) {
+                            null
+                        } else {
+                            cur.latestFailureReport
+                        },
+                        updateState = cur.updateState.copy(
+                            isInstallingApk = false,
+                            updateAvailable = false,
+                            downloadedApkPath = null,
+                            updateCacheSizeBytes = remainingCache,
+                            updatedToVersionLabel = cleanLabel,
+                            errorKind = UpdateErrorKind.NONE,
+                            lastErrorWasManual = false,
+                            lastInstallerStatusCode = PackageInstaller.STATUS_SUCCESS,
+                            lastInstallerStatusMessage = null,
+                            installFailureReport = null,
+                            systemInstallerFallbackMessage = null,
+                            statusMessage = "Updated to $cleanLabel",
+                        ),
+                    )
+                }
+            }
+
+            else -> {
+                activeInstallSessionId = -1
+                val canInstall = ApkUpdateInstaller.canRequestPackageInstalls(appContext)
+                val apkFile = currentUpd.downloadedApkPath?.let { File(it) }?.takeIf { it.exists() }
+                val preCheckPassed = currentUpd.preInstallVerification?.passed == true
+                val useSystemInstallerFallback = preCheckPassed &&
+                    ApkUpdateInstaller.shouldLaunchSystemInstallerFallback(
+                        status = event.status,
+                        statusMessage = event.statusMessage,
+                        hasVerifiedApkFile = apkFile != null,
+                    )
+                if (useSystemInstallerFallback && apkFile != null) {
+                    val fbRes = ApkUpdateInstaller.launchSystemInstaller(appContext, apkFile)
+                    if (fbRes.isSuccess) {
+                        appendLog(LogLevel.WARN, "In-app install blocked; opened system installer fallback")
+                    } else {
+                        appendLog(LogLevel.ERROR, "System installer fallback failed", fbRes.exceptionOrNull()?.message)
+                    }
+                } else {
+                    ApkUpdateInstaller.cleanupUpdateCache(appContext)
+                }
+                val remainingCache = ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+                val report = ApkInstallDiagnostics.analyzeInstallFailure(
+                    preCheck = currentUpd.preInstallVerification,
+                    installerStatus = event.status,
+                    installerStatusMessage = event.statusMessage,
+                    canRequestPackageInstalls = canInstall,
+                )
+                val statusName = ApkInstallDiagnostics.parsePackageInstallerStatusName(event.status)
+                appendLog(
+                    LogLevel.ERROR,
+                    "APK install failed ($statusName)",
+                    event.statusMessage ?: report.errorText,
+                )
+                _uiState.update { cur ->
+                    cur.copy(
+                        updateState = cur.updateState.copy(
+                            isInstallingApk = false,
+                            downloadedApkPath = if (useSystemInstallerFallback && apkFile != null) apkFile.absolutePath else null,
+                            updateCacheSizeBytes = remainingCache,
+                            needsUnknownSourcesPermission = !canInstall,
+                            errorKind = if (!canInstall) {
+                                UpdateErrorKind.INSTALLER_PERMISSION
+                            } else {
+                                UpdateErrorKind.INSTALL_FAILED
+                            },
+                            lastErrorWasManual = true,
+                            lastInstallerStatusCode = event.status,
+                            lastInstallerStatusMessage = event.statusMessage,
+                            installFailureReport = report,
+                            systemInstallerFallbackMessage = if (useSystemInstallerFallback) {
+                                ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                            } else {
+                                null
+                            },
+                            statusMessage = if (useSystemInstallerFallback) {
+                                ApkUpdateInstaller.SYSTEM_INSTALLER_FALLBACK_MESSAGE
+                            } else {
+                                report.errorText
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearUpdateApkCache() {
+        viewModelScope.launch {
+            val (report, remaining) = withContext(Dispatchers.IO) {
+                val rep = ApkUpdateInstaller.cleanupUpdateCacheWithReport(appContext)
+                rep to ApkUpdateInstaller.getUpdateCacheSizeBytes(appContext)
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    updateState = cur.updateState.copy(
+                        downloadedApkPath = null,
+                        updateCacheSizeBytes = remaining,
+                    ),
+                )
+            }
+            val detail = if (report.deletedFiles.isNotEmpty()) {
+                "Deleted: ${report.deletedFiles.joinToString(", ")}"
+            } else {
+                "No cached APK files found"
+            }
+            appendLog(
+                LogLevel.INFO,
+                "Cleared update APK cache (${ApkUpdateInstaller.formatCacheSizeBytes(report.bytesFreed)})",
+                detail,
+            )
         }
     }
 
@@ -6172,11 +7180,37 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             sessionResult = snapshot.mt7601uSessionResult,
             vpnResult = snapshot.mt7601uVpnResult,
             failureDiagnosticsReport = snapshot.latestFailureReport,
+            lastExitNotice = snapshot.lastExitNotice,
+            dongleMacState = snapshot.dongleMacState,
         )
     }
 
     fun dismissFailureReport() {
         _uiState.update { it.copy(latestFailureReport = null) }
+    }
+
+    fun dismissExitNotice() {
+        AppExitTracker.dismissCurrentNotice()
+        _uiState.update { it.copy(lastExitNotice = null) }
+    }
+
+    private fun updateActiveStage(stage: String) {
+        currentActiveStage = stage
+        AppExitTracker.setActiveStep(stage)
+    }
+
+    private fun startAnrWatchdog() {
+        if (anrWatchdog != null) return
+        anrWatchdog = AnrWatchdog(
+            timeoutMs = 5_000L,
+            pollIntervalMs = 2_000L,
+            currentStepProvider = { currentActiveStage },
+            onAnrDetected = { step, blockedMs, stack ->
+                val msg = "Main thread blocked for ${blockedMs}ms during \"$step\""
+                AppExitTracker.recordStuckStage(step, "$msg\n$stack")
+                appendLog(LogLevel.WARN, "ANR Watchdog: $msg", stack)
+            },
+        ).also { it.start() }
     }
 
     private fun buildFailureDiagnosticReport(
@@ -7469,6 +8503,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             ) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
                     val result = eepromOutcome.result
+                    recordFactoryMacFromEeprom(result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,
@@ -9307,7 +10342,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 savePassphraseEncrypted = remember,
                 hasSavedEncryptedPassphrase = hasSaved,
                 savedSsids = updatedSavedSsids,
-                selectedNetworkIsSecured = true,
+                selectedNetworkIsSecured = passphrase.isNotEmpty(),
                 passwordPromptNetwork = null,
                 scannedNetworks = WifiNetworkListMerger.merge(
                     passiveResult = it.mt7601uPassiveScanResult,
@@ -9337,6 +10372,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var lastBringupAction: String? = null
 
+    @Volatile
+    private var adapterInitializedThisSession: Boolean = false
+
+    @Volatile
+    private var initializedUsbDeviceName: String? = null
+
     fun dismissBringupOverlay() {
         _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
     }
@@ -9345,13 +10386,31 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         val action = lastBringupAction
         dismissBringupOverlay()
         when (action) {
+            "one_tap" -> oneTapReady()
             "scan" -> scanWifiNetworks()
             "connect" -> connectFullSequence()
-            else -> scanWifiNetworks()
+            else -> oneTapReady()
         }
     }
 
+    fun oneTapReady() {
+        scanWifiNetworksInternal(
+            isOneTap = true,
+            overlayTitle = "One Tap Ready (Steps 1–11)",
+        )
+    }
+
     fun scanWifiNetworks() {
+        scanWifiNetworksInternal(
+            isOneTap = false,
+            overlayTitle = "Initializing Adapter for Wi-Fi Scan",
+        )
+    }
+
+    private fun scanWifiNetworksInternal(
+        isOneTap: Boolean,
+        overlayTitle: String,
+    ) {
         val current = _uiState.value
         if (current.isQuickScanOrConnectRunning ||
             supervisorJob?.isActive == true ||
@@ -9366,20 +10425,22 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
-        lastBringupAction = "scan"
+        lastBringupAction = if (isOneTap) "one_tap" else "scan"
         quickConnectJob?.cancel()
         quickConnectJob = viewModelScope.launch {
             quickConnectOwnsFlow = true
             _uiState.update {
                 it.copy(
                     isQuickScanOrConnectRunning = true,
-                    quickConnectStatus = QuickConnectStatus.Scanning("Checking USB adapter..."),
+                    quickConnectStatus = QuickConnectStatus.Scanning(
+                        if (isOneTap) "Running One Tap Ready (Steps 1–11)..." else "Checking USB adapter...",
+                    ),
                 )
             }
             try {
                 val initResult = ensureAdapterInitializedForRadio(
                     showOverlay = true,
-                    overlayTitle = "Initializing Adapter for Wi-Fi Scan",
+                    overlayTitle = overlayTitle,
                 ) { stage ->
                     _uiState.update { st ->
                         st.copy(quickConnectStatus = QuickConnectStatus.Scanning(stage))
@@ -9439,6 +10500,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     is Mt7601uPassiveScanner.PassiveScanOutcome.Completed -> {
                         passiveOk = true
                         val result = passiveOutcome.result
+                        result.detachWarning?.let { appendLog(LogLevel.WARN, it) }
                         _uiState.update { st ->
                             st.copy(
                                 isRunningPassiveScan = false,
@@ -9522,6 +10584,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     is Mt7601uActiveScanner.ActiveScanOutcome.Completed -> {
                         activeOk = true
                         val result = activeOutcome.result
+                        result.detachWarning?.let { appendLog(LogLevel.WARN, it) }
                         _uiState.update { st ->
                             st.copy(
                                 isRunningActiveScan = false,
@@ -9573,8 +10636,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     failSwitch("Wi-Fi scan failed", reason)
                 } else {
+                    val mergedNow = _uiState.value.scannedNetworks
+                    if (mergedNow.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ScanResultCache.save(appContext, mergedNow)
+                        }
+                    }
                     _uiState.update { st ->
-                        st.copy(quickConnectStatus = QuickConnectStatus.Idle)
+                        st.copy(
+                            quickConnectStatus = QuickConnectStatus.Idle,
+                            showRestartScanHint = false,
+                            hasCachedScanResults = mergedNow.isNotEmpty(),
+                        )
                     }
                 }
             } catch (ce: CancellationException) {
@@ -9913,6 +10986,33 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             null,
         )
 
+        val rotated = DongleMacManager.rotateOnConnectIfEnabled(appContext)
+        if (rotated != null) {
+            val (oldMac, newMac) = rotated
+            DongleMacManager.setPendingApply(
+                pending = false,
+                notice = "Auto-randomised MAC on connect: $newMac",
+            )
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Auto-randomised dongle MAC on connect: ${oldMac ?: "Factory"} -> $newMac",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+        } else if (DongleMacManager.state.value.pendingApplyOnNextConnect) {
+            val activeMac = DongleMacManager.state.value.activeMac ?: "Factory EEPROM MAC"
+            DongleMacManager.setPendingApply(
+                pending = false,
+                notice = "Applied dongle MAC on connect: $activeMac",
+            )
+            syncDongleMacState()
+            appendBothDirect(
+                LogLevel.INFO,
+                "Applying pending dongle MAC on connect: $activeMac",
+                DongleMacManager.PHONE_MAC_UNCHANGED_NOTE,
+            )
+        }
+
         val passCopy = profile.copyPassphrase()
         Mt7601uSessionController.startSession(
             context = appContext,
@@ -9938,6 +11038,8 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         )
 
         val waitStartMs = System.currentTimeMillis()
+        var lastLoggedStage = ""
+        updateActiveStage("Connecting Wi-Fi (Auth/WPA2/DHCP)")
         while (System.currentTimeMillis() - waitStartMs < 90_000L) {
             if (manualDisconnectRequested || awaitingUsbReplugResume) {
                 return "Cancelled"
@@ -9947,6 +11049,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                 Mt7601uSessionController.isDataPathReady() &&
                 Mt7601uSessionController.currentVpnLinkInfo() != null
             ) {
+                val totalMs = System.currentTimeMillis() - waitStartMs
+                appendLog(LogLevel.INFO, "Connect stage completed: Wi-Fi + DHCP ready (${totalMs}ms)")
+                updateActiveStage("Wi-Fi connected")
                 return null
             }
             val curRes = Mt7601uSessionController.lastResult.value
@@ -9962,6 +11067,12 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             if (snap.state != SessionConnectionState.IDLE) {
                 val stMsg = snap.statusText.ifBlank { "Connecting to \"${profile.ssid}\"..." }
+                if (stMsg != lastLoggedStage) {
+                    lastLoggedStage = stMsg
+                    val elapsed = System.currentTimeMillis() - waitStartMs
+                    updateActiveStage(stMsg)
+                    appendLog(LogLevel.INFO, "Connect stage (${elapsed}ms): $stMsg")
+                }
                 Mt7601uSessionController.updateSupervisorNotification(
                     title = "Wi-Fi Connecting (${profile.ssid})",
                     text = stMsg,
@@ -9973,17 +11084,28 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             delay(150L)
         }
-        return "Timed out waiting for Wi-Fi connection and DHCP lease."
+        val stuckMsg = "Stuck at Wi-Fi/DHCP handshake (90s timeout). Check signal, password, or router DHCP."
+        AppExitTracker.recordStuckStage("Wi-Fi/DHCP handshake", stuckMsg)
+        appendLog(LogLevel.ERROR, stuckMsg)
+        return stuckMsg
     }
 
     private suspend fun startAndAwaitVpnReady(
         profile: SupervisorSessionProfile,
         isReconnect: Boolean,
     ): String? {
-        if (VpnService.prepare(appContext) != null) {
+        val stageLabel = if (isReconnect) "Re-establishing VPN tunnel" else "Starting VPN tunnel"
+        updateActiveStage(stageLabel)
+        val prepStartMs = System.currentTimeMillis()
+        val needsPrepare = withContext(Dispatchers.IO) {
+            VpnService.prepare(appContext) != null
+        }
+        val prepElapsed = System.currentTimeMillis() - prepStartMs
+        appendLog(LogLevel.INFO, "Connect stage: VPN permission check (${prepElapsed}ms, needsPrompt=$needsPrepare)")
+        if (needsPrepare) {
             return "VPN permission not granted. Allow VPN access when prompted."
         }
-        val statusMsg = if (isReconnect) "Re-establishing VPN tunnel..." else "Starting VPN tunnel..."
+        val statusMsg = "$stageLabel..."
         Mt7601uSessionController.updateSupervisorNotification(
             title = "Wi-Fi Connected (${profile.ssid})",
             text = statusMsg,
@@ -10002,6 +11124,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             val vSnap = Mt7601uVpnController.snapshot.value
             if (vSnap.state == VpnBridgeState.ACTIVE) {
+                val vpnElapsed = System.currentTimeMillis() - vpnWaitStart
+                appendLog(LogLevel.INFO, "Connect stage completed: VPN tunnel active (${vpnElapsed}ms)")
+                updateActiveStage("Connected (VPN active)")
                 if (isReconnect) {
                     appendBothDirect(
                         LogLevel.SUCCESS,
@@ -10021,7 +11146,10 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             }
             delay(100L)
         }
-        return "Timed out starting VPN tunnel."
+        val stuckMsg = "Stuck at $stageLabel (20s timeout). Possible causes: another VPN active, Always-On VPN blocking, or MIUI background restriction."
+        AppExitTracker.recordStuckStage(stageLabel, stuckMsg)
+        appendLog(LogLevel.ERROR, stuckMsg)
+        return stuckMsg
     }
 
     private suspend fun superviseActiveLink(profile: SupervisorSessionProfile) {
@@ -10608,10 +11736,11 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         fun failInitStep(stepId: String?, stepTitle: String, errorMsg: String): Result<UsbDevice> {
+            val plainMsg = PlainErrorFormatter.toPlainMessage(errorMsg, ErrorCategory.USB)
             if (showOverlay) {
                 if (stepId != null) {
                     val idx = overlaySteps.indexOfFirst { it.id == stepId }
-                    val step = StartupInitStep(stepId, stepTitle, errorMsg, StartupStepStatus.ERROR)
+                    val step = StartupInitStep(stepId, stepTitle, plainMsg, StartupStepStatus.ERROR)
                     if (idx >= 0) overlaySteps[idx] = step else overlaySteps += step
                 }
                 val report = buildFailureDiagnosticReport(
@@ -10619,7 +11748,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
                     errorText = errorMsg,
                     domain = DiagnosticDomain.WIFI_STEP_OR_LINK,
                 )
-                syncOverlay(hasError = true, errorMessage = errorMsg, errorReport = report)
+                syncOverlay(hasError = true, errorMessage = plainMsg, errorReport = report)
             }
             return Result.failure(IllegalStateException(errorMsg))
         }
@@ -10671,11 +11800,18 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
         markOverlayStep("usb_perm", "USB Permission (148F:7601)", "Granted", StartupStepStatus.DONE)
 
         val currentSnap = _uiState.value
-        if (currentSnap.firmwareState.lastComReg0Value == 1 && currentSnap.mt7601uRxdcCalResult != null) {
-            markOverlayStep("radio_ready", "MT7601U Radio State", "Firmware & calibration already active", StartupStepStatus.DONE)
+        val skipInit = !OneTapReadyPolicy.shouldRunInit(
+            adapterInitializedThisSession = adapterInitializedThisSession,
+            initializedDeviceName = initializedUsbDeviceName,
+            currentDeviceName = wifiDev.deviceName,
+            hasFirmwareRunning = currentSnap.firmwareState.lastComReg0Value == 1,
+            hasRxdcCalResult = currentSnap.mt7601uRxdcCalResult != null,
+        )
+        if (skipInit) {
+            markOverlayStep("radio_ready", "MT7601U Radio State", "Adapter already ready in this session", StartupStepStatus.DONE)
             if (showOverlay) {
                 syncOverlay(completed = true)
-                delay(350L)
+                delay(200L)
                 _uiState.update { it.copy(bringupOverlay = BringupOverlayState()) }
             }
             return Result.success(wifiDev)
@@ -10777,6 +11913,7 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(isReadingEeprom = true) }
             when (val res4 = Mt7601uEepromReader.readEepromAndMac(manager, dev4, ::appendLog)) {
                 is Mt7601uEepromReader.EepromReadOutcome.Completed -> {
+                    recordFactoryMacFromEeprom(res4.result)
                     _uiState.update {
                         it.copy(
                             isReadingEeprom = false,
@@ -11070,6 +12207,9 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
         val readyDev = findTargetWifiUsbDevice()
             ?: return failInitStep("usb_ready", "Verify 148F:7601", "148F:7601 disconnected during initialization")
+        adapterInitializedThisSession = true
+        initializedUsbDeviceName = readyDev.deviceName
+        _uiState.update { it.copy(adapterReadyThisSession = true) }
         if (showOverlay) {
             syncOverlay(completed = true)
             delay(350L)
@@ -11140,6 +12280,13 @@ class UsbSwitcherViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        anrWatchdog?.stop()
+        anrWatchdog = null
+        updateCooldownJob?.cancel()
+        updateCooldownJob = null
+        if (!Mt7601uSessionController.isActive() && !Mt7601uVpnController.isActive()) {
+            AppExitTracker.markCleanShutdown()
+        }
         Mt7601uSessionController.setUiSupervisorAlive(false)
         quickConnectJob?.cancel()
         supervisorJob?.cancel()

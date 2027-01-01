@@ -228,7 +228,7 @@ private fun LiveTelemetryCard(
                     }
                     Column {
                         Text(
-                            text = "Live Throughput & Link Counters",
+                            text = "Live Dongle Throughput & Link Counters",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -377,7 +377,7 @@ private fun CounterChipTile(
 }
 
 @Composable
-private fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
+internal fun OptimizationTogglesCard(settings: SpeedDebugSettings) {
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -544,7 +544,7 @@ private fun BuiltInSpeedTestCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Built-in Download / Upload Speed Test",
+                text = "Dongle Speed Test (Download / Upload via VPN)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )

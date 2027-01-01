@@ -414,6 +414,7 @@ object Mt7601uPassiveScanner {
         // Fixed beacon header = 12 bytes (8B Timestamp, 2B Beacon Interval, 2B Capability)
         val capInfo = Mt7601uProtocol.decodeLe16(buffer, bodyOffset + 10)
         var hasSecurity = (capInfo and Mt7601uMgmtFrames.WLAN_CAPABILITY_PRIVACY) != 0
+        var hasWps = false
         var iePos = bodyOffset + 12
         val ieEnd = bodyOffset + bodyLen
         var ssid: String? = null
@@ -461,14 +462,16 @@ object Mt7601uPassiveScanner {
                         }
                     }
                 }
-                221 -> { // Vendor Specific (check WPA OUI 00:50:F2:01)
+                221 -> { // Vendor Specific (WPA OUI 00:50:F2:01; WFA WPS OUI 00:50:F2:04)
                     if (ieLen >= 4 &&
                         (buffer[iePos].toInt() and 0xFF) == 0x00 &&
                         (buffer[iePos + 1].toInt() and 0xFF) == 0x50 &&
-                        (buffer[iePos + 2].toInt() and 0xFF) == 0xF2 &&
-                        (buffer[iePos + 3].toInt() and 0xFF) == 0x01
+                        (buffer[iePos + 2].toInt() and 0xFF) == 0xF2
                     ) {
-                        hasSecurity = true
+                        when (buffer[iePos + 3].toInt() and 0xFF) {
+                            0x01 -> hasSecurity = true
+                            0x04 -> hasWps = true
+                        }
                     }
                 }
             }
@@ -482,6 +485,7 @@ object Mt7601uPassiveScanner {
             rssiDbm = rssiDbm,
             beaconCount = 1,
             isSecured = hasSecurity,
+            wpsEnabled = hasWps,
         )
     }
 
@@ -506,6 +510,7 @@ object Mt7601uPassiveScanner {
                     rssiDbm = bestRssi,
                     beaconCount = existing.beaconCount + item.beaconCount,
                     isSecured = existing.isSecured || item.isSecured,
+                    wpsEnabled = existing.wpsEnabled || item.wpsEnabled,
                 )
             }
         }
@@ -550,6 +555,7 @@ object Mt7601uPassiveScanner {
         var bbpR0 = 0
         var macSysCtrlFinal = -1
         var macRestoreFailed = false
+        var macDetachWarning: String? = null
         var currentStage = "init"
 
         var totalFrames = 0
@@ -927,19 +933,34 @@ object Mt7601uPassiveScanner {
                     }
                     macSysCtrlFinal = readBack
                     if (readBack != 0x00000000) {
-                        macRestoreFailed = true
                         val hex = Mt7601uProtocol.formatU32Hex(readBack)
-                        val msg = "CRITICAL: MT_MAC_SYS_CTRL restore failed after Step 12! Read=$hex (expected 0x00000000)"
-                        emitBoth(LogLevel.ERROR, msg, raw)
-                        onMacRestoreCriticalError?.invoke(msg)
+                        val stillAttached = isDeviceStillAttached(manager, device)
+                        if (isMacVerifyFailureDueToDetach(stillAttached, raw)) {
+                            val warnMsg = "USB DETACHED during final MT_MAC_SYS_CTRL verify (read=$hex); scan preserved with warning."
+                            macDetachWarning = warnMsg
+                            emitBoth(LogLevel.WARN, warnMsg, raw)
+                        } else {
+                            macRestoreFailed = true
+                            val msg = "CRITICAL: MT_MAC_SYS_CTRL restore failed after Step 12! Read=$hex (expected 0x00000000)"
+                            emitBoth(LogLevel.ERROR, msg, raw)
+                            onMacRestoreCriticalError?.invoke(msg)
+                        }
                     } else {
                         fullLog(LogLevel.INFO, "Step 12 finally verified: MT_MAC_SYS_CTRL == 0x00000000", raw)
                     }
                 } catch (e: Exception) {
-                    macRestoreFailed = true
-                    val msg = "CRITICAL: Failed to verify MT_MAC_SYS_CTRL=0x00000000 in Step 12 finally: ${e.message ?: e::class.java.simpleName}"
-                    emitBoth(LogLevel.ERROR, msg, null)
-                    onMacRestoreCriticalError?.invoke(msg)
+                    val detail = e.message ?: e::class.java.simpleName
+                    val stillAttached = isDeviceStillAttached(manager, device)
+                    if (isMacVerifyFailureDueToDetach(stillAttached, detail)) {
+                        val warnMsg = "USB DETACHED during final MT_MAC_SYS_CTRL verify ($detail); scan preserved with warning."
+                        macDetachWarning = warnMsg
+                        emitBoth(LogLevel.WARN, warnMsg, null)
+                    } else {
+                        macRestoreFailed = true
+                        val msg = "CRITICAL: Failed to verify MT_MAC_SYS_CTRL=0x00000000 in Step 12 finally: $detail"
+                        emitBoth(LogLevel.ERROR, msg, null)
+                        onMacRestoreCriticalError?.invoke(msg)
+                    }
                 }
 
                 // Drain any residual RX/MCU packets after stopping MAC cleanly so reruns without replug stay healthy
@@ -1037,13 +1058,17 @@ object Mt7601uPassiveScanner {
                 )
             }
 
-            val headline = "Passive Scan OK: ${networks.size} network(s), $totalFrames frame(s) (${totalElapsedMs}ms)"
+            val headline = if (macDetachWarning != null) {
+                "Passive Scan OK (warning: USB detached on cleanup): ${networks.size} network(s), $totalFrames frame(s) (${totalElapsedMs}ms)"
+            } else {
+                "Passive Scan OK: ${networks.size} network(s), $totalFrames frame(s) (${totalElapsedMs}ms)"
+            }
             emitStep12Summary(
                 passed = true,
                 keyLine2 = "Channels=${SCAN_CHANNELS.joinToString(",")} | Frames=$totalFrames | Beacons=$totalBeacons",
                 keyLine3 = "Networks=${networks.size} | Elapsed=${totalElapsedMs}ms | $chSummary",
                 statusLine4 = "MAC_SYS_CTRL=$macHex | RX_FILTR=0x%08X | BBP_R0=0x%02X".format(RX_FILTER_PASSIVE_SCAN, bbpR0),
-                errorCode = "NONE",
+                errorCode = if (macDetachWarning != null) "USB_DETACHED_IN_FINALLY" else "NONE",
             )
 
             PassiveScanOutcome.Completed(
@@ -1059,6 +1084,7 @@ object Mt7601uPassiveScanner {
                     rxFilterValue = RX_FILTER_PASSIVE_SCAN,
                     bbpVersionByte = bbpR0,
                     summaryHeadline = headline,
+                    detachWarning = macDetachWarning,
                 ),
             )
         } catch (ce: CancellationException) {
@@ -1775,5 +1801,20 @@ object Mt7601uPassiveScanner {
             }
         }
         throw Step12FailFastException("$label (0x%04X)".format(wIndex), "controlTransfer OUT failed (last ret=$lastRet)", "USB_CTRL_OUT_ERR")
+    }
+
+    internal fun isDeviceStillAttached(manager: UsbManager, device: UsbDevice): Boolean =
+        runCatching {
+            manager.deviceList.values.any {
+                it.vendorId == device.vendorId &&
+                    it.productId == device.productId &&
+                    it.deviceName == device.deviceName
+            }
+        }.getOrDefault(false)
+
+    internal fun isMacVerifyFailureDueToDetach(deviceStillAttached: Boolean, errorDetail: String?): Boolean {
+        if (!deviceStillAttached) return true
+        val lower = errorDetail?.lowercase(java.util.Locale.US).orEmpty()
+        return lower.contains("enodev") || lower.contains("detached") || lower.contains("no such device")
     }
 }

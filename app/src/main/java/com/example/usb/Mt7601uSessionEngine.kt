@@ -190,9 +190,12 @@ class Mt7601uSessionEngine(
     private var deviceDetached = false
 
     private val ctrlLock = Any()
-    private val txExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "mt7601u-tx").apply { isDaemon = true }
-    }
+    private val txExecutor = Executors.newSingleThreadExecutor(
+        WorkerThreadSafety.makeDaemonThreadFactory(
+            baseName = "mt7601u-tx",
+            isShuttingDown = { !dataTxRunning || disconnectRequested.get() },
+        ),
+    )
 
     private var connection: UsbDeviceConnection? = null
     private var claimedInterface: UsbInterface? = null
@@ -1644,9 +1647,12 @@ class Mt7601uSessionEngine(
             }
 
             // Offload MT_TX_STAT_FIFO control IN polling off the TX submission threads so USB bulk OUT never stalls
-            val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
-                Thread(r, "mt7601u-tx-stat").apply { isDaemon = true }
-            }
+            val scheduler = Executors.newSingleThreadScheduledExecutor(
+                WorkerThreadSafety.makeDaemonThreadFactory(
+                    baseName = "mt7601u-tx-stat",
+                    isShuttingDown = { !dataTxRunning || disconnectRequested.get() },
+                ),
+            )
             statScheduler = scheduler
             scheduler.scheduleWithFixedDelay(
                 {
@@ -1665,8 +1671,12 @@ class Mt7601uSessionEngine(
             // Bulk AC_BE TX drain thread (non-blocking, bounded 4 KB transfers, max 16 KB in-flight)
             val bulkThread = Thread({
                 val batch = ArrayList<TxQueueItem>(16)
-                while (dataTxRunning && !disconnectRequested.get()) {
-                    val first = dataTxQueue.poll(100L) ?: continue
+                WorkerThreadSafety.runTxDrainLoop(
+                    threadLabel = "mt7601u-tx-drain",
+                    queue = dataTxQueue,
+                    pollTimeoutMs = 100L,
+                    isRunning = { dataTxRunning && !disconnectRequested.get() },
+                ) { first ->
                     batch.clear()
                     batch.add(first)
 
@@ -1687,7 +1697,7 @@ class Mt7601uSessionEngine(
                         SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
                         if (!dataTxRunning || disconnectRequested.get()) {
                             for (item in batch) item.ackDeferred?.complete(false)
-                            continue
+                            return@runTxDrainLoop
                         }
                         val packed = if (batch.size == 1) {
                             Mt7601uSessionFrames.PackedTxBatch(transferBytes = first.pkt, packetCount = 1)
@@ -1741,14 +1751,22 @@ class Mt7601uSessionEngine(
                 }
             }, "mt7601u-tx-drain")
             bulkThread.isDaemon = true
+            bulkThread.uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-tx-drain",
+                isShuttingDown = { !dataTxRunning || disconnectRequested.get() },
+            )
             dataTxThread = bulkThread
             bulkThread.start()
 
             // Urgent AC_VO TX drain thread (TCP ACKs, DNS, ARP, EAPOL, ICMP, Keepalive — zero bulk HoL blocking)
             val voThread = Thread({
                 val batch = ArrayList<TxQueueItem>(16)
-                while (dataTxRunning && !disconnectRequested.get()) {
-                    val first = urgentTxQueue.poll(100L) ?: continue
+                WorkerThreadSafety.runTxDrainLoop(
+                    threadLabel = "mt7601u-vo-tx-drain",
+                    queue = urgentTxQueue,
+                    pollTimeoutMs = 100L,
+                    isRunning = { dataTxRunning && !disconnectRequested.get() },
+                ) { first ->
                     batch.clear()
                     batch.add(first)
 
@@ -1769,7 +1787,7 @@ class Mt7601uSessionEngine(
                         SpeedDebugController.recordQueueDepth(dataTxQueue.size() + urgentTxQueue.size())
                         if (!dataTxRunning || disconnectRequested.get()) {
                             for (item in batch) item.ackDeferred?.complete(false)
-                            continue
+                            return@runTxDrainLoop
                         }
                         val packed = if (batch.size == 1) {
                             Mt7601uSessionFrames.PackedTxBatch(transferBytes = first.pkt, packetCount = 1)
@@ -1841,6 +1859,8 @@ class Mt7601uSessionEngine(
             val slot = try {
                 urbPool.poll(1200L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                WorkerThreadSafety.logInterruptExit("submitTxTransfer")
                 null
             }
             if (slot == null) {
@@ -1987,7 +2007,13 @@ class Mt7601uSessionEngine(
             } else {
                 SpeedDebugController.recordTxBytes(pkt.size.toLong())
                 if (settleDelayMs > 0L) {
-                    Thread.sleep(settleDelayMs)
+                    try {
+                        Thread.sleep(settleDelayMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        WorkerThreadSafety.logInterruptExit("mt7601u-tx")
+                        return@submit true
+                    }
                 }
                 synchronized(ctrlLock) {
                     drainTxStatLocked("data")
@@ -2152,7 +2178,13 @@ class Mt7601uSessionEngine(
                             vpnListener?.onLinkStateChanged(false)
                             break
                         }
-                        Thread.sleep(10L)
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            WorkerThreadSafety.logInterruptExit("mt7601u-urb-reaper")
+                            break
+                        }
                         continue
                     }
                     if (completedReq == null) {
@@ -2242,6 +2274,10 @@ class Mt7601uSessionEngine(
                 urbReaperRunning = false
             }, "mt7601u-urb-reaper")
             reaper.isDaemon = true
+            reaper.uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+                threadLabel = "mt7601u-urb-reaper",
+                isShuttingDown = { (!rxLoopRunning && !dataTxRunning) || disconnectRequested.get() },
+            )
             urbReaperThread = reaper
             reaper.start()
         }
@@ -2306,12 +2342,22 @@ class Mt7601uSessionEngine(
                             vpnListener?.onLinkStateChanged(false)
                             break
                         }
-                        Thread.sleep(20L)
+                        try {
+                            Thread.sleep(20L)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            WorkerThreadSafety.logInterruptExit("mt7601u-rx")
+                            break
+                        }
                     }
                 }
             }
         }, "mt7601u-rx")
         thread.isDaemon = true
+        thread.uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+            threadLabel = "mt7601u-rx",
+            isShuttingDown = { !rxLoopRunning || disconnectRequested.get() },
+        )
         rxThread = thread
         thread.start()
     }
@@ -2361,6 +2407,8 @@ class Mt7601uSessionEngine(
                 val chunk = try {
                     parseQueue.poll(100L, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    WorkerThreadSafety.logInterruptExit("mt7601u-rx-parser")
                     break
                 } ?: continue
                 try {
@@ -2372,6 +2420,10 @@ class Mt7601uSessionEngine(
             }
         }, "mt7601u-rx-parser")
         parserThread.isDaemon = true
+        parserThread.uncaughtExceptionHandler = WorkerThreadSafety.makeWorkerExceptionHandler(
+            threadLabel = "mt7601u-rx-parser",
+            isShuttingDown = { !rxLoopRunning || disconnectRequested.get() },
+        )
         rxParserThread = parserThread
         parserThread.start()
 
@@ -2590,6 +2642,13 @@ class Mt7601uSessionEngine(
             drainEp84(stepConn, epRx, rxBuffer)
             writeReg32(stepConn, Mt7601uMacInitializer.MT_MAC_ADDR_DW0, Mt7601uMacInitializer.buildMacAddrDw0(txPowerCfg.chipMac))
             writeReg32(stepConn, Mt7601uMacInitializer.MT_MAC_ADDR_DW1, Mt7601uMacInitializer.buildMacAddrDw1(txPowerCfg.chipMac))
+            val activeMacStr = Mt7601uMacInitializer.formatMacBytes(txPowerCfg.chipMac)
+            val macMode = if (DongleMacManager.currentOverrideMacBytes() != null) "Randomised" else "Factory"
+            emitBoth(
+                LogLevel.INFO,
+                "Step 17a: Active dongle MAC=$activeMacStr ($macMode) written to MT_MAC_ADDR_DW0/DW1",
+                null,
+            )
 
             val bssidDw0 = Mt7601uMgmtFrames.macBytesToBssidDw0(targetAp.bssidBytes)
             val bssidDw1 = Mt7601uMgmtFrames.macBytesToBssidDw1(targetAp.bssidBytes) and 0xFFFF

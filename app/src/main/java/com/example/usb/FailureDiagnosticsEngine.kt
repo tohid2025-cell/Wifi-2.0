@@ -42,6 +42,7 @@ data class FailureDiagnosticInput(
     val usbRxFailures: Long = 0L,
     val httpStatusCode: Int? = null,
     val rateLimitRemaining: Int? = null,
+    val canRequestPackageInstalls: Boolean? = null,
     val recentLogs: List<LogEntry> = emptyList(),
 )
 
@@ -121,6 +122,14 @@ object FailureDiagnosticsEngine {
         }
         val logTextLower = logStrings.joinToString("\n").lowercase(Locale.US)
         val allTextLower = "$combinedText\n$logTextLower"
+        val hasUsbDetachEvidence = allTextLower.contains("usb detached") ||
+            allTextLower.contains("device detached") ||
+            allTextLower.contains("enodev") ||
+            allTextLower.contains("unplugged") ||
+            (
+                (allTextLower.contains("detached") || allTextLower.contains("replug") || allTextLower.contains("removed")) &&
+                    (allTextLower.contains("controltransfer") || allTextLower.contains("ret=-1") || allTextLower.contains("returned -1"))
+                )
 
         val registerCounterParts = buildList {
             if (isWifiDomain) {
@@ -281,7 +290,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 5. MCU command timeout / EP0 controlTransfer stall (Wi-Fi or Stage-1 USB domain)
-        if (isWifiDomain || isStage1Domain) {
+        if ((isWifiDomain || isStage1Domain) && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("mcu") && (allTextLower.contains("timeout") || allTextLower.contains("no response") || allTextLower.contains("fail"))) {
@@ -312,11 +321,19 @@ object FailureDiagnosticsEngine {
         if (isWifiDomain || isStage1Domain) {
             var score = 0
             val evidence = mutableListOf<String>()
+            if (hasUsbDetachEvidence) {
+                score = 120
+                evidence += findMatchingLogLines(logStrings, "usb detached", "detached", "enodev", "controltransfer", "ret=-1", input.errorText)
+                if (evidence.isEmpty()) {
+                    evidence += "USB detached or detach-linked controlTransfer ret=-1 detected"
+                }
+            }
             if (input.usbTxFailures > 0L || input.usbRxFailures > 0L) {
                 score += 55
                 evidence += "usbTxFailures=${input.usbTxFailures}, usbRxFailures=${input.usbRxFailures}"
             }
             if (allTextLower.contains("usb detached") ||
+                allTextLower.contains("device detached") ||
                 allTextLower.contains("bulktransfer") ||
                 allTextLower.contains("claiminterface") ||
                 allTextLower.contains("claim interface") ||
@@ -325,10 +342,14 @@ object FailureDiagnosticsEngine {
                 allTextLower.contains("power") ||
                 allTextLower.contains("otg") ||
                 allTextLower.contains("enodev") ||
-                allTextLower.contains("urb")
+                allTextLower.contains("urb") ||
+                allTextLower.contains("detached")
             ) {
                 score += 45
                 evidence += findMatchingLogLines(logStrings, "detached", "bulk", "claim", "opendevice", "connection", "urb", input.errorText)
+            }
+            if (hasUsbDetachEvidence) {
+                score = maxOf(score, 120)
             }
             if (score >= 25) {
                 candidates += DiagnosedCause(
@@ -343,7 +364,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 7. Dongle stuck / needs replug / Mass Storage mode / MAC_SYS_CTRL not 0 (Wi-Fi domain only)
-        if (isWifiDomain) {
+        if (isWifiDomain && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (allTextLower.contains("148f:2878") ||
@@ -439,7 +460,7 @@ object FailureDiagnosticsEngine {
         }
 
         // 10. Calibration / RXDC / BBP convergence failure (Wi-Fi domain only)
-        if (isWifiDomain) {
+        if (isWifiDomain && !hasUsbDetachEvidence) {
             var score = 0
             val evidence = mutableListOf<String>()
             if (itemLower.contains("cal") || itemLower.contains("rxdc") || itemLower.contains("bbp") || itemLower.contains("rf")) {
@@ -482,27 +503,107 @@ object FailureDiagnosticsEngine {
             }
         }
 
-        // 12. APK Install Permission / Package Installer Error (APK Install domain ONLY)
+        // 12. APK Install Permission / Signing Key / Pre-check / PackageInstaller Error (APK Install domain ONLY)
         if (isApkDomain) {
-            var score = 0
-            val evidence = mutableListOf<String>()
-            if (allTextLower.contains("unknown app") ||
-                allTextLower.contains("install_packages") ||
-                allTextLower.contains("fileprovider") ||
-                allTextLower.contains("package installer") ||
-                allTextLower.contains("allow from this source")
-            ) {
-                score += 80
-                evidence += input.errorText
+            val allowUnknownSourcesCause = when (input.canRequestPackageInstalls) {
+                false -> true
+                true -> false
+                null -> allTextLower.contains("unknown app") ||
+                    allTextLower.contains("install_packages") ||
+                    allTextLower.contains("allow from this source")
             }
-            if (score >= 35) {
+            if (allowUnknownSourcesCause) {
                 candidates += DiagnosedCause(
                     id = "apk_install_permission",
                     title = "App installation blocked or missing 'Install unknown apps' permission",
-                    likelihood = scoreToLikelihood(score),
-                    likelihoodScore = score,
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 95,
                     suggestedFix = "Enable 'Allow from this source' for USB Switcher when Android prompts, then tap Install APK again.",
-                    evidence = cleanEvidence(evidence, listOf(input.errorText)),
+                    evidence = cleanEvidence(
+                        listOfNotNull(input.canRequestPackageInstalls?.let { "canRequestPackageInstalls=$it" }, input.errorText),
+                        listOf(input.errorText),
+                    ),
+                )
+            }
+            if (allTextLower.contains("different key") ||
+                allTextLower.contains("uninstall once") ||
+                allTextLower.contains("signing") ||
+                allTextLower.contains("status_failure_conflict")
+            ) {
+                candidates += DiagnosedCause(
+                    id = "apk_signing_key_mismatch",
+                    title = "Signed with a different key. Uninstall once, then install; later updates work in-app",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 98,
+                    suggestedFix = "Uninstall the current USB Switcher build once, then install the release APK from tohid2025-cell/Wifi-.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("downgrade") ||
+                (allTextLower.contains("version") && allTextLower.contains("not newer")) ||
+                allTextLower.contains("versioncode")
+            ) {
+                candidates += DiagnosedCause(
+                    id = "apk_version_not_newer",
+                    title = "Downloaded APK versionCode is not newer than installed build",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 90,
+                    suggestedFix = "Check tohid2025-cell/Wifi- releases for a higher versionCode APK.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("sha-256") ||
+                allTextLower.contains("size check failed") ||
+                allTextLower.contains("status_failure_invalid") ||
+                allTextLower.contains("corrupt")
+            ) {
+                candidates += DiagnosedCause(
+                    id = "apk_corrupt_or_invalid",
+                    title = "Downloaded APK failed integrity verification or appears corrupt",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 88,
+                    suggestedFix = "Re-download the release APK over a stable connection.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("storage") || allTextLower.contains("status_failure_storage")) {
+                candidates += DiagnosedCause(
+                    id = "apk_insufficient_storage",
+                    title = "Not enough free internal storage to install APK",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 84,
+                    suggestedFix = "Free at least 50 MB of internal storage and retry.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("incompatible") || allTextLower.contains("status_failure_incompatible")) {
+                candidates += DiagnosedCause(
+                    id = "apk_incompatible_device",
+                    title = "APK is incompatible with this device or Android version",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 82,
+                    suggestedFix = "Check minimum Android 7.0+ and ABI compatibility.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("status_failure_blocked") || allTextLower.contains("blocked")) {
+                candidates += DiagnosedCause(
+                    id = "apk_install_blocked",
+                    title = "Installation blocked by Play Protect or device policy",
+                    likelihood = CauseLikelihood.HIGH,
+                    likelihoodScore = 80,
+                    suggestedFix = "Check Android security prompts or install via 'Open Release in Browser'.",
+                    evidence = listOf(input.errorText),
+                )
+            }
+            if (allTextLower.contains("status_failure_aborted") || allTextLower.contains("aborted") || allTextLower.contains("cancel")) {
+                candidates += DiagnosedCause(
+                    id = "apk_install_aborted",
+                    title = "Installation was cancelled by user or system",
+                    likelihood = CauseLikelihood.MEDIUM,
+                    likelihoodScore = 50,
+                    suggestedFix = "Tap Install APK again and confirm Update when prompted.",
+                    evidence = listOf(input.errorText),
                 )
             }
         }

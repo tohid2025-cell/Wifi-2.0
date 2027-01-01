@@ -17,8 +17,6 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +37,7 @@ import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.UsbSwitcherUiState
+import com.example.ui.theme.GlassCard
 
 @Composable
 fun Mt7601uWpa2HandshakeCard(
@@ -51,20 +50,17 @@ fun Mt7601uWpa2HandshakeCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val result = state.mt7601uWpa2HandshakeResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("wpa2_handshake_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
+        accentBorderColor = when {
                 state.wpa2HandshakeRestoreFailed || result?.failed == true -> MaterialTheme.colorScheme.error
                 result != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
                 else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
             },
-        ),
+        accentBorderAlpha = 0.7f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

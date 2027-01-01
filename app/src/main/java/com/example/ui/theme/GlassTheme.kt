@@ -4,7 +4,6 @@ import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -15,9 +14,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -38,6 +40,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -47,6 +51,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.usb.CauseLikelihood
 import com.example.usb.FailureDiagnosticsReport
@@ -60,10 +66,11 @@ fun GlassMeshBackground(
         modifier = modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(
+                Brush.linearGradient(
                     colors = listOf(
                         GlassBgDeep,
                         GlassBgMid,
+                        Color(0xFF0A1629),
                         GlassBgDeep,
                     ),
                 ),
@@ -80,38 +87,38 @@ fun GlassMeshBackground(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        GlassOrbCyan.copy(alpha = 0.28f),
+                        GlassOrbCyan.copy(alpha = 0.30f),
                         Color.Transparent,
                     ),
                     center = Offset(w * 0.16f, h * 0.14f),
-                    radius = w * 0.65f,
+                    radius = w * 0.68f,
                 ),
                 center = Offset(w * 0.16f, h * 0.14f),
-                radius = w * 0.65f,
+                radius = w * 0.68f,
             )
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        GlassOrbViolet.copy(alpha = 0.22f),
+                        GlassOrbViolet.copy(alpha = 0.24f),
                         Color.Transparent,
                     ),
                     center = Offset(w * 0.88f, h * 0.34f),
-                    radius = w * 0.62f,
+                    radius = w * 0.64f,
                 ),
                 center = Offset(w * 0.88f, h * 0.34f),
-                radius = w * 0.62f,
+                radius = w * 0.64f,
             )
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        GlassOrbEmerald.copy(alpha = 0.18f),
+                        GlassOrbEmerald.copy(alpha = 0.20f),
                         Color.Transparent,
                     ),
                     center = Offset(w * 0.28f, h * 0.86f),
-                    radius = w * 0.70f,
+                    radius = w * 0.72f,
                 ),
                 center = Offset(w * 0.28f, h * 0.86f),
-                radius = w * 0.70f,
+                radius = w * 0.72f,
             )
         }
         content()
@@ -120,22 +127,31 @@ fun GlassMeshBackground(
 
 fun glassCardBorderBrush(
     accentColor: Color = GlassCardBorderBright,
-    accentAlpha: Float = 0.36f,
+    accentAlpha: Float = 0.42f,
 ): Brush = Brush.linearGradient(
     colors = listOf(
+        Color.White.copy(alpha = (accentAlpha * 0.78f).coerceAtMost(0.65f)),
         accentColor.copy(alpha = accentAlpha),
-        GlassCardBorderSoft.copy(alpha = 0.22f),
-        accentColor.copy(alpha = accentAlpha * 0.55f),
+        GlassCardBorderSoft.copy(alpha = 0.20f),
+        accentColor.copy(alpha = accentAlpha * 0.48f),
     ),
+    start = Offset.Zero,
+    end = Offset(900f, 900f),
 )
 
+/**
+ * Base/bottom glass layer card: translucent frosted fill + thin specular top highlight
+ * + RenderEffect backdrop glow on Android 12+ (with rich translucent fallback on Android < 12).
+ */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(18.dp),
     accentBorderColor: Color = GlassCardBorderBright,
-    accentBorderAlpha: Float = 0.36f,
-    containerColor: Color = GlassCardFill.copy(alpha = 0.66f),
+    accentBorderAlpha: Float = 0.38f,
+    containerColor: Color = GlassCardFill.copy(
+        alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.56f else 0.72f,
+    ),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Card(
@@ -153,16 +169,121 @@ fun GlassCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.06f),
-                            Color.Transparent,
-                            Color.White.copy(alpha = 0.02f),
+                .clip(shape),
+        ) {
+            // Frosted backdrop diffusion layer (kept strictly behind foreground text)
+            val frostBackdropModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Modifier
+                    .matchParentSize()
+                    .blur(18.dp)
+            } else {
+                Modifier.matchParentSize()
+            }
+            Box(
+                modifier = frostBackdropModifier
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.08f),
+                                Color.Transparent,
+                                Color(0xFF040A14).copy(alpha = 0.14f),
+                            ),
                         ),
                     ),
-                ),
+            )
+            // Soft inner specular rim at the top edge
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color.White.copy(alpha = 0.24f),
+                                Color.Transparent,
+                            ),
+                        ),
+                    ),
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                content = content,
+            )
+        }
+    }
+}
+
+/**
+ * Elevated top-layer glass card with deeper ambient shadow and brighter frosted sheen,
+ * creating distinct two-layer iOS glass depth above bottom-layer cards.
+ */
+@Composable
+fun GlassTopCard(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(20.dp),
+    accentBorderColor: Color = GlassCardBorderBright,
+    accentBorderAlpha: Float = 0.56f,
+    containerColor: Color = GlassCardElevatedFill.copy(
+        alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.68f else 0.82f,
+    ),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val elevatedModifier = modifier.shadow(
+        elevation = 14.dp,
+        shape = shape,
+        ambientColor = Color.Black.copy(alpha = 0.45f),
+        spotColor = accentBorderColor.copy(alpha = 0.26f),
+    )
+    Card(
+        modifier = elevatedModifier,
+        shape = shape,
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        border = BorderStroke(
+            width = 1.2.dp,
+            brush = glassCardBorderBrush(accentBorderColor, accentBorderAlpha),
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape),
         ) {
+            val frostBackdropModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Modifier
+                    .matchParentSize()
+                    .blur(22.dp)
+            } else {
+                Modifier.matchParentSize()
+            }
+            Box(
+                modifier = frostBackdropModifier
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.13f),
+                                accentBorderColor.copy(alpha = 0.05f),
+                                Color.Transparent,
+                                Color(0xFF040914).copy(alpha = 0.16f),
+                            ),
+                        ),
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.08f),
+                                Color.White.copy(alpha = 0.36f),
+                                Color.White.copy(alpha = 0.08f),
+                            ),
+                        ),
+                    ),
+            )
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 content = content,
@@ -175,8 +296,8 @@ fun GlassCard(
 fun GlassSurface(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(12.dp),
-    containerColor: Color = GlassCardElevatedFill.copy(alpha = 0.54f),
-    borderColor: Color = GlassCardBorderBright.copy(alpha = 0.22f),
+    containerColor: Color = GlassCardElevatedFill.copy(alpha = 0.56f),
+    borderColor: Color = GlassCardBorderBright.copy(alpha = 0.24f),
     borderWidth: Dp = 1.dp,
     content: @Composable () -> Unit,
 ) {
@@ -189,6 +310,51 @@ fun GlassSurface(
     )
 }
 
+/**
+ * Shared frosted iOS-like glass dialog container used across all app dialogs.
+ */
+@Composable
+fun GlassDialog(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentBorderColor: Color = GlassCardBorderBright,
+    properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = properties,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlassTopCard(
+                modifier = modifier
+                    .widthIn(max = 520.dp)
+                    .heightIn(max = 680.dp)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                accentBorderColor = accentBorderColor,
+                accentBorderAlpha = 0.55f,
+                containerColor = GlassCardElevatedFill.copy(
+                    alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.84f else 0.94f,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun FailureDiagnosticsCard(
     report: FailureDiagnosticsReport,
@@ -196,13 +362,13 @@ fun FailureDiagnosticsCard(
     onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    GlassCard(
+    GlassTopCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("failure_diagnostics_card"),
         accentBorderColor = MaterialTheme.colorScheme.error,
         accentBorderAlpha = 0.72f,
-        containerColor = Color(0xFF28121B).copy(alpha = 0.76f),
+        containerColor = Color(0xFF28121B).copy(alpha = 0.78f),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

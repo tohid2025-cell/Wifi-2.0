@@ -425,4 +425,34 @@ class Mt7601uActiveScannerTest {
         Mt7601uProtocol.writeLe32(out, segLen - Mt7601uPassiveScanner.MT_FCE_INFO_LEN, 0)
         return out
     }
+
+    @Test
+    fun `isMacVerifyFailureDueToDetach treats unplugged device or ENODEV as non-fatal warning`() {
+        assertTrue(Mt7601uActiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = false, errorDetail = "controlTransfer IN failed"))
+        assertTrue(Mt7601uActiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = true, errorDetail = "USB detached while restoring MAC_SYS_CTRL"))
+        assertFalse(Mt7601uActiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = true, errorDetail = "MAC_SYS_CTRL=0x0000000C"))
+
+        val warnResult = Mt7601uActiveScanResult(
+            channelsScanned = listOf(1, 6, 11),
+            channelStats = emptyList(),
+            txEndpointAddress = 0x07,
+            probesSentTotal = 3,
+            totalFrames = 4,
+            totalResponses = 2,
+            responders = emptyList(),
+            firstFrameHex64 = null,
+            elapsedMs = 500L,
+            macSysCtrlFinal = -1,
+            rxFilterValue = Mt7601uActiveScanner.RX_FILTER_ACTIVE_SCAN,
+            autoRspCfgSaved = 0x13,
+            bbpVersionByte = 0x76,
+            chanPowerApplied = "ch1=6",
+            summaryHeadline = "Active Scan OK (dongle detached during cleanup)",
+            failed = false,
+            detachWarning = "Warning: MAC_SYS_CTRL cleanup skipped because USB dongle detached",
+        )
+        assertFalse(warnResult.failed)
+        assertNotNull(warnResult.detachWarning)
+        assertNull(warnResult.failureReason)
+    }
 }

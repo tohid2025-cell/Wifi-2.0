@@ -11,8 +11,10 @@ import com.example.usb.RunAllState
 import com.example.usb.StepLogFormatter
 import com.example.usb.StepRunStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -436,5 +438,32 @@ class Mt7601uPassiveScannerTest {
         // FCE_INFO at end of segment: pkt_type = 0 (DMA_PACKET)
         Mt7601uProtocol.writeLe32(out, segLen - Mt7601uPassiveScanner.MT_FCE_INFO_LEN, 0)
         return out
+    }
+
+    @Test
+    fun `isMacVerifyFailureDueToDetach treats unplugged device or ENODEV as non-fatal warning`() {
+        assertTrue(Mt7601uPassiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = false, errorDetail = "controlTransfer IN failed"))
+        assertTrue(Mt7601uPassiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = true, errorDetail = "ENODEV: no such device"))
+        assertTrue(Mt7601uPassiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = true, errorDetail = "USB detached during cleanup"))
+        assertFalse(Mt7601uPassiveScanner.isMacVerifyFailureDueToDetach(deviceStillAttached = true, errorDetail = "MAC_SYS_CTRL=0x0000000C != 0"))
+
+        val warnResult = Mt7601uPassiveScanResult(
+            channelsScanned = listOf(1, 6, 11),
+            channelStats = emptyList(),
+            totalFrames = 5,
+            totalBeacons = 2,
+            networks = emptyList(),
+            firstFrameHex64 = null,
+            elapsedMs = 400L,
+            macSysCtrlFinal = -1,
+            rxFilterValue = Mt7601uPassiveScanner.RX_FILTER_PASSIVE_SCAN,
+            bbpVersionByte = 0x76,
+            summaryHeadline = "Step 12 PASS with warning",
+            failed = false,
+            detachWarning = "Warning: MAC_SYS_CTRL cleanup skipped because USB dongle detached",
+        )
+        assertFalse(warnResult.failed)
+        assertNotNull(warnResult.detachWarning)
+        assertNull(warnResult.failureReason)
     }
 }

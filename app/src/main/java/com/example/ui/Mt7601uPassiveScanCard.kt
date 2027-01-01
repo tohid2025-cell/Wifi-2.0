@@ -16,8 +16,6 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.WifiFind
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +33,7 @@ import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.UsbSwitcherUiState
+import com.example.ui.theme.GlassCard
 
 @Composable
 fun Mt7601uPassiveScanCard(
@@ -45,20 +44,17 @@ fun Mt7601uPassiveScanCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val scanResult = state.mt7601uPassiveScanResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("passive_scan_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
+        accentBorderColor = when {
                 state.passiveScanRestoreFailed || scanResult?.failed == true -> MaterialTheme.colorScheme.error
                 scanResult != null -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
                 else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
             },
-        ),
+        accentBorderAlpha = 0.7f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

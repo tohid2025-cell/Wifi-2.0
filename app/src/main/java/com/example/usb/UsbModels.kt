@@ -333,6 +333,7 @@ data class Mt7601uPassiveScanNetwork(
     val rssiDbm: Int,
     val beaconCount: Int = 1,
     val isSecured: Boolean = true,
+    val wpsEnabled: Boolean = false,
 ) {
     fun formattedLine(): String =
         "$ssid | $bssid | ch $channel | $rssiDbm dBm"
@@ -359,6 +360,7 @@ data class Mt7601uPassiveScanResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val detachWarning: String? = null,
 )
 
 data class Mt7601uActiveScanResponder(
@@ -368,6 +370,7 @@ data class Mt7601uActiveScanResponder(
     val rssiDbm: Int,
     val responseCount: Int = 1,
     val isSecured: Boolean = true,
+    val wpsEnabled: Boolean = false,
 ) {
     fun formattedLine(): String =
         "$ssid | $bssid | ch $channel | $rssiDbm dBm"
@@ -399,6 +402,7 @@ data class Mt7601uActiveScanResult(
     val summaryHeadline: String,
     val failed: Boolean = false,
     val failureReason: String? = null,
+    val detachWarning: String? = null,
 )
 
 data class Mt7601uTxStatEntry(
@@ -1004,6 +1008,7 @@ data class ScannedWifiNetwork(
     val rssiDbm: Int,
     val isSecured: Boolean,
     val hasSavedPassword: Boolean = false,
+    val wpsEnabled: Boolean = false,
 )
 
 sealed interface QuickConnectStatus {
@@ -1136,6 +1141,17 @@ data class UsbSwitcherUiState(
     val quickConnectStatus: QuickConnectStatus = QuickConnectStatus.Idle,
     val isQuickScanOrConnectRunning: Boolean = false,
     val keepRunningInBackground: Boolean = true,
+    val floatingSignalBubbleEnabled: Boolean = false,
+    val floatingBubbleSizeDp: Int = FloatingBubblePolicy.DEFAULT_SIZE_DP,
+    val floatingBubbleStyle: FloatingBubbleStyle = FloatingBubbleStyle.BARS,
+    val floatingBubbleVisibilityMode: FloatingBubbleVisibilityMode = FloatingBubbleVisibilityMode.ONLY_WHEN_DONGLE_CONNECTED,
+    val floatingBubbleShowSpeed: Boolean = true,
+    val floatingBubbleSpeedMode: FloatingBubbleSpeedMode = FloatingBubbleSpeedMode.DOWNLOAD_ONLY,
+    val floatingBubbleSpeedTextSize: FloatingBubbleSpeedTextSize = FloatingBubbleSpeedTextSize.SMALL,
+    val dongleMacState: DongleMacUiState = DongleMacUiState(),
+    val wpsEnabled: Boolean = false,
+    val adapterReadyThisSession: Boolean = false,
+    val vpnAppRouting: VpnAppRoutingUiState = VpnAppRoutingUiState(),
     val runAllState: RunAllState = RunAllState(),
     val lastDetachedVidPid: String? = null,
     val lastAttachedVidPid: String? = null,
@@ -1150,5 +1166,8 @@ data class UsbSwitcherUiState(
     val dongleHistory: List<DongleHistoryEntry> = emptyList(),
     val driverAssessmentsByVidPid: Map<String, DeviceDriverAssessment> = emptyMap(),
     val latestFailureReport: FailureDiagnosticsReport? = null,
+    val lastExitNotice: ExitReasonNotice? = null,
+    val showRestartScanHint: Boolean = false,
+    val hasCachedScanResults: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
 )

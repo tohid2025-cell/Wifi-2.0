@@ -15,8 +15,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +33,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.Mt7601uCalibrator
 import com.example.usb.Mt7601uProtocol
 import com.example.usb.UsbSwitcherUiState
+import com.example.ui.theme.GlassCard
 
 @Composable
 fun Mt7601uCalCard(
@@ -45,20 +44,17 @@ fun Mt7601uCalCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val calResult = state.mt7601uCalResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cal_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (calResult != null) {
+        accentBorderColor = if (calResult != null) {
                 MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
             } else {
                 MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
             },
-        ),
+        accentBorderAlpha = 0.7f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

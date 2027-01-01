@@ -16,8 +16,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.usb.UsbSwitcherUiState
+import com.example.ui.theme.GlassCard
 
 @Composable
 fun Mt7601uMcuTestCard(
@@ -44,20 +43,17 @@ fun Mt7601uMcuTestCard(
     val isFwRunning = state.firmwareState.lastComReg0Value == 1
     val mcuResult = state.mt7601uMcuTestResult
 
-    Card(
+    GlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("mcu_test_card"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
+        accentBorderColor = when {
                 mcuResult?.responded == true -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
                 mcuResult != null -> MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
                 else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
             },
-        ),
+        accentBorderAlpha = 0.7f,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

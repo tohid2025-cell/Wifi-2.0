@@ -125,21 +125,31 @@ object SpeedTestRunner {
                 if (!isActive) return@launch
                 val midReason = disconnectedReasonOrNull()
                 if (midReason != null) {
+                    val midSummary = "$midReason (DL before drop: $dlNote)"
+                    SpeedDebugController.recordSpeedTestResult(
+                        SpeedTestHistoryEntry(
+                            timestampMs = System.currentTimeMillis(),
+                            downloadMbps = dlMbps,
+                            uploadMbps = 0.0,
+                            summary = midSummary,
+                            succeeded = false,
+                        ),
+                    )
                     SpeedDebugController.updateSpeedTestState(
                         running = false,
                         phase = "Disconnected",
                         downloadMbps = dlMbps,
                         uploadMbps = 0.0,
-                        summary = "$midReason (DL before drop: $dlNote)",
+                        summary = midSummary,
                     )
                     return@launch
                 }
 
                 SpeedDebugController.updateSpeedTestState(
                     running = true,
-                    phase = "Uploading (server-confirmed)...",
+                    phase = "Uploading (via dongle VPN)...",
                     downloadMbps = dlMbps,
-                    summary = "DL: $dlNote | Running ${PARALLEL_CONNECTIONS}x HTTPS upload test (server-confirmed)...",
+                    summary = "DL: $dlNote | Running ${PARALLEL_CONNECTIONS}x HTTPS upload test (server-confirmed via dongle)...",
                 )
 
                 val ulResult = measureHttpUpload(uploadUrl) { liveUlMbps ->
@@ -156,26 +166,58 @@ object SpeedTestRunner {
 
                 val telemetry = SpeedDebugController.tickMbpsWindow()
                 val summary = "DL: $dlNote | UL: $ulNote | Retries=${telemetry.txRetries} RxErr=${telemetry.rxErrors} Drops=${telemetry.drops}"
+                val testSucceeded = dlMbps > 0.0 || ulMbps > 0.0
+                SpeedDebugController.recordSpeedTestResult(
+                    SpeedTestHistoryEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        downloadMbps = dlMbps,
+                        uploadMbps = ulMbps,
+                        summary = summary,
+                        succeeded = testSucceeded,
+                    ),
+                )
                 SpeedDebugController.updateSpeedTestState(
                     running = false,
-                    phase = "Completed",
+                    phase = if (testSucceeded) "Completed" else "Failed",
                     downloadMbps = dlMbps,
                     uploadMbps = ulMbps,
                     summary = summary,
                 )
             } catch (_: CancellationException) {
+                val stoppedSummary = "Dongle speed test stopped (DL=${formatMbps(dlMbps)} Mbps, UL=${formatMbps(ulMbps)} Mbps)."
+                if (dlMbps > 0.0 || ulMbps > 0.0) {
+                    SpeedDebugController.recordSpeedTestResult(
+                        SpeedTestHistoryEntry(
+                            timestampMs = System.currentTimeMillis(),
+                            downloadMbps = dlMbps,
+                            uploadMbps = ulMbps,
+                            summary = stoppedSummary,
+                            succeeded = false,
+                        ),
+                    )
+                }
                 SpeedDebugController.updateSpeedTestState(
                     running = false,
                     phase = "Stopped",
-                    summary = "Speed test stopped (DL=${formatMbps(dlMbps)} Mbps, UL=${formatMbps(ulMbps)} Mbps).",
+                    summary = stoppedSummary,
                 )
             } catch (e: Exception) {
+                val errSummary = "Dongle speed test error: ${e.message ?: e::class.java.simpleName}"
+                SpeedDebugController.recordSpeedTestResult(
+                    SpeedTestHistoryEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        downloadMbps = dlMbps,
+                        uploadMbps = ulMbps,
+                        summary = errSummary,
+                        succeeded = false,
+                    ),
+                )
                 SpeedDebugController.updateSpeedTestState(
                     running = false,
                     phase = "Error",
                     downloadMbps = dlMbps,
                     uploadMbps = ulMbps,
-                    summary = "Speed test error: ${e.message ?: e::class.java.simpleName}",
+                    summary = errSummary,
                 )
             }
         }
@@ -269,7 +311,6 @@ object SpeedTestRunner {
                                 val readNowNs = System.nanoTime()
                                 firstByteAtNs.compareAndSet(0L, readNowNs)
                                 val accumulated = totalBytes.addAndGet(n.toLong())
-                                SpeedDebugController.recordRxBytes(n.toLong())
                                 val prevUi = lastUiNs.get()
                                 if (readNowNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, readNowNs)) {
                                     val baseNs = firstByteAtNs.get().takeIf { it > 0L } ?: wallStartNs
@@ -377,7 +418,6 @@ object SpeedTestRunner {
                             batchOk = true
                             val ackedAtNs = System.nanoTime()
                             val totalAcked = confirmedBytes.addAndGet(effectiveBatchBytes.toLong())
-                            SpeedDebugController.recordTxBytes(effectiveBatchBytes.toLong())
                             val prevUi = lastUiNs.get()
                             if (ackedAtNs - prevUi >= 250_000_000L && lastUiNs.compareAndSet(prevUi, ackedAtNs)) {
                                 val baseNs = measureStartNs.get().takeIf { it > 0L } ?: wallStartNs

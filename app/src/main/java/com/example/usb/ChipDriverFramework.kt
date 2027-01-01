@@ -111,7 +111,7 @@ object Mt7601uChipDriver : WifiChipDriver {
             requiredFilename = "mediatek/mt7601u.bin",
             isBundledInApk = true,
             licenseFilename = "LICENCE.ralink-a-mediatek-company-firmware",
-            futureRemoteManifestUrl = "https://raw.githubusercontent.com/tohid2025-cell/Wifi-2.0/main/chip-manifests/mt7601u.json",
+            futureRemoteManifestUrl = "https://raw.githubusercontent.com/tohid2025-cell/Wifi-/main/chip-manifests/mt7601u.json",
             remoteManifestEnabled = false,
         ),
     )
@@ -197,7 +197,7 @@ object Rtl8188ftvStubDriver : WifiChipDriver {
             requiredFilename = "rtlwifi/rtl8188fufw.bin",
             isBundledInApk = false,
             licenseFilename = "LICENCE.rtlwifi_firmware.txt",
-            futureRemoteManifestUrl = "https://raw.githubusercontent.com/tohid2025-cell/Wifi-2.0/main/chip-manifests/rtl8188ftv.json",
+            futureRemoteManifestUrl = "https://raw.githubusercontent.com/tohid2025-cell/Wifi-/main/chip-manifests/rtl8188ftv.json",
             remoteManifestEnabled = false,
         ),
     )

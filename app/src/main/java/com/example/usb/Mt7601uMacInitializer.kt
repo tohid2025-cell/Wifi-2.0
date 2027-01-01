@@ -405,19 +405,25 @@ object Mt7601uMacInitializer {
                 Mt7601uEepromReader.MT_EE_MAC_ADDR,
                 Mt7601uEepromReader.MT_EE_MAC_ADDR + 6,
             )
-            val (effectiveMac, macWasValid) = sanitizeOrFallbackMac(rawMac)
-            val macString = formatMacBytes(effectiveMac)
+            val (factoryMac, macWasValid) = sanitizeOrFallbackMac(rawMac)
+            val factoryMacString = formatMacBytes(factoryMac)
             if (!macWasValid) {
                 log(
                     LogLevel.WARN,
-                    "EEPROM MAC ${formatMacBytes(rawMac)} is invalid/multicast — using fallback unicast MAC $macString",
+                    "EEPROM MAC ${formatMacBytes(rawMac)} is invalid/multicast — using fallback unicast MAC $factoryMacString",
                     null,
                 )
             }
+            val (effectiveMac, isRandomisedOverride) = DongleMacManager.resolveEffectiveMac(factoryMac)
+            val macString = formatMacBytes(effectiveMac)
 
             log(
                 LogLevel.STEP,
-                "Step 6.5: Programming MAC address $macString (MT_MAC_ADDR_DW0 / DW1)...",
+                if (isRandomisedOverride) {
+                    "Step 6.5: Programming randomised dongle MAC $macString (factory=$factoryMacString) into MT_MAC_ADDR_DW0 / DW1..."
+                } else {
+                    "Step 6.5: Programming factory MAC address $macString (MT_MAC_ADDR_DW0 / DW1)..."
+                },
                 null,
             )
             var registersWritten = 0

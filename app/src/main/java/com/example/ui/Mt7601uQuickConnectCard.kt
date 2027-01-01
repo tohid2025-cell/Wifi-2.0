@@ -16,6 +16,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -34,13 +37,13 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.SignalWifi4Bar
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiFind
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -78,19 +81,29 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.ui.theme.GlassCard
 import com.example.ui.theme.GlassCardFill
+import com.example.ui.theme.GlassDialog
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.usb.ErrorCategory
+import com.example.usb.PlainErrorFormatter
 import com.example.usb.QuickConnectStatus
 import com.example.usb.ScannedWifiNetwork
 import com.example.usb.SessionConnectionState
 import com.example.usb.UsbSwitcherUiState
 import com.example.usb.VpnBridgeState
+import com.example.usb.WifiQrParseResult
+import com.example.usb.WifiQrParser
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Mt7601uQuickConnectCard(
     state: UsbSwitcherUiState,
     isOtherUsbBusy: Boolean,
     onScanWifi: () -> Unit,
+    onOneTapReady: () -> Unit = onScanWifi,
     onSelectNetwork: (ScannedWifiNetwork) -> Unit,
     onOpenPasswordPrompt: () -> Unit,
     onDismissPasswordPrompt: () -> Unit,
@@ -104,6 +117,55 @@ fun Mt7601uQuickConnectCard(
 ) {
     val context = LocalContext.current
     var expandedNetworkKey by remember { mutableStateOf<String?>(null) }
+    var qrScanNotice by remember { mutableStateOf<String?>(null) }
+    var qrPromptDraft by remember { mutableStateOf<Pair<ScannedWifiNetwork, String>?>(null) }
+
+    val openManualFallback: (String) -> Unit = { message ->
+        qrScanNotice = message
+        onUpdateTargetSsid("")
+        onOpenPasswordPrompt()
+    }
+
+    val startQrScan: () -> Unit = {
+        qrScanNotice = null
+        runCatching {
+            val options = GmsBarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .enableAutoZoom()
+                .build()
+            val scanner = GmsBarcodeScanning.getClient(context, options)
+            scanner.startScan()
+                .addOnSuccessListener { barcode ->
+                    when (val parsed = WifiQrParser.parse(barcode.rawValue)) {
+                        is WifiQrParseResult.Valid -> {
+                            val net = parsed.network
+                            onUpdateTargetSsid(net.ssid)
+                            onUpdateWpa2Passphrase(net.password)
+                            qrScanNotice = null
+                            qrPromptDraft = ScannedWifiNetwork(
+                                ssid = net.ssid,
+                                bssid = "qr:${net.ssid}",
+                                channel = 0,
+                                rssiDbm = 0,
+                                isSecured = net.isSecured,
+                                hasSavedPassword = false,
+                            ) to net.password
+                        }
+                        is WifiQrParseResult.Invalid -> openManualFallback(parsed.reason)
+                    }
+                }
+                .addOnCanceledListener { }
+                .addOnFailureListener {
+                    openManualFallback(
+                        "QR scanner is unavailable on this phone (Google Play Services required). Enter the Wi-Fi details manually.",
+                    )
+                }
+        }.onFailure {
+            openManualFallback(
+                "QR scanner is unavailable on this phone (Google Play Services required). Enter the Wi-Fi details manually.",
+            )
+        }
+    }
 
     // Pending action to run right after VPN/notification consent completes
     var pendingDialogSubmission by remember {
@@ -168,8 +230,21 @@ fun Mt7601uQuickConnectCard(
         }
     }
 
+    val activeQrDraft = qrPromptDraft
     val promptNet = state.passwordPromptNetwork
-    if (promptNet != null) {
+    if (activeQrDraft != null) {
+        WifiPasswordPromptDialog(
+            network = activeQrDraft.first,
+            initialPassphrase = activeQrDraft.second,
+            initialRemember = state.savePassphraseEncrypted,
+            fromQr = true,
+            onDismiss = { qrPromptDraft = null },
+            onConfirmConnect = { ssid, pass, remember ->
+                qrPromptDraft = null
+                ensurePermissionsAndConnect(Triple(ssid, pass, remember))
+            },
+        )
+    } else if (promptNet != null) {
         WifiPasswordPromptDialog(
             network = promptNet,
             initialPassphrase = if (state.openAuthAssocTargetSsid.trim() == promptNet.ssid) state.wpa2Passphrase else "",
@@ -229,16 +304,93 @@ fun Mt7601uQuickConnectCard(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (state.adapterReadyThisSession) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                            modifier = Modifier.testTag("adapter_ready_badge"),
+                        ) {
+                            Text(
+                                text = "Ready",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                 }
 
-                Row(
+                // Prominent One Tap Ready primary action (Steps 1–11 + automatic Wi-Fi scan)
+                Button(
+                    onClick = {
+                        expandedNetworkKey = null
+                        onOneTapReady()
+                    },
+                    enabled = !isOtherUsbBusy && !isConnectingOrScanning && !isSessionOrVpnActive,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.adapterReadyThisSession) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        contentColor = if (state.adapterReadyThisSession) {
+                            MaterialTheme.colorScheme.onTertiary
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        },
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("one_tap_ready_button"),
+                ) {
+                    if (isConnectingOrScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column(horizontalAlignment = Alignment.Start) {
+                        Text(
+                            text = stringResource(R.string.action_one_tap_ready),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = if (state.adapterReadyThisSession) {
+                                stringResource(R.string.status_adapter_ready_session)
+                            } else {
+                                stringResource(R.string.subtitle_one_tap_ready)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     TextButton(
                         onClick = {
+                            qrScanNotice = null
                             onUpdateTargetSsid("")
                             onOpenPasswordPrompt()
                         },
@@ -262,7 +414,29 @@ fun Mt7601uQuickConnectCard(
                     }
 
                     OutlinedButton(
+                        onClick = startQrScan,
+                        enabled = !isOtherUsbBusy && !isConnectingOrScanning && !isSessionOrVpnActive,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("scan_qr_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_scan_qr),
+                            maxLines = 1,
+                        )
+                    }
+
+                    OutlinedButton(
                         onClick = {
+                            qrScanNotice = null
                             expandedNetworkKey = null
                             onScanWifi()
                         },
@@ -294,9 +468,38 @@ fun Mt7601uQuickConnectCard(
                 }
             }
 
-            // Do NOT show duplicate green Connected banner below the hero card
-            if (qStatus !is QuickConnectStatus.Idle && qStatus !is QuickConnectStatus.Connected) {
+            if (!qrScanNotice.isNullOrBlank()) {
+                GlassSurface(
+                    shape = RoundedCornerShape(10.dp),
+                    borderColor = Color(0xFFFFC107).copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("qr_scan_notice"),
+                ) {
+                    Text(
+                        text = qrScanNotice!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFFC107),
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            // Do NOT show duplicate Connected or Connecting banner (connection state is pinned at top of Home)
+            if (qStatus !is QuickConnectStatus.Idle &&
+                qStatus !is QuickConnectStatus.Connected &&
+                qStatus !is QuickConnectStatus.Connecting
+            ) {
                 QuickConnectStatusBanner(status = qStatus)
+            }
+
+            if (state.showRestartScanHint) {
+                Text(
+                    text = "App restarted, tap Scan Wi-Fi to refresh nearby networks.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("quick_connect_restart_hint"),
+                )
             }
 
             // Expandable Network List (no always-visible SSID/password boxes)
@@ -308,7 +511,11 @@ fun Mt7601uQuickConnectCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks, then tap any network to enter its password and connect.",
+                        text = if (state.showRestartScanHint) {
+                            "App restarted, tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks."
+                        } else {
+                            "Tap \"Scan Wi-Fi\" to list nearby 2.4 GHz networks, then tap any network to enter its password and connect."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp),
@@ -400,6 +607,7 @@ fun Mt7601uQuickConnectCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExpandableScannedNetworkRow(
     network: ScannedWifiNetwork,
@@ -491,9 +699,9 @@ private fun ExpandableScannedNetworkRow(
                             }
                         }
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
@@ -511,6 +719,28 @@ private fun ExpandableScannedNetworkRow(
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = if (network.isSecured) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
                         )
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = if (network.wpsEnabled) {
+                                MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+                            },
+                            modifier = Modifier.testTag("wps_badge_${network.bssid}"),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (network.wpsEnabled) R.string.badge_wps_on else R.string.badge_wps_off,
+                                ),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = if (network.wpsEnabled) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
                     }
                 }
 
@@ -701,7 +931,7 @@ private fun QuickConnectStatusBanner(status: QuickConnectStatus) {
             MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
             MaterialTheme.colorScheme.onErrorContainer,
             "Connection Failed",
-            status.reason,
+            PlainErrorFormatter.toPlainMessage(status.reason, ErrorCategory.WIFI),
         )
     }
 
@@ -764,97 +994,127 @@ private fun WifiPasswordPromptDialog(
     network: ScannedWifiNetwork,
     initialPassphrase: String,
     initialRemember: Boolean,
+    fromQr: Boolean = false,
     onDismiss: () -> Unit,
     onConfirmConnect: (ssid: String, passphrase: String, remember: Boolean) -> Unit,
 ) {
     val isHidden = network.ssid == "<hidden>" || network.ssid.isBlank()
-    var ssidInput by remember(network.bssid) { mutableStateOf(if (isHidden) "" else network.ssid) }
-    var passInput by remember(network.bssid) { mutableStateOf(initialPassphrase) }
-    var rememberChecked by remember(network.bssid) { mutableStateOf(initialRemember) }
+    val isOpen = !network.isSecured
+    var ssidInput by remember(network.bssid, fromQr) { mutableStateOf(if (isHidden) "" else network.ssid) }
+    var passInput by remember(network.bssid, fromQr) { mutableStateOf(initialPassphrase) }
+    var rememberChecked by remember(network.bssid, fromQr) { mutableStateOf(initialRemember) }
     var showPass by remember { mutableStateOf(false) }
 
-    val canConnect = ssidInput.trim().isNotEmpty() && passInput.length in 8..63
+    val canConnect = ssidInput.trim().isNotEmpty() && (isOpen || passInput.length in 8..63)
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
-        containerColor = GlassCardFill.copy(alpha = 0.94f),
         modifier = Modifier.testTag("wifi_password_dialog"),
-        title = {
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = if (isOpen) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = if (isHidden) "Connect to Hidden Wi-Fi" else network.ssid,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+
+        Text(
+            text = when {
+                fromQr && isOpen -> "Scanned from QR · Open network · Review and tap Connect"
+                fromQr -> "Scanned from QR · Secured · Review and tap Connect"
+                isHidden -> "Enter exact SSID & WPA2 passphrase"
+                isOpen -> "Ch ${network.channel} · ${network.rssiDbm} dBm · Open"
+                else -> "Ch ${network.channel} · ${network.rssiDbm} dBm · Secured"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (isHidden || fromQr) {
+            OutlinedTextField(
+                value = ssidInput,
+                onValueChange = { ssidInput = it },
+                singleLine = true,
+                label = { Text(stringResource(R.string.label_target_ssid)) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (!isOpen) {
+            OutlinedTextField(
+                value = passInput,
+                onValueChange = { passInput = it },
+                singleLine = true,
+                label = { Text("Wi-Fi Password") },
+                placeholder = { Text("8..63 characters") },
+                visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showPass = !showPass },
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    ) {
+                        Icon(
+                            imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (showPass) "Hide password" else "Show password",
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dialog_password_input"),
+            )
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable { rememberChecked = !rememberChecked },
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                Checkbox(
+                    checked = rememberChecked,
+                    onCheckedChange = { rememberChecked = it },
                 )
                 Text(
-                    text = if (isHidden) "Connect to Hidden Wi-Fi" else network.ssid,
+                    text = stringResource(R.string.label_save_credentials),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = if (isHidden) "Enter exact SSID & WPA2 passphrase" else "Ch ${network.channel} · ${network.rssiDbm} dBm · Secured",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (isHidden) {
-                    OutlinedTextField(
-                        value = ssidInput,
-                        onValueChange = { ssidInput = it },
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.label_target_ssid)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                OutlinedTextField(
-                    value = passInput,
-                    onValueChange = { passInput = it },
-                    singleLine = true,
-                    label = { Text("Wi-Fi Password") },
-                    placeholder = { Text("8..63 characters") },
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        autoCorrectEnabled = false,
-                    ),
-                    trailingIcon = {
-                        IconButton(
-                            onClick = { showPass = !showPass },
-                            modifier = Modifier.minimumInteractiveComponentSize(),
-                        ) {
-                            Icon(
-                                imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showPass) "Hide password" else "Show password",
-                            )
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_password_input"),
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clickable { rememberChecked = !rememberChecked },
-                ) {
-                    Checkbox(
-                        checked = rememberChecked,
-                        onCheckedChange = { rememberChecked = it },
-                    )
-                    Text(
-                        text = stringResource(R.string.label_save_credentials),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
+        } else {
+            Text(
+                text = "Open network — no password required.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Text("Cancel")
             }
-        },
-        confirmButton = {
+            Spacer(Modifier.width(8.dp))
             Button(
                 onClick = { onConfirmConnect(ssidInput.trim(), passInput, rememberChecked) },
                 enabled = canConnect,
@@ -864,16 +1124,8 @@ private fun WifiPasswordPromptDialog(
             ) {
                 Text(stringResource(R.string.action_quick_connect))
             }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.minimumInteractiveComponentSize(),
-            ) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
 private data class Quad<A, B, C, D>(
