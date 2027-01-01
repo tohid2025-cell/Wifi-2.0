@@ -24,6 +24,33 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Verify permanent release keystore and SHA-256 fingerprint
+        run: |
+          set -euo pipefail
+          if [ ! -f app/release.keystore ]; then
+            echo "::error::Missing permanent app/release.keystore — refusing to regenerate key!"
+            exit 1
+          fi
+          if [ ! -f keystore.properties ]; then
+            echo "::error::Missing keystore.properties!"
+            exit 1
+          fi
+          if [ ! -f app/release.keystore.sha256 ]; then
+            echo "::error::Missing app/release.keystore.sha256!"
+            exit 1
+          fi
+          STORE_PASS=$(grep -E '^storePassword=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          KEY_ALIAS=$(grep -E '^keyAlias=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          EXPECTED_FP=$(tr -d '[:space:]' < app/release.keystore.sha256 | tr '[:lower:]' '[:upper:]')
+          ACTUAL_FP=$(keytool -list -v -keystore app/release.keystore -storepass "$STORE_PASS" -alias "$KEY_ALIAS" \
+            | grep -E 'SHA256:' | head -n1 | sed -E 's/.*SHA256:[[:space:]]*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+          echo "Expected SHA-256: $EXPECTED_FP"
+          echo "Actual SHA-256:   $ACTUAL_FP"
+          if [ -z "$EXPECTED_FP" ] || [ "$EXPECTED_FP" != "$ACTUAL_FP" ]; then
+            echo "::error::Release keystore SHA-256 fingerprint mismatch! Never replace app/release.keystore."
+            exit 1
+          fi
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
@@ -45,58 +72,119 @@ jobs:
             fi
           fi
 
-      - name: Build Debug APK
+      - name: Run unit tests
         run: |
           if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew :app:testDebugUnitTest --no-daemon
           else
-            gradle assembleDebug --no-daemon
+            gradle :app:testDebugUnitTest --no-daemon
           fi
 
-      - name: Prepare named APK files
+      - name: Build Signed Release APK
+        run: |
+          set -euo pipefail
+          STORE_FILE_REL=$(grep -E '^storeFile=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          STORE_PASS=$(grep -E '^storePassword=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          KEY_ALIAS=$(grep -E '^keyAlias=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          KEY_PASS=$(grep -E '^keyPassword=' keystore.properties | head -n1 | cut -d'=' -f2- | tr -d '\r')
+          STORE_FILE_ABS="$(pwd)/${STORE_FILE_REL:-app/release.keystore}"
+          if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon \
+              -Pandroid.injected.signing.store.file="$STORE_FILE_ABS" \
+              -Pandroid.injected.signing.store.password="$STORE_PASS" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASS"
+          else
+            gradle assembleRelease --no-daemon \
+              -Pandroid.injected.signing.store.file="$STORE_FILE_ABS" \
+              -Pandroid.injected.signing.store.password="$STORE_PASS" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASS"
+          fi
+
+      - name: Verify signed release APK and prepare outputs
         id: prep
         run: |
+          set -euo pipefail
           VERSION=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION=${VERSION:-1.12}
+          VERSION_CODE=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+)/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          EXPECTED_HEX=$(tr -d '[:space:]:' < app/release.keystore.sha256 | tr '[:lower:]' '[:upper:]')
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools!"
+            exit 1
+          fi
+          APK_CERT_HEX=$("$APKSIGNER" verify --print-certs "$APK_SRC" \
+            | grep -E 'certificate SHA-256 digest:' | head -n1 | sed -E 's/.*digest:[[:space:]]*//' | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')
+          echo "Built APK: $APK_SRC"
+          echo "Expected signer SHA-256: $EXPECTED_HEX"
+          echo "APK signer SHA-256:      $APK_CERT_HEX"
+          if [ -z "$APK_CERT_HEX" ] || [ "$APK_CERT_HEX" != "$EXPECTED_HEX" ]; then
+            echo "::error::Built release APK was not signed with expected permanent keystore!"
+            exit 1
+          fi
           mkdir -p apk
           cp "$APK_SRC" apk/USB-Switcher.apk
           cp "$APK_SRC" "apk/USB-Switcher-v${VERSION}.apk"
+          APK_SHA256=$(sha256sum apk/USB-Switcher.apk | awk '{print $1}')
+          APK_SIZE=$(wc -c < apk/USB-Switcher.apk | tr -d '[:space:]')
+          CERT_FP=$(tr -d '[:space:]' < app/release.keystore.sha256)
+          echo "${APK_SHA256}  USB-Switcher-v${VERSION}.apk" > "apk/USB-Switcher-v${VERSION}.apk.sha256"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=$CERT_FP" >> "$GITHUB_OUTPUT"
+
+      - name: Generate update.json metadata
+        run: python3 .github/scripts/make_update_json.py --apk apk/USB-Switcher.apk --output update.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: USB-Switcher-debug-apk
+          name: USB-Switcher-release-apk
           path: |
             apk/USB-Switcher.apk
             apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk
+            apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk.sha256
+            update.json
           if-no-files-found: error
 
-      - name: Commit apk/USB-Switcher.apk to repository
-        if: github.event_name != 'pull_request'
+      - name: Commit signed apk/USB-Switcher.apk and update.json to repository
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f apk/USB-Switcher.apk
+          git add -f apk/USB-Switcher.apk update.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update apk/USB-Switcher.apk v${{ steps.prep.outputs.version }} [skip ci]"
+            git commit -m "chore: update signed apk/USB-Switcher.apk and update.json v${{ steps.prep.outputs.version }} [skip ci]"
             git push
           fi
 
-      - name: Publish GitHub Release with APK
+      - name: Publish GitHub Release with Signed APK
         if: github.event_name != 'pull_request'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ steps.prep.outputs.version }}"
+          NOTES=$(cat <<EOF
+          Signed release APK for USB Switcher $TAG
+          - versionCode: ${{ steps.prep.outputs.version_code }}
+          - apkSizeBytes: ${{ steps.prep.outputs.apk_size }}
+          - apkSha256: ${{ steps.prep.outputs.apk_sha256 }}
+          - signingCertSha256: ${{ steps.prep.outputs.cert_sha256 }}
+          EOF
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+            gh release upload "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk.sha256" --clobber
           else
-            gh release create "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" \
+            gh release create "$TAG" apk/USB-Switcher.apk "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk" "apk/USB-Switcher-v${{ steps.prep.outputs.version }}.apk.sha256" \
               --title "USB Switcher $TAG" \
-              --notes "Automated debug APK build for USB Switcher $TAG"
+              --notes "$NOTES"
           fi

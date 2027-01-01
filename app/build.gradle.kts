@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.usbswitcher.mtkxqp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 54
-    versionName = "1.51.2"
+    versionCode = 55
+    versionName = "1.51.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

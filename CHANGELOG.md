@@ -4,6 +4,25 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.51.3] - 2026-12-31
+
+### Fixed — কমিটেড APK রিলিজ সাইনিং ও ওয়ার্কফ্লো ফিক্স (Packaging Fix Only)
+
+| English | বাংলা (Bengali) |
+| --- | --- |
+| **Replaced Committed Debug APK (`apk/USB-Switcher.apk`):** Replaced the previously committed debug APK (`19,978,199` bytes, signed with a debug key) with the signed **release** build (`3,310,659` bytes, ~3.16 MiB / 3.31 MB decimal) signed with `app/release.keystore`, so Android installs it cleanly as an update over `Wifi-` v1.49 and newer releases. | **কমিটেড ডিবাগ APK পরিবর্তন (`apk/USB-Switcher.apk`):** আগে কমিট করা ডিবাগ APK (`19,978,199` বাইট, ডিবাগ কী দিয়ে সাইন করা) বদলে `app/release.keystore` দিয়ে সাইন করা **রিলিজ** APK (`3,310,659` বাইট, ~3.16 MiB / 3.31 MB) বসানো হয়েছে, যাতে Android এটি `Wifi-` v1.49 ও পরবর্তী রিলিজের ওপর আপডেট হিসেবে ইনস্টল করে। |
+| **Updated CI Workflow (`.github/workflows/build-apk.yml`):** Verified `app/release.keystore`, `keystore.properties`, and `app/release.keystore.sha256` before building, ran `:app:testDebugUnitTest`, switched the build from `assembleDebug` to `assembleRelease` signed with `app/release.keystore` + `keystore.properties` via `-Pandroid.injected.signing.*`, verified the APK certificate via `apksigner`, generated `update.json`, and committed only the verified release APK to `apk/`. | **CI ওয়ার্কফ্লো আপডেট (`.github/workflows/build-apk.yml`):** বিল্ডের আগে `app/release.keystore`, `keystore.properties` ও `app/release.keystore.sha256` যাচাই, `:app:testDebugUnitTest` চালানো, ডিবাগের বদলে `-Pandroid.injected.signing.*` দিয়ে `app/release.keystore` ব্যবহার করে `assembleRelease` বিল্ড, `apksigner` দিয়ে সিগনেচার যাচাই, `update.json` তৈরি এবং `apk/`-এ শুধুমাত্র যাচাইকৃত রিলিজ APK কমিট করার ব্যবস্থা করা হয়েছে। |
+| **No Code Changes:** No app source code was changed; `signingConfigs` in `app/build.gradle.kts` and `debug.keystore` remain untouched. | **কোনো কোড পরিবর্তন নেই:** অ্যাপের কোনো সোর্স কোড বদলানো হয়নি; `app/build.gradle.kts`-এর `signingConfigs` এবং `debug.keystore` অপরিবর্তিত রাখা হয়েছে। |
+
+### Version, Size & Signature Verification
+- Bumped `versionCode` to `55` and `versionName` to `"1.51.3"` in `app/build.gradle.kts`, `update.json` (`sha256`: `e28059931f4c41efc685b73b71012ff34babed2c0669ec547b5442b60df7a04c`), `ExampleRobolectricTest.kt`, and `UpdateRateLimitTest.kt`.
+- **Signed Release APK size (`apk/USB-Switcher.apk`):** `3,310,659` bytes (~3.16 MiB / 3.31 MB decimal), down from `19,978,199` bytes (debug APK).
+- **Signing Certificate SHA-256 (verified via `apksigner verify --print-certs`):** `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34` (exact match with `app/release.keystore.sha256` and `Wifi-` v1.49).
+- **Unit tests:** `:app:testDebugUnitTest` passed (`BUILD SUCCESSFUL`).
+- **বাংলা:** `versionCode` `54 → 55` ও `versionName` `"1.51.2" → "1.51.3"` করা হয়েছে। `apk/USB-Switcher.apk` এখন সাইনড রিলিজ বিল্ড (`3,310,659` বাইট), এবং এর সিগনেচার SHA-256 `Wifi-` v1.49-এর সাথে হুবহু মিলেছে। ইউনিট টেস্ট (`:app:testDebugUnitTest`) সফলভাবে পাস করেছে।
+
+---
+
 ## [1.51.2] - 2026-12-31
 
 ### Removed — Wi-Fi QR স্ক্যানার পুরোপুরি সরানো হয়েছে (QR Scanner Removal Only)
