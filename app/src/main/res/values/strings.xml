@@ -179,7 +179,6 @@
     <string name="label_bubble_speed_mode">Speed display</string>
     <string name="label_bubble_speed_text_size">Speed text size</string>
     <string name="action_open_system_installer">Open System Installer</string>
-    <string name="action_scan_qr">Scan QR</string>
     <string name="title_mac_address">MAC Address</string>
     <string name="label_active_dongle_mac">Active dongle MAC</string>
     <string name="label_factory_eeprom_mac">Original EEPROM MAC</string>

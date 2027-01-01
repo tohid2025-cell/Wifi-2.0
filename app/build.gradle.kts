@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.usbswitcher.mtkxqp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 53
-    versionName = "1.51.1"
+    versionCode = 54
+    versionName = "1.51.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -126,7 +126,6 @@ dependencies {
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  implementation(libs.play.services.code.scanner)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

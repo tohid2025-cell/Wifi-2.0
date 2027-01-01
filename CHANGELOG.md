@@ -4,6 +4,24 @@ All notable changes to **USB Switcher** (no-root Android MT7601U driver + `VpnSe
 
 ---
 
+## [1.51.2] - 2026-12-31
+
+### Removed — Wi-Fi QR স্ক্যানার পুরোপুরি সরানো হয়েছে (QR Scanner Removal Only)
+
+| English | বাংলা (Bengali) |
+| --- | --- |
+| **Removed QR Scanner UI & Logic (`Mt7601uQuickConnectCard.kt`, `WifiQrParser.kt`, `WifiQrParserTest.kt`):** Removed the **Scan QR** button (`scan_qr_button`), `GmsBarcodeScanning` / `GmsBarcodeScannerOptions` / `Barcode` / `QrCodeScanner` imports and code, `qrScanNotice`, `qrPromptDraft`, `openManualFallback`, `fromQr` dialog handling, and the unused `WifiQrParser` helper and its test. | **QR স্ক্যানার UI ও লজিক সরানো হয়েছে (`Mt7601uQuickConnectCard.kt`, `WifiQrParser.kt`, `WifiQrParserTest.kt`):** **Scan QR** বাটন (`scan_qr_button`), `GmsBarcodeScanning` / `GmsBarcodeScannerOptions` / `Barcode` / `QrCodeScanner` ইম্পোর্ট ও কোড, `qrScanNotice`, `qrPromptDraft`, `openManualFallback`, `fromQr` ডায়ালগ এবং অব্যবহৃত `WifiQrParser` ও এর টেস্ট মুছে ফেলা হয়েছে। |
+| **Removed Dependency, Manifest & Strings (`app/build.gradle.kts`, `gradle/libs.versions.toml`, `AndroidManifest.xml`, `strings.xml`):** Removed `implementation(libs.play.services.code.scanner)`, its version catalog entries (`playServicesCodeScanner` and `play-services-code-scanner`), the `com.google.mlkit.vision.DEPENDENCIES` (`barcode_ui`) `<meta-data>` tag, and the unused `action_scan_qr` string resource. | **ডিপেন্ডেন্সি, মেনিফেস্ট ও স্ট্রিং সরানো হয়েছে (`app/build.gradle.kts`, `gradle/libs.versions.toml`, `AndroidManifest.xml`, `strings.xml`):** `implementation(libs.play.services.code.scanner)`, ভার্সন ক্যাটালগ এন্ট্রি (`playServicesCodeScanner` ও `play-services-code-scanner`), `com.google.mlkit.vision.DEPENDENCIES` (`barcode_ui`) `<meta-data>` ট্যাগ এবং অব্যবহৃত `action_scan_qr` স্ট্রিং সরানো হয়েছে। |
+| **No Other Changes:** Signing (`app/release.keystore` via `-Pandroid.injected.signing.*`, `signingConfigs` untouched), WPS, MAC, Wi-Fi connect, VPN, and the update checker were left completely unchanged. | **অন্য কোনো পরিবর্তন নেই:** সাইনিং (`app/release.keystore`, `signingConfigs` অপরিবর্তিত), WPS, MAC, Wi-Fi কানেক্ট, VPN এবং আপডেট চেকার সম্পূর্ণ অপরিবর্তিত রয়েছে। |
+
+### Version, Size & Signature Verification
+- Bumped `versionCode` to `54` and `versionName` to `"1.51.2"` in `app/build.gradle.kts`, `update.json` (`sha256`: `ed1eea1474f9e7c96a616960d030f03f5b46f2e42da5ef8b1352506a6ad7d0d4`), `README.md`, `ExampleRobolectricTest.kt`, and `UpdateRateLimitTest.kt`.
+- **Signed Release APK size:** `3,310,659` bytes (~3.16 MB, down from `3,590,211` bytes in v1.51.1). Verified zero `code-scanner` / `mlkit` / `barcode` entries in the APK.
+- **Signing Certificate SHA-256:** `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34` (exact match with v1.51.1 and `Wifi-` v1.49).
+- **বাংলা:** `versionCode` `53 → 54` এবং `versionName` `"1.51.1" → "1.51.2"` করা হয়েছে। সাইনড রিলিজ APK-এর সাইজ `3,310,659` বাইট (~3.16 MB) এবং সিগনেচার SHA-256 আগের মতোই হুবহু মিলেছে।
+
+---
+
 ## [1.51.1] - 2026-12-31
 
 ### Fixed — রিলিজ সাইনিং কী, APK সাইজ কমানো ও বিল্ড ফিক্স (Build & Signing Only)

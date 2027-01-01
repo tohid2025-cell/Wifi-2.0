@@ -1,10 +1,10 @@
 {
-  "versionName": "1.51.1",
-  "versionCode": 53,
-  "releaseTag": "v1.51.1",
-  "apkUrl": "https://github.com/tohid2025-cell/Wifi-/releases/download/v1.51.1/USB-Switcher-v1.51.1.apk",
-  "size": 3590211,
-  "sha256": "595cd9a6ce7d44cb959e00f7a0784e646c65f9a18cff9f78375c4657ff9a72f9",
+  "versionName": "1.51.2",
+  "versionCode": 54,
+  "releaseTag": "v1.51.2",
+  "apkUrl": "https://github.com/tohid2025-cell/Wifi-/releases/download/v1.51.2/USB-Switcher-v1.51.2.apk",
+  "size": 3310659,
+  "sha256": "ed1eea1474f9e7c96a616960d030f03f5b46f2e42da5ef8b1352506a6ad7d0d4",
   "signingCertSha256": "FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34",
-  "publishedAt": "2027-01-01T06:49:46Z"
+  "publishedAt": "2027-01-01T07:05:17Z"
 }

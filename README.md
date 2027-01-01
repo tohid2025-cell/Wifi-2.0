@@ -1,6 +1,6 @@
 # USB Switcher
 
-**Version:** 1.50 (`versionCode 51`)  
+**Version:** 1.51.2 (`versionCode 54`)  
 **Platform:** Android 7.0+ (`minSdk 24`, `targetSdk 36`) — No root required
 
 **USB Switcher** drives a MediaTek **MT7601U** USB Wi-Fi dongle directly from an unrooted Android device using Android's `UsbManager` host APIs, connects to Open or WPA2-PSK Wi-Fi networks in userspace, and routes phone internet traffic through an Android `VpnService` TUN interface.
@@ -27,6 +27,13 @@
   `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`
 
 ---
+
+## Key Features (v1.51.2) — প্রধান বৈশিষ্ট্যসমূহ (v1.51.2)
+
+| English | বাংলা (Bengali) |
+| --- | --- |
+| **QR Scanner Removed (`Mt7601uQuickConnectCard.kt`, `WifiQrParser.kt`, `WifiQrParserTest.kt`, `AndroidManifest.xml`, `app/build.gradle.kts`, `gradle/libs.versions.toml`, `strings.xml`):** Completely removed the broken Wi-Fi QR scanner (button, `GmsBarcodeScanning` / `GmsBarcodeScannerOptions`, `WifiQrParser`, `fromQr` dialog flow, `barcode_ui` manifest meta-data, `play-services-code-scanner` dependency & version catalog entry, and `action_scan_qr` string). Reduced the signed release APK from `3,590,211` bytes (v1.51.1) to **`3,310,659` bytes (~3.16 MB)**. | **QR স্ক্যানার সরানো হয়েছে (`Mt7601uQuickConnectCard.kt`, `WifiQrParser.kt`, `WifiQrParserTest.kt`, `AndroidManifest.xml`, `app/build.gradle.kts`, `gradle/libs.versions.toml`, `strings.xml`):** কাজ না করা Wi-Fi QR স্ক্যানার পুরোপুরি সরানো হয়েছে (বাটন, `GmsBarcodeScanning` / `GmsBarcodeScannerOptions`, `WifiQrParser`, `fromQr` ডায়ালগ, `barcode_ui` মেনিফেস্ট মেটা-ডেটা, `play-services-code-scanner` ডিপেন্ডেন্সি ও `action_scan_qr` স্ট্রিং)। সাইনড রিলিজ APK-এর সাইজ `3,590,211` বাইট (v1.51.1) থেকে কমে **`3,310,659` বাইট (~3.16 MB)** হয়েছে। |
+| **Unchanged:** Signing (`app/release.keystore`, SHA-256 `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`), WPS, MAC, Wi-Fi connect, VPN, and the update checker are unchanged. | **অপরিবর্তিত:** সাইনিং (`app/release.keystore`, SHA-256 `FA:3E:80:DF:63:92:93:15:CF:44:82:D1:41:7E:5B:04:88:0E:66:31:19:1C:30:DB:DD:A3:C9:11:9B:15:55:34`), WPS, MAC, Wi-Fi কানেক্ট, VPN ও আপডেট চেকার অপরিবর্তিত রয়েছে। |
 
 ## Key Features (v1.50) — প্রধান বৈশিষ্ট্যসমূহ (v1.50)
 
